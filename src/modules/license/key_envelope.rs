@@ -6,12 +6,11 @@ use super::tdf_policy::{
     COMPONENTS_KEY, CheckedComponent, CheckedPolicy, FORBIDDEN_MANIFEST, KEY_BINDING_PREFIX,
     PolicyKeys, component_shape, policy_subject, unwrap_key, verify_policy_binding,
 };
+use crate::modules::rsa_key::{RsaPrivateKey, RsaPublicKey};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
-use rsa::pkcs8::EncodePublicKey;
-use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -51,10 +50,9 @@ struct Envelope {
 /// the platform KAS registry's 36-character `key_id`. The packager derives the same value from the
 /// public PEM alone, so arks and the packager never share a configured name.
 pub fn kid(public: &RsaPublicKey) -> Result<String, String> {
-    let der = public
-        .to_public_key_der()
-        .map_err(|e| format!("envelope public key does not encode: {e}"))?;
-    Ok(hex::encode(&Sha256::digest(der.as_bytes())[..16]))
+    Ok(hex::encode(
+        &Sha256::digest(public.to_public_key_der())[..16],
+    ))
 }
 
 /// The KSM-only envelope wrapping keys: the current one, which the packager
@@ -83,9 +81,7 @@ impl EnvelopeKeys {
 
     /// The current key's public half, SPKI PEM, for producers.
     pub fn current_public_pem(&self) -> Result<String, String> {
-        RsaPublicKey::from(&self.keys[0].1)
-            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-            .map_err(|e| format!("envelope public key does not encode: {e}"))
+        Ok(self.keys[0].1.public_key_pem())
     }
 
     pub fn kids(&self) -> impl Iterator<Item = &str> {
@@ -305,10 +301,7 @@ pub(crate) mod tests {
     use crate::modules::license::fixtures::fixtures;
     use crate::modules::license::tdf_policy::check_manifest_with_payload;
     use rand_core::OsRng;
-    use rsa::Oaep;
-    use rsa::{RsaPublicKey, pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
     use serde_json::json;
-    use sha1::Sha1;
 
     use rand_core::RngCore;
     use std::sync::OnceLock;
@@ -376,9 +369,7 @@ pub(crate) mod tests {
             {"id":"audio","kind":"audio","keyBinding":hmac(&[2;16],format!("{KEY_BINDING_PREFIX}audio").as_bytes())}
         ]});
         let envelope = json!({"profile":PROFILE,"assetId":"recording-1","contentKeyId":uuid,"tracks":tracks,"files":files});
-        let wrapped = RsaPublicKey::from(&key())
-            .encrypt(&mut OsRng, Oaep::new::<Sha1>(), dek())
-            .unwrap();
+        let wrapped = RsaPublicKey::from(&key()).encrypt_oaep_sha1(dek()).unwrap();
         let mut manifest = json!({"schemaVersion":"4.3.0", "payload":{"type":"reference","url":"0.payload","protocol":"zip","isEncrypted":true,"mimeType":"application/json"},
             "encryptionInformation":{"type":"split", "method":{"algorithm":"AES-256-GCM","isStreamable":true,"iv":""},
             "keyAccess":[{"type":"wrapped","protocol":"kas","url":"https://platform.arkavo.net","wrappedKey":STANDARD.encode(wrapped),"policyBinding":{"alg":"HS256","hash":""}}]}});
@@ -556,7 +547,7 @@ pub(crate) mod tests {
     fn refuses_a_dek_wrapped_to_the_platform_kas_key() {
         let (mut manifest, _, _, payload) = fixture();
         let wrapped = RsaPublicKey::from(&kas_key())
-            .encrypt(&mut OsRng, Oaep::new::<Sha1>(), dek())
+            .encrypt_oaep_sha1(dek())
             .unwrap();
         manifest["encryptionInformation"]["keyAccess"][0]["wrappedKey"] =
             json!(STANDARD.encode(wrapped));

@@ -36,6 +36,8 @@ use axum::extract::ws::{Message as AxumMessage, WebSocket, WebSocketUpgrade};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
+use crypto_profile_awslc4::rustls;
+use crypto_profile_awslc4::rustls::ServerConfig;
 use flatbuffers::root;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{DecodingKey, Validation, decode};
@@ -46,7 +48,6 @@ use p256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use rand_core::{OsRng, RngCore};
 use redis::AsyncCommands;
 use redis::Client as RedisClient;
-use rustls::ServerConfig;
 use rustls_pemfile::{certs, pkcs8_private_keys};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -655,8 +656,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .format_timestamp_millis()
         .init();
 
-    // Install default crypto provider for rustls
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Verify AWS-LC FIPS 4.x module and install crypto-profile provider for rustls
+    modules::tls_profile::install_default_provider()
+        .map_err(|e| format!("Failed to initialize crypto-profile TLS provider: {e}"))?;
 
     #[cfg(feature = "c2pa_signing")]
     if std::env::args().nth(1).as_deref() == Some("c2pa-csr") {
@@ -1572,27 +1574,15 @@ fn load_rustls_config(
     Ok(config)
 }
 
-/// The listener's TLS: TLS 1.3 only, unless `allow_tls12` (the `TLS_ALLOW_TLS12`
-/// rollback) also admits TLS 1.2. See docs/tls.md.
+/// The listener's TLS: TLS 1.3 only (`Profile::Preferred`, PQ-first), unless
+/// `allow_tls12` (the `TLS_ALLOW_TLS12` rollback) also admits TLS 1.2
+/// (`Profile::Fips1403`). See docs/tls.md.
 fn rustls_server_config(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     private_key: rustls::pki_types::PrivateKeyDer<'static>,
     allow_tls12: bool,
-) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
-    let versions: &[&rustls::SupportedProtocolVersion] = if allow_tls12 {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    } else {
-        &[&rustls::version::TLS13]
-    };
-    let mut config = ServerConfig::builder_with_protocol_versions(versions)
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|e| format!("Failed to create TLS config: {}", e))?;
-
-    // Negotiate HTTP/2 for REST clients while keeping HTTP/1.1 for the WebSocket
-    // upgrade (/ws). Without ALPN, clients silently fall back to HTTP/1.1 only.
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(config)
+) -> Result<ServerConfig, Box<dyn std::error::Error>> {
+    modules::tls_profile::server_config(cert_chain, private_key, allow_tls12)
 }
 
 // Old handle_websocket and handle_connection functions removed - replaced by handle_websocket_axum
@@ -3088,19 +3078,12 @@ fn init_kas_keys(key_path: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 fn load_rsa_key(
     key_path: &str,
-) -> Result<(rsa::RsaPrivateKey, String), Box<dyn std::error::Error>> {
-    use rsa::RsaPublicKey;
-    use rsa::pkcs8::DecodePrivateKey;
-
+) -> Result<(modules::rsa_key::RsaPrivateKey, String), Box<dyn std::error::Error>> {
     let pem_content = std::fs::read_to_string(key_path)?;
 
-    // Try to parse as PKCS#8 RSA private key
-    let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(&pem_content)?;
-
-    // Derive public key and encode as PEM
-    let public_key = RsaPublicKey::from(&private_key);
-    let public_key_pem =
-        rsa::pkcs8::EncodePublicKey::to_public_key_pem(&public_key, Default::default())?;
+    // Parse as PKCS#8 RSA private key (constant-time AWS-LC backend)
+    let private_key = modules::rsa_key::RsaPrivateKey::from_pkcs8_pem(&pem_content)?;
+    let public_key_pem = private_key.public_key_pem();
 
     Ok((private_key, public_key_pem))
 }
@@ -3453,7 +3436,7 @@ mod h2_header_limit_tests {
     /// Serves `/healthz` over the production TLS connection path on a loopback
     /// port; returns the port and the self-signed certificate (DER).
     async fn spawn_listener() -> (u16, Vec<u8>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        modules::tls_profile::install_default_provider().unwrap();
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = ck.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -3513,7 +3496,7 @@ mod tls_version_tests {
         allow_tls12: bool,
         client_versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Result<rustls::ProtocolVersion, std::io::Error> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        modules::tls_profile::install_default_provider().unwrap();
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = ck.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(

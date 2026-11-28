@@ -889,7 +889,7 @@ mod license_pipeline_tests {
     use crate::modules::license::issuer::test_support::FakeIssuer;
     use crate::modules::license::pdp::PlatformPdp;
     use crate::modules::license::person_token::{Person, PersonTokenVerifier};
-    use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
+    use crate::modules::rsa_key::{RsaPrivateKey, RsaPublicKey};
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -959,7 +959,7 @@ mod license_pipeline_tests {
 
     /// Rewrap state holding the test KAS RSA key the fixture manifest is wrapped to.
     pub(super) fn rewrap_state_with_rsa() -> Arc<RewrapState> {
-        let rsa = rsa::RsaPrivateKey::from_pkcs8_pem(key_pem()).unwrap();
+        let rsa = RsaPrivateKey::from_pkcs8_pem(key_pem()).unwrap();
         Arc::new(RewrapState {
             kas_ec_private_key: p256::SecretKey::random(&mut rand_core::OsRng),
             kas_ec_public_key_pem: String::new(),
@@ -989,7 +989,7 @@ mod license_pipeline_tests {
             lease_secs: 3600,
             envelope_keys: Some(Arc::new(
                 crate::modules::license::key_envelope::EnvelopeKeys::new(
-                    rsa::RsaPrivateKey::from_pkcs8_pem(
+                    RsaPrivateKey::from_pkcs8_pem(
                         &crate::modules::license::fixtures::fixtures().envelope_key_pem,
                     )
                     .unwrap(),
@@ -1350,9 +1350,9 @@ mod license_pipeline_tests {
             body.kid,
             crate::modules::license::fixtures::fixtures().envelope_kid
         );
-        let public = rsa::RsaPublicKey::from_public_key_pem(&body.public_key).unwrap();
-        let expected = rsa::RsaPublicKey::from(
-            &rsa::RsaPrivateKey::from_pkcs8_pem(
+        let public = RsaPublicKey::from_public_key_pem(&body.public_key).unwrap();
+        let expected = RsaPublicKey::from(
+            &RsaPrivateKey::from_pkcs8_pem(
                 &crate::modules::license::fixtures::fixtures().envelope_key_pem,
             )
             .unwrap(),

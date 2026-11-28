@@ -22,7 +22,9 @@ pub mod moderation;
 pub mod ntdf_token;
 pub mod owner_kas;
 pub mod platform_proxy;
+pub mod rsa_key;
 pub mod rtmp;
 pub mod secure_keys;
 #[cfg(all(feature = "fairplay", unix))]
 pub mod stderr_scrub;
+pub mod tls_profile;

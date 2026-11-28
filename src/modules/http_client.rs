@@ -1,25 +1,34 @@
 //! Outbound HTTP. Every arks `reqwest` client starts from [`builder`], so each
-//! https link requires TLS 1.3 (docs/tls.md); plain http, such as the loopback
-//! platform, is unaffected.
+//! https link requires TLS 1.3 over the `crypto-profile-awslc4` (AWS-LC FIPS
+//! 4.x) provider (docs/tls.md); plain http, such as the loopback platform, is
+//! unaffected.
+
+use crate::modules::tls_profile;
 
 pub fn builder() -> reqwest::ClientBuilder {
+    let _ = tls_profile::install_default_provider();
     reqwest::Client::builder().min_tls_version(reqwest::tls::Version::TLS_1_3)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::tls_profile;
+    use crypto_profile_awslc4::rustls;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// An https server on loopback offering only `version`; answers one 200.
     async fn https_server(version: &'static rustls::SupportedProtocolVersion) -> (u16, Vec<u8>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        tls_profile::install_default_provider().unwrap();
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = ck.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
         );
-        let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+        let provider = tls_profile::crypto_provider(true).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .unwrap();

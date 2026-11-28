@@ -13,7 +13,7 @@ OPENSSL="${OPENSSL:-openssl}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 # macOS /usr/bin/openssl is LibreSSL, which lacks rsa_oaep_md / -mac HMAC.
-"$OPENSSL" version | grep -q "^OpenSSL 3" || { echo "need OpenSSL 3 (brew install openssl@3; put it first on PATH or set OPENSSL=...)"; exit 1; }
+"$OPENSSL" version | grep -qE "^OpenSSL [34]\." || { echo "need OpenSSL 3+ (brew install openssl@3; put it first on PATH or set OPENSSL=...)"; exit 1; }
 
 DEK_HEX=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 UUID=3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b
