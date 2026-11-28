@@ -4,19 +4,21 @@
 //! request/response traffic here — the `/ws` NanoTDF channel stays on TCP/HTTP-1.1
 //! because classic WebSockets cannot ride HTTP/3.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::modules::tls_profile;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use bytes::Buf;
+#[cfg(test)]
+use crypto_profile_awslc4::rustls;
+use crypto_profile_awslc4::rustls::ServerConfig;
+use crypto_profile_awslc4::rustls::pki_types::pem::PemObject;
+use crypto_profile_awslc4::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use http::{Method, StatusCode};
 use nanotdf::{debug, info};
 use quinn::crypto::rustls::QuicServerConfig;
-use rustls::ServerConfig;
-use rustls_pemfile::{certs, pkcs8_private_keys};
 use tower::ServiceExt; // Router::oneshot
 
 /// `Alt-Svc` value advertising HTTP/3 on `port` for one day.
@@ -30,31 +32,10 @@ fn build_h3_rustls_config(
     cert_path: &str,
     key_path: &str,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let cert_chain = {
-        let f = File::open(cert_path)?;
-        let mut r = BufReader::new(f);
-        certs(&mut r).collect::<Result<Vec<_>, _>>()?
-    };
-    let key = {
-        let f = File::open(key_path)?;
-        let mut r = BufReader::new(f);
-        let mut keys = pkcs8_private_keys(&mut r).collect::<Result<Vec<_>, _>>()?;
-        if keys.is_empty() {
-            return Err("No PKCS#8 private key found for HTTP/3".into());
-        }
-        rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0))
-    };
+    let cert_chain = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from_pem_file(key_path)?);
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)?;
-
-    // 0-RTT (early data) is replayable (RFC 9001 §9.2, RFC 8470). Rewrap and
-    // media key-request are non-idempotent with no per-request replay guard, so
-    // refuse early data; the only cost is one extra RTT on session resumption.
-    config.max_early_data_size = 0;
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    Ok(config)
+    tls_profile::h3_server_config(cert_chain, key)
 }
 
 /// Global cap on concurrent QUIC connections. With per-connection streams also
@@ -358,7 +339,7 @@ mod e2e_tests {
     #[tokio::test]
     async fn h3_handshake_get_head_and_404() {
         // The bridge needs a process-default crypto provider (as main.rs installs).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        tls_profile::install_default_provider().unwrap();
 
         // Self-signed cert/key to temp files (run_h3_server loads from paths).
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -382,17 +363,24 @@ mod e2e_tests {
         // buffers the client's handshake datagrams until the endpoint starts
         // reading, and QUIC retransmission covers the brief startup gap.
 
-        // h3 client trusting any cert.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // h3 client trusting any cert, using the crypto-profile provider.
+        let provider = tls_profile::crypto_provider(false).unwrap();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let qcc = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            client_socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcc)));
 
         let conn = endpoint

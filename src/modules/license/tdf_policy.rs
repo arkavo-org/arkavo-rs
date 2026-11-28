@@ -8,13 +8,11 @@
 
 use super::LicenseError;
 use super::strict_json::has_unique_keys;
+use crate::modules::rsa_key::RsaPrivateKey;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
-use rand_core::OsRng;
-use rsa::{Oaep, RsaPrivateKey};
 use serde_json::Value;
-use sha1::Sha1;
 use sha2::Sha256;
 
 /// The policy member that makes a manifest profile v2 (ADR-0055 §3).
@@ -309,7 +307,7 @@ pub(super) fn unwrap_key(
         .and_then(Value::as_str)
         .ok_or(FORBIDDEN_MANIFEST)?;
     let wrapped = STANDARD.decode(wrapped).map_err(|_| FORBIDDEN_MANIFEST)?;
-    rsa.decrypt_blinded(&mut OsRng, Oaep::new::<Sha1>(), &wrapped)
+    rsa.decrypt_oaep_sha1(&wrapped)
         .map_err(|_| LicenseError::Forbidden("key unwrap failed"))
 }
 
@@ -372,13 +370,13 @@ pub(super) fn policy_subject(policy: &Value) -> Result<(String, Vec<String>), Li
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::pkcs8::DecodePrivateKey;
+    use crate::modules::rsa_key::RsaPublicKey;
     use serde_json::{Value, json};
 
     use crate::modules::license::fixtures::fixtures;
 
-    fn key() -> rsa::RsaPrivateKey {
-        rsa::RsaPrivateKey::from_pkcs8_pem(&fixtures().key_pem).unwrap()
+    fn key() -> RsaPrivateKey {
+        RsaPrivateKey::from_pkcs8_pem(&fixtures().key_pem).unwrap()
     }
     fn kas() -> Vec<String> {
         vec![normalize_kas_url("https://platform.arkavo.net").unwrap()]
@@ -621,11 +619,11 @@ mod tests {
     /// openssl, so a test can pair any keys with any component list.
     fn v2_manifest(policy: &str, keys: &[&[u8]]) -> Value {
         let b64 = STANDARD.encode(policy);
-        let public = rsa::RsaPublicKey::from(&key());
+        let public = RsaPublicKey::from(&key());
         let kaos: Vec<Value> = keys
             .iter()
             .map(|k| {
-                let wrapped = public.encrypt(&mut OsRng, Oaep::new::<Sha1>(), k).unwrap();
+                let wrapped = public.encrypt_oaep_sha1(k).unwrap();
                 json!({"type": "wrapped", "url": "https://platform.arkavo.net/kas", "protocol": "kas",
                        "wrappedKey": STANDARD.encode(wrapped),
                        "policyBinding": {"alg": "HS256", "hash": hmac_b64(k, b64.as_bytes())}})

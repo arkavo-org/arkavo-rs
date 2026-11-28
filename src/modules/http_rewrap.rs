@@ -1,4 +1,5 @@
 use crate::modules::crypto;
+use crate::modules::rsa_key::RsaPrivateKey;
 use axum::{
     Json,
     extract::{Query, State},
@@ -15,9 +16,7 @@ use opentdf_kas::{
 };
 use p256::{PublicKey as P256PublicKey, SecretKey, ecdh::EphemeralSecret};
 use rand_core::OsRng;
-use rsa::{Oaep, RsaPrivateKey};
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
 use std::sync::Arc;
 
 /// Server state shared with rewrap endpoint
@@ -573,10 +572,9 @@ fn process_rsa_unwrap(
         .into());
     }
 
-    // Unwrap DEK using RSA-OAEP with SHA-1 padding (OpenTDF compatibility)
-    let padding = Oaep::new::<Sha1>();
+    // Unwrap DEK using constant-time RSA-OAEP with SHA-1 padding (OpenTDF compatibility)
     let dek = rsa_private_key
-        .decrypt_blinded(&mut OsRng, padding, &wrapped_key_bytes)
+        .decrypt_oaep_sha1(&wrapped_key_bytes)
         .map_err(|e| format!("RSA decryption failed: {}", e))?;
 
     // Re-wrap DEK with session shared secret using AES-256-GCM

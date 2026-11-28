@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.9.7"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -25,7 +25,6 @@ codegen-units = 16
 lto = true
 
 [dependencies]
-elliptic-curve = "0.13.8"
 tokio = { version = "1.39.2", features = ["full"] }
 tokio-tungstenite = "0.24.0"
 futures-util = "0.3.30"
@@ -39,18 +38,17 @@ rand_core = "0.6.4"
 sha2 = "0.10.8"
 hmac = "0.12"
 hkdf = "0.12.4"
-tokio-rustls = "0.26"
-rustls = { version = "0.23", features = ["ring"] }
-rustls-pemfile = "2.0"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+crypto-profile-awslc4 = "0.10.2"
+aws-lc-rs = "1.19"
 env_logger = "0.11.5"
 log = "0.4.22"
 ink = "5.0.0"
-jsonwebtoken = { version = "11.1", features = ["rust_crypto"] }
+jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 async-nats = "0.51"
 redis = { version = "1.8.0", features = ["tokio-comp"] }
 flatbuffers = "24.12.23"
 scale = { package = "parity-scale-codec", version = "3.6.12", default-features = false, features = ["derive"] }
-scale-info = { version = "2.11.3", default-features = false, features = ["derive"], optional = true }
 bs58 = "0.5.1"
 axum = { version = "0.7", features = ["ws"] }
 tower = { version = "0.4", features = ["util"] }
@@ -77,12 +75,9 @@ aws-sdk-kms = { version = "1", optional = true, default-features = false, featur
 opentdf-crypto = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1", features = ["kem-ec"] }
 opentdf-protocol = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1" }
 opentdf-kas = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1" }
-rsa = { version = "0.9", features = ["sha2"] }
-sha1 = "0.10"
 z85 = "3.0"
 
 # Chain-driven KAS dependencies
-subxt = { version = "0.51", features = ["jsonrpsee"] }
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 blake2 = "0.10"
 secrecy = { version = "0.8", features = ["serde"] }
@@ -100,14 +95,14 @@ serde_bytes = "0.11"
 rml_rtmp = { git = "https://github.com/arkavo-org/rust-media-libs.git", tag = "v0.9.0" }
 rml_amf0 = { git = "https://github.com/arkavo-org/rust-media-libs.git", tag = "v0.9.0" }
 bytes = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "http2", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "http2", "charset"] }
 url = "2"
 
 # HTTP/3 (QUIC) — optional, enabled by the `http3` feature.
 # Versions mirror the proven authnz-rs (identity.arkavo.net) stack.
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
-quinn = { version = "0.11", optional = true }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs-fips", "bloom"] }
 http-body = { version = "1", optional = true }
 http = { version = "1", optional = true }
 

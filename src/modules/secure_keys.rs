@@ -8,8 +8,8 @@
 
 #![allow(dead_code)]
 
-use elliptic_curve::sec1::ToEncodedPoint;
 use p256::SecretKey;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use secrecy::{ExposeSecret, Secret};
 use std::fmt;
 
@@ -94,7 +94,7 @@ impl SecureEcPrivateKey {
     /// # Security
     /// The private key is only exposed within this function scope.
     pub fn perform_ecdh(&self, peer_public: &p256::PublicKey) -> Result<[u8; 32], KeyError> {
-        use elliptic_curve::point::AffineCoordinates;
+        use p256::elliptic_curve::point::AffineCoordinates;
 
         let secret_key = SecretKey::from_bytes(self.inner.expose_secret().into())
             .map_err(|e| KeyError::CryptoError(e.to_string()))?;
@@ -137,41 +137,33 @@ impl Clone for SecureEcPrivateKey {
     }
 }
 
-/// Secure wrapper for RSA private key.
+/// Secure wrapper for RSA private key (constant-time AWS-LC FIPS 4.x backend).
 ///
-/// The key material is automatically zeroized when dropped.
+/// The key material is managed and zeroized by AWS-LC when dropped.
 pub struct SecureRsaPrivateKey {
-    /// The RSA private key (boxed for size).
-    inner: Box<rsa::RsaPrivateKey>,
+    /// The constant-time RSA private key.
+    inner: crate::modules::rsa_key::RsaPrivateKey,
 }
 
 impl SecureRsaPrivateKey {
     /// Create from PKCS#8 PEM.
     pub fn from_pkcs8_pem(pem_content: &str) -> Result<Self, KeyError> {
-        use rsa::pkcs8::DecodePrivateKey;
+        let private_key = crate::modules::rsa_key::RsaPrivateKey::from_pkcs8_pem(pem_content)
+            .map_err(KeyError::InvalidFormat)?;
 
-        let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(pem_content)
-            .map_err(|e| KeyError::InvalidFormat(e.to_string()))?;
-
-        Ok(Self {
-            inner: Box::new(private_key),
-        })
+        Ok(Self { inner: private_key })
     }
 
     /// Get the public key in PEM format.
     pub fn public_key_pem(&self) -> Result<String, KeyError> {
-        use rsa::RsaPublicKey;
-
-        let public_key = RsaPublicKey::from(&*self.inner);
-        rsa::pkcs8::EncodePublicKey::to_public_key_pem(&public_key, Default::default())
-            .map_err(|e| KeyError::CryptoError(e.to_string()))
+        Ok(self.inner.public_key_pem())
     }
 
     /// Get a reference to the inner RSA private key.
     ///
     /// # Security
     /// Use with caution - do not log or persist the returned key.
-    pub fn as_inner(&self) -> &rsa::RsaPrivateKey {
+    pub fn as_inner(&self) -> &crate::modules::rsa_key::RsaPrivateKey {
         &self.inner
     }
 }
@@ -179,14 +171,6 @@ impl SecureRsaPrivateKey {
 impl fmt::Debug for SecureRsaPrivateKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecureRsaPrivateKey([REDACTED])")
-    }
-}
-
-impl Drop for SecureRsaPrivateKey {
-    fn drop(&mut self) {
-        // Note: The RSA key struct doesn't implement Zeroize directly,
-        // but the Box will be deallocated. For production, consider
-        // using a crate that provides zeroizing RSA keys.
     }
 }
 
