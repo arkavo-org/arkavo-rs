@@ -8,8 +8,8 @@
 
 #![allow(dead_code)]
 
-use elliptic_curve::sec1::ToEncodedPoint;
 use p256::SecretKey;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use secrecy::{ExposeSecret, Secret};
 use std::fmt;
 
@@ -94,7 +94,7 @@ impl SecureEcPrivateKey {
     /// # Security
     /// The private key is only exposed within this function scope.
     pub fn perform_ecdh(&self, peer_public: &p256::PublicKey) -> Result<[u8; 32], KeyError> {
-        use elliptic_curve::point::AffineCoordinates;
+        use p256::elliptic_curve::point::AffineCoordinates;
 
         let secret_key = SecretKey::from_bytes(self.inner.expose_secret().into())
             .map_err(|e| KeyError::CryptoError(e.to_string()))?;

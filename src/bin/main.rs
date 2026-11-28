@@ -38,6 +38,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use crypto_profile_awslc4::rustls;
 use crypto_profile_awslc4::rustls::ServerConfig;
+use crypto_profile_awslc4::rustls::pki_types::pem::PemObject;
 use flatbuffers::root;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{DecodingKey, Validation, decode};
@@ -48,7 +49,6 @@ use p256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
 use rand_core::{OsRng, RngCore};
 use redis::AsyncCommands;
 use redis::Client as RedisClient;
-use rustls_pemfile::{certs, pkcs8_private_keys};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::Arc;
@@ -1536,17 +1536,14 @@ fn load_rustls_config(
     key_path: &str,
     allow_tls12: bool,
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
-    use std::io::BufReader;
-
     info!("Loading TLS configuration...");
     info!("Certificate path: {}", cert_path);
     info!("Key path: {}", key_path);
 
     // Load certificates
-    let cert_file = std::fs::File::open(cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let cert_chain: Vec<rustls::pki_types::CertificateDer> =
-        certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    let cert_chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls::pki_types::CertificateDer::pem_file_iter(cert_path)?
+            .collect::<Result<Vec<_>, _>>()?;
 
     info!(
         "Certificate chain loaded: {} certificates",
@@ -1554,15 +1551,9 @@ fn load_rustls_config(
     );
 
     // Load private key
-    let key_file = std::fs::File::open(key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-    let mut keys = pkcs8_private_keys(&mut key_reader).collect::<Result<Vec<_>, _>>()?;
-
-    if keys.is_empty() {
-        return Err("No private keys found in key file".into());
-    }
-
-    let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0));
+    let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from_pem_file(key_path)?,
+    );
     info!("Private key loaded successfully");
 
     let config = rustls_server_config(cert_chain, private_key, allow_tls12)?;
@@ -3558,9 +3549,9 @@ mod tls_version_tests {
 mod tests {
     use std::error::Error;
 
-    use elliptic_curve::ScalarPrimitive;
-    use elliptic_curve::{CurveArithmetic, NonZeroScalar};
     use p256::NistP256;
+    use p256::elliptic_curve::ScalarPrimitive;
+    use p256::elliptic_curve::{CurveArithmetic, NonZeroScalar};
 
     use super::*;
 

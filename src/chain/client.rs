@@ -1,133 +1,228 @@
 //! Chain client for arkavo-node blockchain connectivity.
 //!
-//! This module provides a subxt-based client for querying SessionGrant data
-//! from the arkavo-node blockchain's access_registry Ink! contract.
+//! This module provides a lightweight Substrate JSON-RPC 2.0 client for querying
+//! `SessionGrant` data from the arkavo-node blockchain's `access_registry` Ink!
+//! contract (`chain_getHeader` and `state_getStorage`), without pulling in the
+//! heavy `subxt` / `smoldot` dependency tree.
 
 use crate::chain::error::ChainError;
 use crate::chain::types::SessionGrant;
 use crate::{debug, error, info};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use subxt::{OnlineClient, PolkadotConfig};
-use tokio::sync::RwLock;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-/// Chain client for querying session grants from arkavo-node.
+const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn ensure_tls_provider() {
+    use crypto_profile_awslc4::{Options, Profile, resolve, tls};
+    let mut opts = Options::default();
+    opts.pq_key_exchange_required = false;
+    if let Ok(resolved) = resolve(Profile::Fips1403, opts) {
+        let _ = tls::install_default(&resolved.tls);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcResponse {
+    result: Option<Value>,
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChainHeader {
+    number: String,
+}
+
+/// Chain client for querying session grants from arkavo-node via Substrate JSON-RPC 2.0.
 pub struct ChainClient {
-    /// The RPC URL for the chain node.
+    /// The RPC URL for the chain node (`http://`, `https://`, `ws://`, or `wss://`).
     rpc_url: String,
 
-    /// The subxt online client (lazy-initialized).
-    client: RwLock<Option<OnlineClient<PolkadotConfig>>>,
+    /// Reusable HTTP(S) JSON-RPC client (initialized lazily on first HTTP call).
+    http: OnceLock<reqwest::Client>,
+
+    /// Monotonic JSON-RPC request ID counter.
+    next_id: AtomicU64,
 
     /// Last known block number for health checking.
     last_known_block: AtomicU64,
-
-    /// Minimum number of peers required for healthy node.
-    min_peers: u32,
 }
 
 impl ChainClient {
     /// Create a new chain client.
     ///
-    /// Connection is established lazily on first query.
+    /// Connections are established lazily on first query.
     pub fn new(rpc_url: String) -> Self {
         Self {
             rpc_url,
-            client: RwLock::new(None),
+            http: OnceLock::new(),
+            next_id: AtomicU64::new(1),
             last_known_block: AtomicU64::new(0),
-            min_peers: 1,
         }
     }
 
-    /// Connect to the chain node.
+    fn http_client(&self) -> &reqwest::Client {
+        self.http.get_or_init(|| {
+            ensure_tls_provider();
+            reqwest::Client::builder()
+                .timeout(RPC_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    }
+
+    /// Connect to the chain node and verify it responds to `chain_getHeader`.
     pub async fn connect(&self) -> Result<(), ChainError> {
         info!("Connecting to chain RPC at {}", self.rpc_url);
+        self.validate_node_health().await?;
+        info!("Successfully connected to chain at {}", self.rpc_url);
+        Ok(())
+    }
 
-        let client = OnlineClient::<PolkadotConfig>::from_url(&self.rpc_url)
+    /// Send a JSON-RPC 2.0 request to the Substrate node and return the `result` field.
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        let raw = if self.rpc_url.starts_with("ws://") {
+            self.rpc_call_ws(&payload).await?
+        } else {
+            // Substrate nodes expose JSON-RPC over both HTTP and WS on the same
+            // port; map `wss://` to `https://` so TLS rides the process-default
+            // crypto-profile provider via reqwest.
+            let url = if let Some(rest) = self.rpc_url.strip_prefix("wss://") {
+                format!("https://{rest}")
+            } else {
+                self.rpc_url.clone()
+            };
+            self.rpc_call_http(&url, &payload).await?
+        };
+
+        parse_rpc_result(&raw)
+    }
+
+    async fn rpc_call_http(&self, url: &str, payload: &Value) -> Result<String, ChainError> {
+        let response = self
+            .http_client()
+            .post(url)
+            .json(payload)
+            .send()
             .await
             .map_err(|e| ChainError::ConnectionFailed {
                 url: self.rpc_url.clone(),
                 reason: e.to_string(),
             })?;
 
-        // Validate node health on connect
-        self.validate_node_health_internal(&client).await?;
-
-        let mut guard = self.client.write().await;
-        *guard = Some(client);
-
-        info!("Successfully connected to chain at {}", self.rpc_url);
-        Ok(())
-    }
-
-    /// Get or create the client connection.
-    async fn get_client(&self) -> Result<OnlineClient<PolkadotConfig>, ChainError> {
-        // Try to get existing client
-        {
-            let guard = self.client.read().await;
-            if let Some(client) = guard.as_ref() {
-                return Ok(client.clone());
-            }
+        if !response.status().is_success() {
+            return Err(ChainError::RpcError(format!(
+                "HTTP {} from chain RPC",
+                response.status()
+            )));
         }
 
-        // Need to connect
-        self.connect().await?;
+        response
+            .text()
+            .await
+            .map_err(|e| ChainError::RpcError(e.to_string()))
+    }
 
-        let guard = self.client.read().await;
-        guard.clone().ok_or_else(|| ChainError::ConnectionFailed {
-            url: self.rpc_url.clone(),
-            reason: "Failed to establish connection".to_string(),
+    async fn rpc_call_ws(&self, payload: &Value) -> Result<String, ChainError> {
+        let (mut ws, _) =
+            tokio::time::timeout(RPC_TIMEOUT, tokio_tungstenite::connect_async(&self.rpc_url))
+                .await
+                .map_err(|_| ChainError::ConnectionFailed {
+                    url: self.rpc_url.clone(),
+                    reason: "WebSocket connect timed out".to_string(),
+                })?
+                .map_err(|e| ChainError::ConnectionFailed {
+                    url: self.rpc_url.clone(),
+                    reason: e.to_string(),
+                })?;
+
+        ws.send(WsMessage::Text(payload.to_string()))
+            .await
+            .map_err(|e| ChainError::RpcError(e.to_string()))?;
+
+        let response = tokio::time::timeout(RPC_TIMEOUT, async {
+            while let Some(msg) = ws.next().await {
+                match msg.map_err(|e| ChainError::RpcError(e.to_string()))? {
+                    WsMessage::Text(text) => return Ok(text),
+                    WsMessage::Binary(bin) => {
+                        return String::from_utf8(bin)
+                            .map_err(|e| ChainError::RpcError(e.to_string()));
+                    }
+                    WsMessage::Ping(data) => {
+                        let _ = ws.send(WsMessage::Pong(data)).await;
+                    }
+                    WsMessage::Close(_) => {
+                        return Err(ChainError::RpcError(
+                            "WebSocket closed before RPC response".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(ChainError::RpcError(
+                "WebSocket stream ended without response".to_string(),
+            ))
         })
+        .await
+        .map_err(|_| ChainError::RpcError("WebSocket RPC response timed out".to_string()))??;
+
+        let _ = ws.close(None).await;
+        Ok(response)
+    }
+
+    /// Fetch the latest block number via `chain_getHeader`.
+    async fn fetch_block_number(&self) -> Result<u64, ChainError> {
+        let result = self.rpc_call("chain_getHeader", json!([])).await?;
+        parse_header_block_number(&result)
     }
 
     /// Get the current block number.
     pub async fn current_block(&self) -> Result<u64, ChainError> {
-        let client = self.get_client().await?;
-
-        let block = client
-            .at_current_block()
-            .await
-            .map_err(|e| ChainError::RpcError(e.to_string()))?;
-
-        let block_number = block.block_number();
+        let block_number = self.fetch_block_number().await?;
         self.last_known_block.store(block_number, Ordering::Relaxed);
-
         Ok(block_number)
     }
 
     /// Query a session grant from the chain.
     ///
-    /// This queries the access_registry contract's storage for the session.
+    /// This queries the `access_registry` contract's storage for the session
+    /// via `state_getStorage`.
     pub async fn get_session_grant(
         &self,
         session_id: &[u8; 32],
     ) -> Result<Option<SessionGrant>, ChainError> {
-        let client = self.get_client().await?;
+        self.validate_node_health().await?;
 
-        // Validate node health before querying
-        self.validate_node_health_internal(&client).await?;
-
-        // Query contract storage
-        // Note: This is a simplified implementation. In production, you would
-        // use subxt's contract API with the proper contract metadata/ABI.
         let storage_key = self.compute_session_storage_key(session_id);
+        let key_hex = format!("0x{}", hex::encode(&storage_key));
 
         debug!(
             "Querying session {} with storage key {}",
             hex::encode(session_id),
-            hex::encode(&storage_key)
+            key_hex
         );
 
-        let block = client
-            .at_current_block()
-            .await
-            .map_err(|e| ChainError::RpcError(e.to_string()))?;
-
-        // Query raw storage
-        let storage_data = match block.storage().fetch_raw(storage_key).await {
-            Ok(data) => Some(data),
-            Err(subxt::error::StorageError::NoValueFound) => None,
-            Err(e) => return Err(ChainError::RpcError(e.to_string())),
-        };
+        let result = self.rpc_call("state_getStorage", json!([key_hex])).await?;
+        let storage_data = parse_storage_bytes(&result)?;
 
         match storage_data {
             Some(data) => {
@@ -140,22 +235,11 @@ impl ChainClient {
 
     /// Validate that the chain node is healthy and synced.
     pub async fn validate_node_health(&self) -> Result<(), ChainError> {
-        let client = self.get_client().await?;
-        self.validate_node_health_internal(&client).await
+        let current_block = self.fetch_block_number().await?;
+        self.check_block_progression(current_block)
     }
 
-    /// Internal health validation.
-    async fn validate_node_health_internal(
-        &self,
-        client: &OnlineClient<PolkadotConfig>,
-    ) -> Result<(), ChainError> {
-        // Check block height is progressing (simplified health check)
-        let block = client
-            .at_current_block()
-            .await
-            .map_err(|e| ChainError::RpcError(e.to_string()))?;
-
-        let current_block = block.block_number();
+    fn check_block_progression(&self, current_block: u64) -> Result<(), ChainError> {
         let last_known = self.last_known_block.load(Ordering::Relaxed);
 
         // Allow some margin for block time variance
@@ -173,7 +257,6 @@ impl ChainClient {
         self.last_known_block
             .store(current_block, Ordering::Relaxed);
         debug!("Node health OK: block {}", current_block);
-
         Ok(())
     }
 
@@ -247,8 +330,6 @@ impl ChainClient {
     ) -> Result<SessionGrant, ChainError> {
         use scale::Decode;
 
-        // Decode the session grant structure
-        // Note: This assumes the chain storage format matches our SessionGrant
         #[derive(Decode)]
         struct ChainSessionGrant {
             eph_pub_key: Vec<u8>,
@@ -269,6 +350,42 @@ impl ChainClient {
             is_revoked: chain_grant.is_revoked,
             created_at_block: chain_grant.created_at_block,
         })
+    }
+}
+
+fn parse_rpc_result(raw: &str) -> Result<Value, ChainError> {
+    let resp: JsonRpcResponse =
+        serde_json::from_str(raw).map_err(|e| ChainError::RpcError(e.to_string()))?;
+    if let Some(err) = resp.error {
+        return Err(ChainError::RpcError(format!(
+            "RPC error {}: {}",
+            err.code, err.message
+        )));
+    }
+    Ok(resp.result.unwrap_or(Value::Null))
+}
+
+fn parse_header_block_number(result: &Value) -> Result<u64, ChainError> {
+    let header: ChainHeader = serde_json::from_value(result.clone())
+        .map_err(|e| ChainError::DecodeError(format!("invalid chain_getHeader response: {e}")))?;
+    let hex_num = header.number.trim_start_matches("0x");
+    u64::from_str_radix(hex_num, 16).map_err(|e| {
+        ChainError::DecodeError(format!("invalid block number '{}': {e}", header.number))
+    })
+}
+
+fn parse_storage_bytes(result: &Value) -> Result<Option<Vec<u8>>, ChainError> {
+    match result {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.strip_prefix("0x").unwrap_or(s);
+            let bytes = hex::decode(trimmed)
+                .map_err(|e| ChainError::DecodeError(format!("invalid storage hex: {e}")))?;
+            Ok(Some(bytes))
+        }
+        other => Err(ChainError::DecodeError(format!(
+            "unexpected state_getStorage result: {other}"
+        ))),
     }
 }
 
@@ -294,14 +411,11 @@ mod tests {
         let session_id = [0xABu8; 32];
         let key = client.compute_session_storage_key(&session_id);
 
-        // Ink! Mapping storage key is a 32-byte blake2_256 hash
         assert_eq!(key.len(), 32);
 
-        // Verify deterministic output
         let key2 = client.compute_session_storage_key(&session_id);
         assert_eq!(key, key2);
 
-        // Different session_id should produce different key
         let other_session_id = [0xCDu8; 32];
         let other_key = client.compute_session_storage_key(&other_session_id);
         assert_ne!(key, other_key);
@@ -309,25 +423,52 @@ mod tests {
 
     #[test]
     fn test_twox_128() {
-        // Test the twox_128 helper function
         let data = b"test_data";
         let hash = ChainClient::twox_128(data);
         assert_eq!(hash.len(), 16);
-
-        // Verify deterministic output
-        let hash2 = ChainClient::twox_128(data);
-        assert_eq!(hash, hash2);
+        assert_eq!(hash, ChainClient::twox_128(data));
     }
 
     #[test]
     fn test_blake2_128() {
-        // Test the blake2_128 helper function
         let data = b"test_data";
         let hash = ChainClient::blake2_128(data);
         assert_eq!(hash.len(), 16);
+        assert_eq!(hash, ChainClient::blake2_128(data));
+    }
 
-        // Verify deterministic output
-        let hash2 = ChainClient::blake2_128(data);
-        assert_eq!(hash, hash2);
+    #[test]
+    fn test_json_rpc_parsing_and_block_regression() {
+        let header_val =
+            parse_rpc_result(r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x2a"}}"#).unwrap();
+        assert_eq!(parse_header_block_number(&header_val).unwrap(), 42);
+
+        let null_val = parse_rpc_result(r#"{"jsonrpc":"2.0","id":2,"result":null}"#).unwrap();
+        assert_eq!(parse_storage_bytes(&null_val).unwrap(), None);
+
+        let data_val =
+            parse_rpc_result(r#"{"jsonrpc":"2.0","id":3,"result":"0xdeadbeef"}"#).unwrap();
+        assert_eq!(
+            parse_storage_bytes(&data_val).unwrap(),
+            Some(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+
+        assert!(
+            parse_rpc_result(
+                r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found"}}"#
+            )
+            .is_err()
+        );
+
+        let client = ChainClient::new("http://localhost:9944".to_string());
+        assert!(client.check_block_progression(100).is_ok());
+        assert!(client.check_block_progression(99).is_ok());
+        assert!(matches!(
+            client.check_block_progression(96),
+            Err(ChainError::BlockRegression {
+                current: 96,
+                expected: 99
+            })
+        ));
     }
 }

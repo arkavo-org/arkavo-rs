@@ -4,8 +4,6 @@
 //! request/response traffic here — the `/ws` NanoTDF channel stays on TCP/HTTP-1.1
 //! because classic WebSockets cannot ride HTTP/3.
 
-use std::fs::File;
-use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -13,12 +11,14 @@ use crate::modules::tls_profile;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use bytes::Buf;
+#[cfg(test)]
 use crypto_profile_awslc4::rustls;
 use crypto_profile_awslc4::rustls::ServerConfig;
+use crypto_profile_awslc4::rustls::pki_types::pem::PemObject;
+use crypto_profile_awslc4::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use http::{Method, StatusCode};
 use nanotdf::{debug, info};
 use quinn::crypto::rustls::QuicServerConfig;
-use rustls_pemfile::{certs, pkcs8_private_keys};
 use tower::ServiceExt; // Router::oneshot
 
 /// `Alt-Svc` value advertising HTTP/3 on `port` for one day.
@@ -32,20 +32,8 @@ fn build_h3_rustls_config(
     cert_path: &str,
     key_path: &str,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let cert_chain = {
-        let f = File::open(cert_path)?;
-        let mut r = BufReader::new(f);
-        certs(&mut r).collect::<Result<Vec<_>, _>>()?
-    };
-    let key = {
-        let f = File::open(key_path)?;
-        let mut r = BufReader::new(f);
-        let mut keys = pkcs8_private_keys(&mut r).collect::<Result<Vec<_>, _>>()?;
-        if keys.is_empty() {
-            return Err("No PKCS#8 private key found for HTTP/3".into());
-        }
-        rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0))
-    };
+    let cert_chain = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from_pem_file(key_path)?);
 
     tls_profile::h3_server_config(cert_chain, key)
 }
