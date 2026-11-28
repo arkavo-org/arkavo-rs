@@ -22,7 +22,7 @@ fn ensure_tls_provider() {
     use crypto_profile_awslc4::{Options, Profile, resolve, tls};
     let mut opts = Options::default();
     opts.pq_key_exchange_required = false;
-    if let Ok(resolved) = resolve(Profile::Fips1403, opts) {
+    if let Ok(resolved) = resolve(Profile::Preferred, opts) {
         let _ = tls::install_default(&resolved.tls);
     }
 }
@@ -77,8 +77,9 @@ impl ChainClient {
             ensure_tls_provider();
             reqwest::Client::builder()
                 .timeout(RPC_TIMEOUT)
+                .min_tls_version(reqwest::tls::Version::TLS_1_3)
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .expect("chain RPC reqwest client must build with TLS 1.3 floor")
         })
     }
 
