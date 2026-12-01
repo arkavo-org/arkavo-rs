@@ -72,7 +72,7 @@ rcgen = { version = "0.13", optional = true, default-features = false, features 
 aws-sdk-kms = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 # opentdf-rs v0.16.1 - NanoTDF and KAS support
 # Source: https://github.com/arkavo-org/opentdf-rs/releases/tag/0.16.1
-opentdf-crypto = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1", features = ["kem-ec"] }
+opentdf-crypto = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.21.0", features = ["kem-ec"] }
 opentdf-protocol = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1" }
 opentdf-kas = { git = "https://github.com/arkavo-org/opentdf-rs", tag = "0.16.1" }
 z85 = "3.0"
