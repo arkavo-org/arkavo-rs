@@ -35,13 +35,13 @@ jobs:
       - name: test (c2pa_signing)
         # c2pa_signing is off by default, so the step above never compiles the
         # C2PA signing, KMS signer and validation tests.
-        run: cargo test --lib --bin arks --features c2pa_signing
+        run: cargo test --lib --bin arks --features c2pa_signing,kas_kms
       - name: lint
         # Exclude fairplay feature: requires Apple SDK binaries not in repository
         # Only lint arkavo-rs package: excludes fpssdk (Apple copyrighted vendor code)
         # Allow unexpected-cfgs: ink macros use cfg(feature = "std") which isn't in our features
         # c2pa_signing and http3 too (fairplay needs Apple's library, not in CI)
-        run: cargo clippy --package arkavo-rs --lib --bin arks --features c2pa_signing,http3 -- -D warnings -A mismatched-lifetime-syntaxes -A unexpected-cfgs
+        run: cargo clippy --package arkavo-rs --lib --bin arks --features c2pa_signing,http3,kas_kms -- -D warnings -A mismatched-lifetime-syntaxes -A unexpected-cfgs
       - name: release typecheck (all features)
         # `cargo check --release` activates #[cfg(not(debug_assertions))] code
         # that the default debug build skips. Includes fairplay-gated paths:
@@ -64,7 +64,7 @@ jobs:
         # Build with c2pa_signing (no native deps); fairplay needs Apple SDK
         # binaries not available in CI and is covered by the release typecheck.
         run: |
-          cargo build --release --target x86_64-unknown-linux-gnu --bin arks --features c2pa_signing
+          cargo build --release --target x86_64-unknown-linux-gnu --bin arks --features c2pa_signing,kas_kms
           strip target/x86_64-unknown-linux-gnu/release/arks
       - name: Upload artifact
         uses: actions/upload-artifact@v7

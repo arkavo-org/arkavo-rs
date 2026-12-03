@@ -13,13 +13,12 @@ mod modules;
 
 #[cfg(feature = "c2pa_signing")]
 use modules::c2pa_signing;
+use modules::crypto::custom_ecdh;
 use modules::{
     authzen, cbor_protocol, http_rewrap, media_api, moderation, ntdf_token, owner_kas,
     platform_proxy,
 };
-use opentdf_kas::{
-    NanoTdfVersion, compute_nanotdf_salt, custom_ecdh, detect_nanotdf_version, rewrap_dek,
-};
+use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
 use crate::contracts::content_rating::content_rating::{
     AgeLevel, ContentRating, Rating, RatingLevel,
@@ -792,12 +791,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             (None, None)
         };
 
+    // ML-KEM-1024 KAS key in AWS KMS for `mlkem-wrapped` Standard TDF (CNSA 2.0)
+    let kas_mlkem_key = load_kas_mlkem_key().await;
+
     // Create HTTP rewrap state with chain validator
     let rewrap_state = Arc::new(http_rewrap::RewrapState {
         kas_ec_private_key: kas_private_key,
         kas_ec_public_key_pem: kas_public_key_pem,
         kas_rsa_private_key,
         kas_rsa_public_key_pem,
+        kas_mlkem_key,
         oauth_public_key_pem,
         chain_validator: chain_validator.clone(),
     });
@@ -3065,6 +3068,40 @@ fn init_kas_keys(key_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     KAS_KEYS
         .set(Arc::new(kas_keys))
         .map_err(|_| "KAS keys already initialized".into())
+}
+
+/// The ML-KEM-1024 KAS key named by `KAS_MLKEM_KMS_KEY_ID` (an AWS KMS
+/// `ML_KEM_1024` key id, ARN or alias), with `kid` from `KAS_MLKEM_KID`
+/// (default `mlkem:1024`). Unset: no ML-KEM key, and `mlkem-wrapped` key
+/// access objects are refused.
+async fn load_kas_mlkem_key() -> Option<modules::kas_mlkem::MlKemKasKey> {
+    let key_id = env::var("KAS_MLKEM_KMS_KEY_ID").ok()?;
+    let kid =
+        env::var("KAS_MLKEM_KID").unwrap_or_else(|_| modules::kas_mlkem::DEFAULT_KID.to_string());
+    #[cfg(feature = "kas_kms")]
+    {
+        match modules::kas_mlkem::MlKemKasKey::kms(kid, key_id).await {
+            Ok(key) => {
+                info!("KAS ML-KEM-1024 key loaded from KMS (kid {})", key.kid());
+                Some(key)
+            }
+            Err(e) => {
+                error!(
+                    "KAS ML-KEM-1024 key not loaded: {}. ML-KEM support disabled.",
+                    e
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "kas_kms"))]
+    {
+        let _ = (key_id, kid);
+        error!(
+            "KAS_MLKEM_KMS_KEY_ID is set but arks was built without kas_kms. ML-KEM support disabled."
+        );
+        None
+    }
 }
 
 fn load_rsa_key(

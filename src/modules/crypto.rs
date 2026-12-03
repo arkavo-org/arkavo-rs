@@ -252,3 +252,18 @@ mod tests {
         assert!(result.is_err());
     }
 }
+
+/// NanoTDF ECDH: the x-coordinate of `private_key * public_key` as the raw
+/// shared secret, as OpenTDFKit and `opentdf_kas::custom_ecdh` compute it.
+///
+/// arks pins `p256` 0.13 while `opentdf-kas` 0.24 is on `p256` 0.14, so the
+/// agreement is done here on arks' own key types instead of converting keys
+/// between the two crate versions.
+pub fn custom_ecdh(
+    private_key: &p256::SecretKey,
+    public_key: &PublicKey,
+) -> Result<Vec<u8>, opentdf_kas::KasServerError> {
+    let shared =
+        p256::ecdh::diffie_hellman(private_key.to_nonzero_scalar(), public_key.as_affine());
+    Ok(shared.raw_secret_bytes().to_vec())
+}

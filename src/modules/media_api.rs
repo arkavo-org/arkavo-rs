@@ -965,6 +965,7 @@ mod license_pipeline_tests {
             kas_ec_public_key_pem: String::new(),
             kas_rsa_private_key: Some(rsa),
             kas_rsa_public_key_pem: None,
+            kas_mlkem_key: None,
             oauth_public_key_pem: None,
             chain_validator: None,
         })
@@ -1745,6 +1746,7 @@ mod session_auth_tests {
                 kas_ec_public_key_pem: String::new(),
                 kas_rsa_private_key: None,
                 kas_rsa_public_key_pem: None,
+                kas_mlkem_key: None,
                 oauth_public_key_pem: None,
                 chain_validator: None,
             }),

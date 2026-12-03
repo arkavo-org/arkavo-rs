@@ -16,6 +16,7 @@ pub mod fairplay;
 pub mod h3;
 pub mod http_client;
 pub mod http_rewrap;
+pub mod kas_mlkem;
 pub mod license;
 pub mod media_api;
 pub mod moderation;

@@ -1,4 +1,6 @@
 use crate::modules::crypto;
+use crate::modules::crypto::custom_ecdh;
+use crate::modules::kas_mlkem::{self, MlKemKasKey};
 use crate::modules::rsa_key::RsaPrivateKey;
 use axum::{
     Json,
@@ -11,8 +13,7 @@ use nanotdf::BinaryParser;
 use nanotdf::chain::{ChainValidationRequest, SessionValidator, ValidationError};
 use nanotdf::{error, info, warn};
 use opentdf_kas::{
-    NanoTdfVersion, compute_nanotdf_salt, custom_ecdh, detect_nanotdf_version, rewrap_dek,
-    rewrap_dek_simple,
+    NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek, rewrap_dek_simple,
 };
 use p256::{PublicKey as P256PublicKey, SecretKey, ecdh::EphemeralSecret};
 use rand_core::OsRng;
@@ -25,6 +26,8 @@ pub struct RewrapState {
     pub kas_ec_public_key_pem: String,
     pub kas_rsa_private_key: Option<RsaPrivateKey>,
     pub kas_rsa_public_key_pem: Option<String>,
+    /// ML-KEM-1024 key for `mlkem-wrapped` Standard TDF key access objects
+    pub kas_mlkem_key: Option<MlKemKasKey>,
     pub oauth_public_key_pem: Option<String>, // Optional OAuth public key for JWT validation
     pub chain_validator: Option<Arc<dyn SessionValidator>>, // Chain-driven session validator
 }
@@ -32,6 +35,7 @@ pub struct RewrapState {
 /// Signed rewrap request wrapper (outer envelope)
 #[derive(Debug, Deserialize)]
 pub struct SignedRewrapRequest {
+    #[serde(alias = "signedRequestToken")]
     pub signed_request_token: String,
 }
 
@@ -79,11 +83,50 @@ pub struct KeyAccessObjectWrapper {
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct KeyAccessObject {
-    pub header: String, // Base64-encoded NanoTDF header
+    /// Base64-encoded NanoTDF header (NanoTDF and the legacy RSA path)
+    #[serde(default)]
+    pub header: String,
     #[serde(rename = "type")]
     pub type_field: String,
     pub url: String,
     pub protocol: String,
+    /// Base64 `wrappedKey` (Standard TDF `mlkem-wrapped`)
+    #[serde(default, rename = "wrappedKey")]
+    pub wrapped_key: Option<String>,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(default, rename = "policyBinding")]
+    pub policy_binding: Option<PolicyBindingField>,
+}
+
+/// `policyBinding` as an object (`{"hash", "alg"|"algorithm"}`) or, in older
+/// writers, the bare base64 hash.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum PolicyBindingField {
+    Object { hash: String },
+    Hash(String),
+}
+
+impl PolicyBindingField {
+    pub fn hash(&self) -> &str {
+        match self {
+            PolicyBindingField::Object { hash } | PolicyBindingField::Hash(hash) => hash,
+        }
+    }
+}
+
+/// Key access object type of the OpenTDF platform's direct ML-KEM wrap.
+pub const MLKEM_WRAPPED: &str = "mlkem-wrapped";
+
+/// The base64 field that chain validation's `chain_header_hash` covers: the
+/// NanoTDF header, or the `wrappedKey` of an `mlkem-wrapped` key access object.
+fn dpop_bound_field(kao: &KeyAccessObject) -> &str {
+    if kao.type_field == MLKEM_WRAPPED {
+        kao.wrapped_key.as_deref().unwrap_or("")
+    } else {
+        &kao.header
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +222,28 @@ pub async fn kas_public_key_handler(
         algorithm, format, is_legacy
     );
 
+    // ML-KEM: only the CNSA 2.0 parameter set is served
+    if algorithm.starts_with("mlkem") {
+        let Some(ref key) = state.kas_mlkem_key else {
+            warn!("ML-KEM key requested but not configured");
+            return Err(ErrorResponse {
+                error: "not_found".to_string(),
+                message: "no default key for algorithm mlkem:1024".to_string(),
+            });
+        };
+        if algorithm != "mlkem:1024" {
+            return Err(ErrorResponse {
+                error: "invalid_argument".to_string(),
+                message: format!("Unsupported algorithm: {algorithm}. Use 'mlkem:1024'"),
+            });
+        }
+        let kid = (!is_legacy).then(|| key.kid().to_string());
+        return Ok(Json(PublicKeyResponse {
+            public_key: key.public_key_pem().to_string(),
+            kid,
+        }));
+    }
+
     // Normalize algorithm to determine key type
     let is_rsa = algorithm.starts_with("rsa") || algorithm == "rsa";
     let is_ec = algorithm.starts_with("ec") || algorithm == "ec" || algorithm.contains("secp256");
@@ -207,7 +272,7 @@ pub async fn kas_public_key_handler(
         return Err(ErrorResponse {
             error: "invalid_argument".to_string(),
             message: format!(
-                "Unsupported algorithm: {}. Use 'ec:secp256r1' or 'rsa:2048'",
+                "Unsupported algorithm: {}. Use 'ec:secp256r1', 'rsa:2048' or 'mlkem:1024'",
                 algorithm
             ),
         });
@@ -292,12 +357,14 @@ pub async fn rewrap_handler(
             });
         }
 
-        // Get the actual header bytes from the first request
+        // Get the actual header bytes from the first request. An
+        // `mlkem-wrapped` key access object has no NanoTDF header, so the
+        // binding covers its `wrappedKey` (the DER envelope) instead.
         let header_bytes = unsigned_request
             .requests
             .first()
             .and_then(|r| r.key_access_objects.first())
-            .map(|kao| base64::decode(&kao.key_access_object.header))
+            .map(|kao| base64::decode(dpop_bound_field(&kao.key_access_object)))
             .transpose()
             .map_err(|e| ErrorResponse {
                 error: "invalid_request".to_string(),
@@ -406,7 +473,19 @@ pub async fn rewrap_handler(
         }
     }
 
-    // 3. Parse client public key from PEM
+    // 3. ML-KEM client session key: every key stays post-quantum, no ECDH session
+    match kas_mlkem::client_key_is_mlkem_1024(&unsigned_request.client_public_key) {
+        Some(true) => return Ok(Json(mlkem_rewrap(&state, unsigned_request).await)),
+        Some(false) => {
+            return Err(ErrorResponse {
+                error: "invalid_request".to_string(),
+                message: "ML-KEM clientPublicKey must be ML-KEM-1024".to_string(),
+            });
+        }
+        None => {}
+    }
+
+    // 3b. Parse the EC client public key from PEM
     let client_public_key = parse_pem_public_key(&unsigned_request.client_public_key)?;
 
     // 4. Generate ephemeral session key pair
@@ -464,6 +543,93 @@ pub async fn rewrap_handler(
     }))
 }
 
+/// Rewrap for an ML-KEM-1024 `clientPublicKey`: each `mlkem-wrapped` key
+/// access object is unwrapped (KMS `Decapsulate` in production), its policy
+/// binding checked, and the DEK wrapped to the client's ML-KEM-1024 key as
+/// another `mlkem-wrapped` envelope. `sessionPublicKey` is empty.
+async fn mlkem_rewrap(state: &RewrapState, request: UnsignedRewrapRequest) -> RewrapResponse {
+    let mut responses = Vec::new();
+    for request_entry in request.requests {
+        let mut results = Vec::new();
+        for kao_wrapper in &request_entry.key_access_objects {
+            let id = kao_wrapper.key_access_object_id.clone();
+            match mlkem_rewrap_one(
+                state,
+                &kao_wrapper.key_access_object,
+                &request_entry.policy.body,
+                &request.client_public_key,
+            )
+            .await
+            {
+                Ok(wrapped) => results.push(KASResult {
+                    key_access_object_id: id,
+                    status: "permit".to_string(),
+                    kas_wrapped_key: Some(wrapped),
+                    metadata: None,
+                }),
+                Err(e) => {
+                    error!("ML-KEM rewrap failed: {}", e);
+                    results.push(KASResult {
+                        key_access_object_id: id,
+                        status: "fail".to_string(),
+                        kas_wrapped_key: None,
+                        metadata: Some(serde_json::json!({ "error": e })),
+                    });
+                }
+            }
+        }
+        responses.push(ResponsePolicyEntry {
+            policy_id: request_entry.policy.id,
+            results,
+        });
+    }
+    RewrapResponse {
+        responses,
+        session_public_key: String::new(),
+        schema_version: "1.0.0".to_string(),
+    }
+}
+
+async fn mlkem_rewrap_one(
+    state: &RewrapState,
+    kao: &KeyAccessObject,
+    base64_policy: &str,
+    client_public_key_pem: &str,
+) -> Result<String, String> {
+    if kao.type_field != MLKEM_WRAPPED {
+        return Err(format!(
+            "an ML-KEM clientPublicKey is only used with {MLKEM_WRAPPED} key access objects, not {:?}",
+            kao.type_field
+        ));
+    }
+    let key = state
+        .kas_mlkem_key
+        .as_ref()
+        .ok_or("ML-KEM key not configured")?;
+    if let Some(kid) = kao.kid.as_deref()
+        && !kid.is_empty()
+        && kid != key.kid()
+    {
+        return Err(format!("unknown kid {kid:?}"));
+    }
+    let wrapped = kao
+        .wrapped_key
+        .as_deref()
+        .ok_or("wrappedKey is required")
+        .and_then(|b64| base64::decode(b64).map_err(|_| "wrappedKey is not base64"))?;
+    let binding = kao
+        .policy_binding
+        .as_ref()
+        .ok_or("policyBinding is required")?;
+    let dek = key
+        .unwrap(&wrapped, base64_policy, binding.hash())
+        .await
+        .map_err(|e| e.to_string())?;
+    let rewrapped = opentdf_kas::mlkem_rewrap_for_client(&dek, client_public_key_pem)
+        .map_err(|e| e.to_string())?;
+    Ok(base64::encode(&rewrapped))
+}
+
 /// Process a single key access object
 fn process_key_access_object(
     kao_wrapper: &KeyAccessObjectWrapper,
@@ -471,6 +637,10 @@ fn process_key_access_object(
     state: &Arc<RewrapState>,
     session_shared_secret: &[u8],
 ) -> Result<String, Box<dyn std::error::Error>> {
+    if kao_wrapper.key_access_object.type_field == MLKEM_WRAPPED {
+        return Err(format!("{MLKEM_WRAPPED} needs an ML-KEM-1024 clientPublicKey").into());
+    }
+
     // Determine algorithm type based on request
     // Per OpenTDF spec: empty algorithm indicates Standard TDF with RSA-OAEP
     // NanoTDF explicitly uses "ec:secp256r1" format
@@ -652,5 +822,174 @@ mod base64 {
 
     pub fn decode(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
         STANDARD.decode(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::base64::Engine as _;
+    use ::base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use hmac::{Hmac, Mac};
+    use opentdf_crypto::MlKemLevel;
+    use opentdf_kas::KasMlKemKeypair;
+    use sha2::Sha256;
+
+    const DEK: &[u8] = &[0x5a; 32];
+
+    fn state() -> (Arc<RewrapState>, String) {
+        let keypair = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+        let key = MlKemKasKey::local(kas_mlkem::DEFAULT_KID, keypair).unwrap();
+        let pem = key.public_key_pem().to_string();
+        let state = Arc::new(RewrapState {
+            kas_ec_private_key: SecretKey::random(&mut OsRng),
+            kas_ec_public_key_pem: String::new(),
+            kas_rsa_private_key: None,
+            kas_rsa_public_key_pem: None,
+            kas_mlkem_key: Some(key),
+            oauth_public_key_pem: None,
+            chain_validator: None,
+        });
+        (state, pem)
+    }
+
+    fn binding(dek: &[u8], policy_b64: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(dek).unwrap();
+        mac.update(policy_b64.as_bytes());
+        STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    /// Unsigned token (the handler skips signature checks with no OAuth key).
+    fn signed(body: serde_json::Value) -> SignedRewrapRequest {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+        let now = chrono::Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "requestBody": body.to_string(),
+            "iat": now,
+            "exp": now + 60,
+        });
+        let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+        SignedRewrapRequest {
+            signed_request_token: format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode(b"x")),
+        }
+    }
+
+    fn request(
+        client_pem: &str,
+        kas_pem: &str,
+        policy_binding: Option<String>,
+    ) -> serde_json::Value {
+        let wrapped = opentdf_kas::mlkem_rewrap_for_client(DEK, kas_pem).unwrap();
+        let policy = STANDARD.encode(br#"{"uuid":"p1","body":{"dataAttributes":[]}}"#);
+        let binding = policy_binding.unwrap_or_else(|| binding(DEK, &policy));
+        serde_json::json!({
+            "clientPublicKey": client_pem,
+            "requests": [{
+                "algorithm": "mlkem:1024",
+                "policy": { "id": "policy-1", "body": policy },
+                "keyAccessObjects": [{
+                    "keyAccessObjectId": "kao-0",
+                    "keyAccessObject": {
+                        "type": MLKEM_WRAPPED,
+                        "url": "https://platform.arkavo.net",
+                        "protocol": "kas",
+                        "wrappedKey": STANDARD.encode(&wrapped),
+                        "kid": kas_mlkem::DEFAULT_KID,
+                        "policyBinding": { "alg": "HS256", "hash": binding },
+                    },
+                }],
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn mlkem_client_gets_the_dek_wrapped_to_its_mlkem_1024_key() {
+        let (state, kas_pem) = state();
+        let client = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+        let body = request(client.public_key_pem(), &kas_pem, None);
+
+        let Json(response) = rewrap_handler(State(state), Json(signed(body)))
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+
+        assert!(response.session_public_key.is_empty());
+        let result = &response.responses[0].results[0];
+        assert_eq!(result.status, "permit", "{:?}", result.metadata);
+        let rewrapped = STANDARD
+            .decode(result.kas_wrapped_key.as_deref().unwrap())
+            .unwrap();
+        let dek = opentdf_kas::mlkem_unwrap(&rewrapped, &client).unwrap();
+        assert_eq!(dek.as_slice(), DEK);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_policy_binding_fails_the_key_access_object() {
+        let (state, kas_pem) = state();
+        let client = KasMlKemKeypair::generate(MlKemLevel::Kem1024).unwrap();
+        let body = request(
+            client.public_key_pem(),
+            &kas_pem,
+            Some(STANDARD.encode([0u8; 32])),
+        );
+
+        let Json(response) = rewrap_handler(State(state), Json(signed(body)))
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+
+        let result = &response.responses[0].results[0];
+        assert_eq!(result.status, "fail");
+        assert!(result.kas_wrapped_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_mlkem_768_client_key_is_refused() {
+        let (state, kas_pem) = state();
+        let client = KasMlKemKeypair::generate(MlKemLevel::Kem768).unwrap();
+        let body = request(client.public_key_pem(), &kas_pem, None);
+
+        let err = rewrap_handler(State(state), Json(signed(body)))
+            .await
+            .err()
+            .expect("ML-KEM-768 client key must be refused");
+        assert_eq!(err.error, "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn an_ec_client_key_cannot_rewrap_an_mlkem_wrapped_object() {
+        let (state, kas_pem) = state();
+        let ec_client = SecretKey::random(&mut OsRng).public_key();
+        let ec_pem = crypto::public_key_to_pem(&ec_client).unwrap();
+        let body = request(&ec_pem, &kas_pem, None);
+
+        let Json(response) = rewrap_handler(State(state), Json(signed(body)))
+            .await
+            .map_err(|e| e.message)
+            .unwrap();
+        let result = &response.responses[0].results[0];
+        assert_eq!(result.status, "fail");
+        assert!(result.kas_wrapped_key.is_none());
+    }
+
+    #[test]
+    fn chain_binding_covers_the_wrapped_key_of_an_mlkem_object() {
+        let kao: KeyAccessObject = serde_json::from_value(serde_json::json!({
+            "type": MLKEM_WRAPPED,
+            "url": "u",
+            "protocol": "kas",
+            "wrappedKey": "d3JhcHBlZA==",
+        }))
+        .unwrap();
+        assert_eq!(dpop_bound_field(&kao), "d3JhcHBlZA==");
+
+        let nano: KeyAccessObject = serde_json::from_value(serde_json::json!({
+            "header": "aGVhZGVy",
+            "type": "wrapped",
+            "url": "u",
+            "protocol": "kas",
+        }))
+        .unwrap();
+        assert_eq!(dpop_bound_field(&nano), "aGVhZGVy");
     }
 }
