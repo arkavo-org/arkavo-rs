@@ -71,10 +71,9 @@ x509-parser = { version = "0.18", optional = true }
 rcgen = { version = "0.13", optional = true, default-features = false, features = ["pem"] }
 aws-sdk-kms = { version = "1", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 # opentdf-rs: NanoTDF, KAS and ML-KEM-1024 (`mlkem-wrapped`) support.
-# Pinned to arkavo-org/opentdf-rs#130 until 0.24.0 is tagged.
-opentdf-crypto = { git = "https://github.com/arkavo-org/opentdf-rs", rev = "540963f0b9c912cf50376a0dda6c4c7fc4950362", features = ["kem-ec"] }
-opentdf-protocol = { git = "https://github.com/arkavo-org/opentdf-rs", rev = "540963f0b9c912cf50376a0dda6c4c7fc4950362" }
-opentdf-kas = { git = "https://github.com/arkavo-org/opentdf-rs", rev = "540963f0b9c912cf50376a0dda6c4c7fc4950362", features = ["mlkem"] }
+opentdf-crypto = { version = "0.24.0", features = ["kem-ec"] }
+opentdf-protocol = { version = "0.24.0" }
+opentdf-kas = { version = "0.24.0", features = ["mlkem"] }
 z85 = "3.0"
 
 # Chain-driven KAS dependencies
