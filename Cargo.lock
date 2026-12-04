@@ -178,7 +178,7 @@ checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arkavo-rs"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aes-gcm",
  "async-nats",
@@ -206,7 +206,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "hex",
- "hkdf",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "http",
  "http-body",
@@ -1291,7 +1291,7 @@ dependencies = [
  "getrandom 0.4.3",
  "p256 0.14.0",
  "p384 0.14.0",
- "p521 0.14.0",
+ "p521",
  "pkcs1",
  "pkcs8 0.10.2",
  "rand 0.8.8",
@@ -2286,7 +2286,7 @@ dependencies = [
  "ff 0.13.1",
  "generic-array",
  "group 0.13.0",
- "hkdf",
+ "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
@@ -2307,6 +2307,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
+ "hkdf 0.13.0",
  "hybrid-array",
  "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
@@ -2863,6 +2864,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
 dependencies = [
  "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -3630,16 +3640,17 @@ dependencies = [
 
 [[package]]
 name = "k256"
-version = "0.13.4"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
- "cfg-if",
- "ecdsa 0.16.9",
- "elliptic-curve 0.13.8",
- "once_cell",
- "sha2 0.10.9",
- "signature 2.2.0",
+ "cpubits",
+ "ecdsa 0.17.0",
+ "elliptic-curve 0.14.3",
+ "primeorder 0.14.0",
+ "sha2 0.11.1",
+ "signature 3.0.0",
+ "wnaf",
 ]
 
 [[package]]
@@ -4068,26 +4079,26 @@ dependencies = [
 
 [[package]]
 name = "opentdf-crypto"
-version = "0.16.1"
-source = "git+https://github.com/arkavo-org/opentdf-rs?tag=0.16.1#7cdc9451a216525d62c4f01443410749fe44476d"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b94481363a56ee5b4c3413bd8715197c96121df8d68b8ce88520381a4d3bb093"
 dependencies = [
  "aes",
  "aes-gcm",
  "base64 0.22.1",
- "hkdf",
+ "hkdf 0.12.4",
  "hmac 0.12.1",
  "k256",
  "opentdf-protocol",
- "p256 0.13.2",
- "p384 0.13.1",
- "p521 0.13.3",
- "pkcs8 0.10.2",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "p521",
+ "pkcs8 0.11.0",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "spki 0.7.3",
  "subtle",
  "thiserror 2.0.21",
  "typenum",
@@ -4096,27 +4107,32 @@ dependencies = [
 
 [[package]]
 name = "opentdf-kas"
-version = "0.16.1"
-source = "git+https://github.com/arkavo-org/opentdf-rs?tag=0.16.1#7cdc9451a216525d62c4f01443410749fe44476d"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "764f54978b90ecd9d981cf5e0959ed1b1f596b8f31bafd6577a9f46c0d50bee1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
- "hkdf",
- "p256 0.13.2",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "opentdf-protocol",
+ "p256 0.14.0",
  "pem 3.0.6",
  "rand 0.8.8",
  "serde",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
 name = "opentdf-protocol"
-version = "0.16.1"
-source = "git+https://github.com/arkavo-org/opentdf-rs?tag=0.16.1#7cdc9451a216525d62c4f01443410749fe44476d"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cbf4460443b2501b06fb5454c32d360c7145858b9a9106100b26a74ce19f3a"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4178,20 +4194,6 @@ dependencies = [
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.1",
-]
-
-[[package]]
-name = "p521"
-version = "0.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc9e2161f1f215afdfce23677034ae137bbd45016a880c2eb3ba8eb95f085b2"
-dependencies = [
- "base16ct 0.2.0",
- "ecdsa 0.16.9",
- "elliptic-curve 0.13.8",
- "primeorder 0.13.6",
- "rand_core 0.6.4",
- "sha2 0.10.9",
 ]
 
 [[package]]
