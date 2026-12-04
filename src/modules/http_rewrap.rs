@@ -174,8 +174,10 @@ impl IntoResponse for ErrorResponse {
             StatusCode::UNAUTHORIZED
         } else if self.error == "policy_denied" {
             StatusCode::FORBIDDEN
-        } else if self.error == "invalid_request" {
+        } else if self.error == "invalid_request" || self.error == "invalid_argument" {
             StatusCode::BAD_REQUEST
+        } else if self.error == "not_found" {
+            StatusCode::NOT_FOUND
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
         };
@@ -828,6 +830,24 @@ mod base64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_response_status_codes() {
+        let status = |error: &str| {
+            ErrorResponse {
+                error: error.to_string(),
+                message: String::new(),
+            }
+            .into_response()
+            .status()
+        };
+        assert_eq!(status("not_found"), StatusCode::NOT_FOUND);
+        assert_eq!(status("invalid_argument"), StatusCode::BAD_REQUEST);
+        assert_eq!(status("invalid_request"), StatusCode::BAD_REQUEST);
+        assert_eq!(status("authentication_failed"), StatusCode::UNAUTHORIZED);
+        assert_eq!(status("policy_denied"), StatusCode::FORBIDDEN);
+        assert_eq!(status("internal_error"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
     use ::base64::Engine as _;
     use ::base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
