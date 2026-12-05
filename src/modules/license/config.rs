@@ -182,8 +182,9 @@ pub fn check_envelope_key(
 /// the same reason as `check_envelope_key`: the platform would rewrap new
 /// packages' DEKs for any entitled viewer. Both keys live in the same AWS
 /// account, so arks compares its key with the one the platform publishes
-/// (`/kas/v2/kas_public_key?algorithm=mlkem:1024`) and refuses to start on a
-/// match. A platform that can't be reached or has no ML-KEM key only logs a
+/// (ConnectRPC `kas.AccessService/PublicKey` for `mlkem:1024`, which needs no
+/// token; the platform's REST `/kas/v2/kas_public_key` does) and refuses to
+/// start on a match. A platform that can't be reached or has no ML-KEM key only logs a
 /// warning: arks may start before the platform does.
 async fn check_platform_mlkem_key(platform_url: &str, keys: &EnvelopeKeys) -> Result<(), String> {
     let ours: Vec<&[u8]> = keys.mlkem_spkis().collect();
@@ -191,7 +192,7 @@ async fn check_platform_mlkem_key(platform_url: &str, keys: &EnvelopeKeys) -> Re
         return Ok(());
     }
     let url = format!(
-        "{}/kas/v2/kas_public_key?algorithm=mlkem:1024",
+        "{}/kas.AccessService/PublicKey",
         platform_url.trim_end_matches('/')
     );
     let fetched = async {
@@ -199,7 +200,8 @@ async fn check_platform_mlkem_key(platform_url: &str, keys: &EnvelopeKeys) -> Re
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| e.to_string())?
-            .get(&url)
+            .post(&url)
+            .json(&serde_json::json!({"algorithm": "mlkem:1024"}))
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -271,7 +273,7 @@ mod tests {
     #[tokio::test]
     async fn envelope_mlkem_key_must_differ_from_the_platform_kas_key() {
         use super::super::envelope_mlkem::MlKemEnvelopeKey;
-        use wiremock::matchers::{method, path, query_param};
+        use wiremock::matchers::{body_json, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let ours = MlKemEnvelopeKey::generate();
         let our_pem = ours.public_key_pem();
@@ -279,9 +281,9 @@ mod tests {
         let keys = EnvelopeKeys::with_keys(EnvelopeKey::MlKem(ours), vec![]).unwrap();
         let serve = |pem: String| async move {
             let server = MockServer::start().await;
-            Mock::given(method("GET"))
-                .and(path("/kas/v2/kas_public_key"))
-                .and(query_param("algorithm", "mlkem:1024"))
+            Mock::given(method("POST"))
+                .and(path("/kas.AccessService/PublicKey"))
+                .and(body_json(serde_json::json!({"algorithm": "mlkem:1024"})))
                 .respond_with(
                     ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({"publicKey": pem, "kid": "m1"})),
