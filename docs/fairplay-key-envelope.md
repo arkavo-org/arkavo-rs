@@ -18,7 +18,7 @@ Only Arkavo producers (the ArkavoMediaKit packager) write this profile. It is a 
 
 - `schemaVersion` is `4.3.0`, the root field every OpenTDF SDK writes; the spec's `tdf_spec_version` is not used.
 - `payload` is an encrypted ZIP `reference`, MIME `application/json`. `payload.url` names its root-level entry; `0.payload` is the usual name. Any name is accepted that is non-empty, at most 255 bytes, not `.` or `..`, has no `/` or `\`, and is neither `manifest.json` nor an HLS media name. arks never opens the archive; it receives the entry's bytes as `tdfPayload`.
-- `encryptionInformation.type` is `split`, with exactly one RSA-OAEP wrapped 32-byte key and a raw HS256 policy binding: `hash` is base64 of the raw HMAC-SHA256, as the OpenTDF spec defines it. The reference Go SDK's base64-of-hex form is refused. The KAO uses protocol `kas`; no `encryptedMetadata` is emitted or accepted by this profile. The KAO `kid` names the envelope key the DEK is wrapped to (see [Key rotation](#key-rotation)); it should always be written.
+- `encryptionInformation.type` is `split`, with exactly one wrapped 32-byte key and a raw HS256 policy binding. New packages use an `mlkem-wrapped` KAO (ML-KEM-1024, see [Getting the wrapping key](#getting-the-wrapping-key)); packages made before the ML-KEM cutover use a `wrapped` KAO (RSA-OAEP SHA-1). The binding: `hash` is base64 of the raw HMAC-SHA256, as the OpenTDF spec defines it. The reference Go SDK's base64-of-hex form is refused. The KAO uses protocol `kas`; no `encryptedMetadata` is emitted or accepted by this profile. The KAO `kid` names the envelope key the DEK is wrapped to (see [Key rotation](#key-rotation)); it should always be written.
 - `method` is AES-256-GCM, streamable, with empty `iv`; the nonce is the first 12 payload bytes.
 - Exactly one segment is accepted, with plaintext no larger than 2,097,152 bytes and ciphertext size plaintext + 28. Default segment sizes are 2,097,152 and 2,097,180. The GMAC segment hash is base64 of its trailing 16-byte GCM tag. The HS256 root signature is base64 of raw HMAC-SHA256(DEK, decoded tag).
 - Bound policy `arkavo:fpsProfile` contains the profile URI. Existing `arkavo:components` retains each component's ID, kind and keyBinding. `arkavo:mediaIVs` maps the component IDs to base64 16-byte IVs. `arkavo:media` lists `{name,sha256}` for the encrypted HLS files with canonical base64 SHA-256 digests.
@@ -31,9 +31,10 @@ Duplicate JSON members, unsupported profiles, mixed legacy/payload requests, mal
 
 A DEK that the platform KAS can unwrap is one any entitled viewer can obtain through generic OpenTDF rewrap, and with it the raw track keys, outside FairPlay. The profile therefore uses a dedicated KSM wrapping key that the platform KAS never holds:
 
-- `MEDIA_ENVELOPE_RSA_KEY_PATH` names a PKCS#8 RSA private key held only by arks. The producer wraps the envelope DEK (RSA-OAEP SHA-1) to its public key.
+- `MEDIA_ENVELOPE_KMS_KEY_ID` names the current key: an AWS KMS `ML_KEM_1024` `ENCAPSULATE_DECAPSULATE` key (key id, ARN, alias or alias ARN; an ARN sets the region), tagged `service=ksm`, whose policy lets only the arks AWS user `Decapsulate`, `GetPublicKey` and `DescribeKey`. The platform KAS's ML-KEM key is a different key: at startup arks fetches the platform's `mlkem:1024` public key from `OPENTDF_PLATFORM_URL` and refuses to start if it is the same key (if the platform can't be reached, it logs a warning and starts). arks reads its public key once at startup (`GetPublicKey`, which also checks the key's spec and usage) and fails to start if it can't.
+- `MEDIA_ENVELOPE_RSA_KEY_PATH` names a PKCS#8 RSA private key held only by arks. With `MEDIA_ENVELOPE_KMS_KEY_ID` set it is retired: it only opens `wrapped` packages made before the cutover. Without it, it is the current key, as before the cutover.
 - Unset, the profile is off: every envelope manifest is refused with the generic 403 `manifest refused`. Legacy v1/v2 manifests are unaffected.
-- Startup fails if this key, or any retired envelope key, is the same as `KAS_RSA_KEY_PATH`.
+- Startup fails if an RSA envelope key, current or retired, is the same as `KAS_RSA_KEY_PATH`.
 - Never import this key into the platform keyring. The KAO `url` still has to be in `MEDIA_KAS_URLS`, but it only routes; the key is the boundary.
 
 The existing `check_rewrap_exposure` startup guard separately keeps the local `/kas/v2/rewrap` shim from releasing KAS-key DEKs.
@@ -45,10 +46,12 @@ Producers fetch the current envelope key from arks:
 ```http
 GET /media/v1/envelope-key
 
-{"kid":"<32 hex>","alg":"RSA-OAEP","publicKey":"-----BEGIN PUBLIC KEY-----\n..."}
+{"kid":"<32 hex>","alg":"ML-KEM-1024","publicKey":"-----BEGIN PUBLIC KEY-----\nMIIGMjAL..."}
 ```
 
-The route is unauthenticated, like `/media/v1/certificate`: the key only lets a producer wrap a DEK that arks alone can unwrap. Wrap the 32-byte DEK with RSA-OAEP (SHA-1, as OpenTDF wraps keys) and write `kid` into the KAO. It returns 503 when the profile is not configured, and it is cacheable for 5 minutes, so producers pick up a rotation quickly.
+The route is unauthenticated, like `/media/v1/certificate`: the key only lets a producer wrap a DEK that arks alone can unwrap. `alg` is `ML-KEM-1024` once `MEDIA_ENVELOPE_KMS_KEY_ID` is set (`RSA-OAEP` before). For ML-KEM, wrap the 32-byte DEK as OpenTDFKit's `TDFCrypto.wrapSymmetricKeyWithMLKEM1024` and the OpenTDF platform do: `wrappedKey` is the DER `SEQUENCE { [0] IMPLICIT OCTET STRING ciphertext(1,568), [1] IMPLICIT OCTET STRING nonce(12)‖AES-256-GCM(DEK)(32)‖tag(16) }`, 1,638 bytes, with the ML-KEM shared secret as the AES-256-GCM key and empty AAD. Set the KAO `type` to `mlkem-wrapped` and always write `kid`.
+
+arks checks that exact DER shape and length before it calls KMS `Decapsulate`, so a malformed key access never costs a KMS call. `Decapsulate` runs after the person token, session and key-access checks, before the policy binding, payload and platform decision. A key request for a package arks has opened in the last 10 minutes reuses the cached shared secret (at most 4,096 entries), so lease renewals don't call KMS again; otherwise it makes one `Decapsulate` call (5 s timeout), with at most 16 in flight. KMS allows 1,000 ML-KEM requests per second by default, shared with every ML-KEM key in the account, including the platform KAS key. A KMS failure is a 503, not a refusal; a forged ciphertext gets a pseudorandom secret from KMS (ML-KEM implicit rejection) and fails the GCM open with the generic 403. It returns 503 when the profile is not configured, and it is cacheable for 5 minutes, so producers pick up a rotation quickly.
 
 ## Key rotation
 
@@ -61,13 +64,13 @@ The envelope key works like a KAS key that only ever answers with a CKC, so it m
   ```
 
   arks logs the current `kid` at startup and publishes it at `GET /media/v1/envelope-key`.
-- `MEDIA_ENVELOPE_RSA_KEY_PATH` is the current key. `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS` (comma list) holds older keys that still unwrap existing packages. A key may appear only once across both.
-- A KAO with a `kid` unwraps only with the key it names; an unknown or non-string `kid` is refused with the generic 403. A KAO without a `kid` (packages made before `kid` support) unwraps with the current key only, so it stops playing once its key is retired. Re-wrapping such a package adds its `kid`.
+- The current key is the KMS ML-KEM key when `MEDIA_ENVELOPE_KMS_KEY_ID` is set, otherwise `MEDIA_ENVELOPE_RSA_KEY_PATH`. `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS` (comma list) holds older RSA keys that still unwrap existing packages. A key may appear only once.
+- A KAO's `type` picks the kind of key (`mlkem-wrapped`: ML-KEM, `wrapped`: RSA), and its `kid` must name a loaded key of that kind; an unknown, non-string or wrong-kind `kid` is refused with the generic 403. `mlkem-wrapped` KAOs must carry a `kid`. A `wrapped` KAO without one (packages made before `kid` support) unwraps with the first RSA key: `MEDIA_ENVELOPE_RSA_KEY_PATH`, current or retired. Re-wrapping such a package adds its `kid`.
 
 To rotate:
 
-1. Generate a new PKCS#8 RSA key next to the current one and compute its `kid`.
-2. Set `MEDIA_ENVELOPE_RSA_KEY_PATH` to the new key and move the old path to `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`. Restart arks.
+1. The RSA to ML-KEM cutover: create the KMS key, then set `MEDIA_ENVELOPE_KMS_KEY_ID` and keep `MEDIA_ENVELOPE_RSA_KEY_PATH` as it is (it becomes retired). Restart arks. Rotating to another ML-KEM key, or retiring the KMS key itself, is not supported yet: only one ML-KEM key can be loaded.
+2. Before the cutover, an RSA rotation was: generate a new PKCS#8 RSA key, set `MEDIA_ENVELOPE_RSA_KEY_PATH` to it and move the old path to `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`. Restart arks.
 3. Producers pick up the new public key and `kid` from `GET /media/v1/envelope-key` (cached up to 5 minutes).
 4. To drop a retired key, first re-wrap every package that names it: unwrap the DEK with the old key, wrap it to the new public key (RSA-OAEP SHA-1), and replace the KAO `wrappedKey` and `kid` in `manifest.json`. The policy binding, segment tags and payload entry depend on the DEK, not the wrapping key, so nothing else changes. Then remove the key from `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS` and restart. A re-wrap tool is not yet provided; until one exists, keep retired keys loaded.
 
@@ -75,7 +78,7 @@ No production deployment or Apple device playback is implied by parser and fake-
 
 ## Producer interoperability test
 
-The ignored Rust interoperability test consumes the ArkavoMediaKit fixture exporter directory (including its generated test-only RSA key). The fixture policy needs at least one valid data attribute, as required by the license PDP path. Run it explicitly:
+The ignored Rust interoperability test consumes the ArkavoMediaKit fixture exporter directory (including its generated test-only RSA key). It covers RSA-wrapped archives only: ArkavoMediaKit's ML-KEM exporter writes a seed-only PKCS#8 ML-KEM key, which this test can't load yet. The ML-KEM reader is covered by unit tests that wrap the way OpenTDFKit does. The fixture policy needs at least one valid data attribute, as required by the license PDP path. Run it explicitly:
 
 ```sh
 ARKAVO_ENVELOPE_FIXTURE_DIR=/path/to/export cargo test --bin arks --no-default-features producer_generated_archive -- --ignored

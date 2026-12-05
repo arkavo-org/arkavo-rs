@@ -932,6 +932,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let license_authz = modules::license::config::license_authz_from_env(
         env::var("OPENTDF_PLATFORM_URL").ok().as_deref(),
     )
+    .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     modules::license::config::check_rewrap_exposure(
         license_authz.is_some(),
