@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 rust-version = "1.96"
 
@@ -47,11 +47,11 @@ ink = "5.0.0"
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 async-nats = "0.51"
 redis = { version = "1.8.0", features = ["tokio-comp"] }
-flatbuffers = "24.12.23"
+flatbuffers = "25.12.19"
 scale = { package = "parity-scale-codec", version = "3.6.12", default-features = false, features = ["derive"] }
 bs58 = "0.5.1"
 axum = { version = "0.7", features = ["ws"] }
-tower = { version = "0.4", features = ["util"] }
+tower = { version = "0.5", features = ["util"] }
 hyper = { version = "1.0", features = ["server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 http-body-util = "0.1"
