@@ -13,13 +13,12 @@ mod modules;
 
 #[cfg(feature = "c2pa_signing")]
 use modules::c2pa_signing;
+use modules::crypto::custom_ecdh;
 use modules::{
     authzen, cbor_protocol, http_rewrap, media_api, moderation, ntdf_token, owner_kas,
     platform_proxy,
 };
-use opentdf_kas::{
-    NanoTdfVersion, compute_nanotdf_salt, custom_ecdh, detect_nanotdf_version, rewrap_dek,
-};
+use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
 use crate::contracts::content_rating::content_rating::{
     AgeLevel, ContentRating, Rating, RatingLevel,
