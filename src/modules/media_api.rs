@@ -517,7 +517,8 @@ pub async fn fairplay_certificate(
 pub struct EnvelopeKeyResponse {
     /// Write this as the key access object's `kid`.
     pub kid: String,
-    /// RSA-OAEP with SHA-1, as OpenTDF wraps keys.
+    /// `ML-KEM-1024` (`mlkem-wrapped`), or `RSA-OAEP` (SHA-1) before the
+    /// ML-KEM cutover.
     pub alg: String,
     /// SubjectPublicKeyInfo PEM.
     pub public_key: String,
@@ -543,7 +544,7 @@ pub async fn envelope_key(
     })?;
     let body = EnvelopeKeyResponse {
         kid: keys.current_kid().to_string(),
-        alg: "RSA-OAEP".to_string(),
+        alg: keys.current_alg().to_string(),
         public_key,
     };
     Ok((

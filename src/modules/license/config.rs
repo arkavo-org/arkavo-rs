@@ -1,7 +1,8 @@
 //! Env → license state. Missing credentials fail closed (key requests 503),
 //! they never fall back to issuing unauthorized keys.
 
-use super::key_envelope::EnvelopeKeys;
+use super::envelope_mlkem::MlKemEnvelopeKey;
+use super::key_envelope::{EnvelopeKey, EnvelopeKeys};
 use super::pdp::PlatformPdp;
 use super::person_token::PersonTokenVerifier;
 use super::tdf_policy::normalize_kas_url;
@@ -14,9 +15,8 @@ pub struct LicenseAuthz {
     pub kas_urls: Vec<String>,
     pub lease_secs: u32,
     /// The KSM-only wrapping keys for the key-envelope profile: the current
-    /// one (`MEDIA_ENVELOPE_RSA_KEY_PATH`) and any retired ones
-    /// (`MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`). Unset: envelope manifests
-    /// are refused.
+    /// one and any retired ones (`envelope_keys_from_env`). Unset: envelope
+    /// manifests are refused.
     pub envelope_keys: Option<Arc<EnvelopeKeys>>,
 }
 
@@ -26,7 +26,20 @@ fn read_envelope_key(var: &str, path: &str) -> Result<RsaPrivateKey, String> {
         .map_err(|_| format!("{var} {path} is not a PKCS#8 RSA private key"))
 }
 
-fn envelope_keys_from_env() -> Result<Option<Arc<EnvelopeKeys>>, String> {
+/// `MEDIA_ENVELOPE_KMS_KEY_ID` set: the ML-KEM-1024 key in AWS KMS is the
+/// current key, and `MEDIA_ENVELOPE_RSA_KEY_PATH` and
+/// `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS` are retired RSA keys that still
+/// open packages made before it. Unset: `MEDIA_ENVELOPE_RSA_KEY_PATH` is the
+/// current key, as before.
+async fn envelope_keys_from_env() -> Result<Option<Arc<EnvelopeKeys>>, String> {
+    let kms_key_id = std::env::var("MEDIA_ENVELOPE_KMS_KEY_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut rsa_paths: Vec<(&str, String)> = Vec::new();
+    if let Ok(path) = std::env::var("MEDIA_ENVELOPE_RSA_KEY_PATH") {
+        rsa_paths.push(("MEDIA_ENVELOPE_RSA_KEY_PATH", path));
+    }
     let retired_paths: Vec<String> = std::env::var("MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS")
         .unwrap_or_default()
         .split(',')
@@ -34,26 +47,40 @@ fn envelope_keys_from_env() -> Result<Option<Arc<EnvelopeKeys>>, String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let Ok(path) = std::env::var("MEDIA_ENVELOPE_RSA_KEY_PATH") else {
-        if !retired_paths.is_empty() {
-            return Err(
-                "MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS needs MEDIA_ENVELOPE_RSA_KEY_PATH".into(),
-            );
-        }
-        nanotdf::info!(
-            "FairPlay key-envelope profile disabled: MEDIA_ENVELOPE_RSA_KEY_PATH is unset"
+    if rsa_paths.is_empty() && !retired_paths.is_empty() {
+        return Err(
+            "MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS needs MEDIA_ENVELOPE_RSA_KEY_PATH".into(),
         );
-        return Ok(None);
-    };
-    let current = read_envelope_key("MEDIA_ENVELOPE_RSA_KEY_PATH", &path)?;
-    let retired = retired_paths
+    }
+    rsa_paths.extend(
+        retired_paths
+            .into_iter()
+            .map(|p| ("MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS", p)),
+    );
+    let mut rsa_keys = rsa_paths
         .iter()
-        .map(|p| read_envelope_key("MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS", p))
+        .map(|(var, path)| read_envelope_key(var, path).map(EnvelopeKey::Rsa))
         .collect::<Result<Vec<_>, _>>()?;
-    let keys = EnvelopeKeys::new(current, retired)?;
+    let current = match kms_key_id {
+        Some(key_id) => EnvelopeKey::MlKem(
+            MlKemEnvelopeKey::kms(key_id)
+                .await
+                .map_err(|e| format!("MEDIA_ENVELOPE_KMS_KEY_ID: {e}"))?,
+        ),
+        None if rsa_keys.is_empty() => {
+            nanotdf::info!(
+                "FairPlay key-envelope profile disabled: neither MEDIA_ENVELOPE_KMS_KEY_ID \
+                 nor MEDIA_ENVELOPE_RSA_KEY_PATH is set"
+            );
+            return Ok(None);
+        }
+        None => rsa_keys.remove(0),
+    };
+    let keys = EnvelopeKeys::with_keys(current, rsa_keys)?;
     nanotdf::info!(
-        "FairPlay key-envelope profile enabled: current kid {}, {} retired",
+        "FairPlay key-envelope profile enabled: current kid {} ({}), {} retired",
         keys.current_kid(),
+        keys.current_alg(),
         keys.kids().count() - 1
     );
     Ok(Some(Arc::new(keys)))
@@ -86,7 +113,9 @@ pub fn device_verifier_from_env(
     crate::modules::c2pa_device::DeviceTokenVerifier::new(CoseKeyCache::new(keys_url), iss, app_ids)
 }
 
-pub fn license_authz_from_env(platform_url: Option<&str>) -> Result<Option<LicenseAuthz>, String> {
+pub async fn license_authz_from_env(
+    platform_url: Option<&str>,
+) -> Result<Option<LicenseAuthz>, String> {
     let Some(platform_url) = platform_url else {
         nanotdf::warn!("FairPlay licensing disabled: OPENTDF_PLATFORM_URL is unset");
         return Ok(None);
@@ -115,7 +144,10 @@ pub fn license_authz_from_env(platform_url: Option<&str>) -> Result<Option<Licen
     if lease_secs == 0 {
         return Err("MEDIA_FPS_LEASE_SECONDS must be > 0 (0 means no lease)".into());
     }
-    let envelope_keys = envelope_keys_from_env()?;
+    let envelope_keys = envelope_keys_from_env().await?;
+    if let Some(keys) = &envelope_keys {
+        check_platform_mlkem_key(platform_url, keys).await?;
+    }
     let pdp = PlatformPdp::new(platform_url, token_url, client_id, secret)?;
     Ok(Some(LicenseAuthz {
         pdp,
@@ -134,7 +166,7 @@ pub fn check_envelope_key(
 ) -> Result<(), String> {
     if let (Some(envelope), Some(kas)) = (envelope, kas) {
         let kas = RsaPublicKey::from(kas);
-        if envelope.keys().any(|k| RsaPublicKey::from(k) == kas) {
+        if envelope.rsa_keys().any(|k| RsaPublicKey::from(k) == kas) {
             return Err(
                 "MEDIA_ENVELOPE_RSA_KEY_PATH and MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS \
                         must not include the KAS RSA key: the platform KAS would release \
@@ -144,6 +176,72 @@ pub fn check_envelope_key(
         }
     }
     Ok(())
+}
+
+/// The ML-KEM envelope key must not be the platform KAS's ML-KEM key, for
+/// the same reason as `check_envelope_key`: the platform would rewrap new
+/// packages' DEKs for any entitled viewer. Both keys live in the same AWS
+/// account, so arks compares its key with the one the platform publishes
+/// (`/kas/v2/kas_public_key?algorithm=mlkem:1024`) and refuses to start on a
+/// match. A platform that can't be reached or has no ML-KEM key only logs a
+/// warning: arks may start before the platform does.
+async fn check_platform_mlkem_key(platform_url: &str, keys: &EnvelopeKeys) -> Result<(), String> {
+    let ours: Vec<&[u8]> = keys.mlkem_spkis().collect();
+    if ours.is_empty() {
+        return Ok(());
+    }
+    let url = format!(
+        "{}/kas/v2/kas_public_key?algorithm=mlkem:1024",
+        platform_url.trim_end_matches('/')
+    );
+    let fetched = async {
+        let response = crate::modules::http_client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+        body.get("publicKey")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "no publicKey in the response".to_string())
+    }
+    .await;
+    match fetched {
+        Ok(pem) => {
+            if pem_der(&pem).is_some_and(|der| ours.contains(&der.as_slice())) {
+                return Err(
+                    "MEDIA_ENVELOPE_KMS_KEY_ID is the platform KAS's ML-KEM key: the \
+                     platform KAS would release envelope DEKs to any entitled viewer."
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            nanotdf::warn!(
+                "Could not compare the envelope ML-KEM key with the platform KAS key \
+                 ({url}): {e}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The DER inside a single PEM block.
+fn pem_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
 }
 
 /// Licensing gates RSA-wrapped TDF keys behind a platform decision. The local
@@ -169,6 +267,54 @@ pub fn check_rewrap_exposure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn envelope_mlkem_key_must_differ_from_the_platform_kas_key() {
+        use super::super::envelope_mlkem::MlKemEnvelopeKey;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let ours = MlKemEnvelopeKey::generate();
+        let our_pem = ours.public_key_pem();
+        let other_pem = MlKemEnvelopeKey::generate().public_key_pem();
+        let keys = EnvelopeKeys::with_keys(EnvelopeKey::MlKem(ours), vec![]).unwrap();
+        let serve = |pem: String| async move {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/kas/v2/kas_public_key"))
+                .and(query_param("algorithm", "mlkem:1024"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"publicKey": pem, "kid": "m1"})),
+                )
+                .mount(&server)
+                .await;
+            server
+        };
+        let same = serve(our_pem).await;
+        assert!(check_platform_mlkem_key(&same.uri(), &keys).await.is_err());
+        let different = serve(other_pem).await;
+        assert!(
+            check_platform_mlkem_key(&different.uri(), &keys)
+                .await
+                .is_ok()
+        );
+        // Unreachable or without an ML-KEM key: start anyway.
+        let empty = MockServer::start().await;
+        assert!(check_platform_mlkem_key(&empty.uri(), &keys).await.is_ok());
+        assert!(
+            check_platform_mlkem_key("http://127.0.0.1:9", &keys)
+                .await
+                .is_ok()
+        );
+        // RSA-only envelope keys don't ask the platform at all.
+        let f = super::super::fixtures::fixtures();
+        let rsa = EnvelopeKeys::new(
+            RsaPrivateKey::from_pkcs8_pem(&f.envelope_key_pem).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        assert!(check_platform_mlkem_key(&same.uri(), &rsa).await.is_ok());
+    }
 
     #[test]
     fn envelope_key_must_differ_from_the_kas_key() {

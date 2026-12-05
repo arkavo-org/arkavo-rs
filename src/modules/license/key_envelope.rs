@@ -1,10 +1,11 @@
 //! Arkavo FairPlay key-envelope profile over a single standard OpenTDF segment.
 //! The consumer receives a CKC only. Neither the envelope nor its keys are returned.
 use super::LicenseError;
+use super::envelope_mlkem::MlKemEnvelopeKey;
 use super::strict_json::has_unique_keys;
 use super::tdf_policy::{
     COMPONENTS_KEY, CheckedComponent, CheckedPolicy, FORBIDDEN_MANIFEST, KEY_BINDING_PREFIX,
-    PolicyKeys, component_shape, policy_subject, unwrap_key, verify_policy_binding,
+    PolicyKeys, check_kas_url, component_shape, policy_subject, unwrap_key, verify_policy_binding,
 };
 use crate::modules::rsa_key::{RsaPrivateKey, RsaPublicKey};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
@@ -50,23 +51,60 @@ struct Envelope {
 /// the platform KAS registry's 36-character `key_id`. The packager derives the same value from the
 /// public PEM alone, so arks and the packager never share a configured name.
 pub fn kid(public: &RsaPublicKey) -> Result<String, String> {
-    Ok(hex::encode(
-        &Sha256::digest(public.to_public_key_der())[..16],
-    ))
+    Ok(kid_of_spki(public.to_public_key_der()))
+}
+
+/// [`kid`] for any SubjectPublicKeyInfo DER.
+pub fn kid_of_spki(spki_der: &[u8]) -> String {
+    hex::encode(&Sha256::digest(spki_der)[..16])
+}
+
+/// One KSM-only envelope wrapping key. RSA keys open `wrapped` key access
+/// objects (packages made before ML-KEM); the ML-KEM-1024 key opens
+/// `mlkem-wrapped` ones.
+pub enum EnvelopeKey {
+    Rsa(RsaPrivateKey),
+    MlKem(MlKemEnvelopeKey),
+}
+
+impl EnvelopeKey {
+    fn kid(&self) -> Result<String, String> {
+        match self {
+            EnvelopeKey::Rsa(key) => kid(&RsaPublicKey::from(key)),
+            EnvelopeKey::MlKem(key) => Ok(kid_of_spki(key.spki_der())),
+        }
+    }
+
+    /// The key access `type` this key opens.
+    fn access_type(&self) -> &'static str {
+        match self {
+            EnvelopeKey::Rsa(_) => "wrapped",
+            EnvelopeKey::MlKem(_) => "mlkem-wrapped",
+        }
+    }
 }
 
 /// The KSM-only envelope wrapping keys: the current one, which the packager
 /// wraps new packages to, then any retired ones still accepted for unwrap.
 pub struct EnvelopeKeys {
     /// `(kid, key)`; the current key first.
-    keys: Vec<(String, RsaPrivateKey)>,
+    keys: Vec<(String, EnvelopeKey)>,
 }
 
 impl EnvelopeKeys {
+    /// RSA keys only.
+    #[cfg(test)]
     pub fn new(current: RsaPrivateKey, retired: Vec<RsaPrivateKey>) -> Result<Self, String> {
-        let mut keys: Vec<(String, RsaPrivateKey)> = Vec::with_capacity(1 + retired.len());
+        Self::with_keys(
+            EnvelopeKey::Rsa(current),
+            retired.into_iter().map(EnvelopeKey::Rsa).collect(),
+        )
+    }
+
+    pub fn with_keys(current: EnvelopeKey, retired: Vec<EnvelopeKey>) -> Result<Self, String> {
+        let mut keys: Vec<(String, EnvelopeKey)> = Vec::with_capacity(1 + retired.len());
         for key in std::iter::once(current).chain(retired) {
-            let id = kid(&RsaPublicKey::from(&key))?;
+            let id = key.kid()?;
             if keys.iter().any(|(k, _)| *k == id) {
                 return Err(format!("envelope key {id} is configured twice"));
             }
@@ -81,30 +119,81 @@ impl EnvelopeKeys {
 
     /// The current key's public half, SPKI PEM, for producers.
     pub fn current_public_pem(&self) -> Result<String, String> {
-        Ok(self.keys[0].1.public_key_pem())
+        Ok(match &self.keys[0].1 {
+            EnvelopeKey::Rsa(key) => key.public_key_pem(),
+            EnvelopeKey::MlKem(key) => key.public_key_pem(),
+        })
+    }
+
+    /// The current key's `alg`, as the envelope-key endpoint advertises it.
+    pub fn current_alg(&self) -> &'static str {
+        match &self.keys[0].1 {
+            EnvelopeKey::Rsa(_) => "RSA-OAEP",
+            EnvelopeKey::MlKem(_) => super::envelope_mlkem::ALG,
+        }
     }
 
     pub fn kids(&self) -> impl Iterator<Item = &str> {
         self.keys.iter().map(|(k, _)| k.as_str())
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &RsaPrivateKey> {
-        self.keys.iter().map(|(_, key)| key)
+    /// The ML-KEM keys' SubjectPublicKeyInfo DER.
+    pub fn mlkem_spkis(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.iter().filter_map(|(_, key)| match key {
+            EnvelopeKey::MlKem(key) => Some(key.spki_der()),
+            EnvelopeKey::Rsa(_) => None,
+        })
     }
 
-    /// A `kid` must name a loaded key. A key access without one (packages
-    /// made before `kid` support) unwraps with the current key only.
-    fn select(&self, kao: &Value) -> Result<&RsaPrivateKey, LicenseError> {
+    /// The RSA keys, current or retired.
+    pub fn rsa_keys(&self) -> impl Iterator<Item = &RsaPrivateKey> {
+        self.keys.iter().filter_map(|(_, key)| match key {
+            EnvelopeKey::Rsa(key) => Some(key),
+            EnvelopeKey::MlKem(_) => None,
+        })
+    }
+
+    /// The key for this key access object. Its `type` picks the kind of
+    /// key and a `kid` must name a loaded key of that kind. Only `wrapped`
+    /// may omit `kid` (packages made before `kid` support): it unwraps with
+    /// the first RSA key, which is the current key until ML-KEM replaces it.
+    /// `mlkem-wrapped` packages always carry `kid`.
+    fn select(&self, kao: &Value) -> Result<&EnvelopeKey, LicenseError> {
+        let access_type = kao
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or(FORBIDDEN_MANIFEST)?;
+        let mut of_type = self
+            .keys
+            .iter()
+            .filter(|(_, key)| key.access_type() == access_type);
         match kao.get("kid") {
-            None => Ok(&self.keys[0].1),
-            Some(Value::String(id)) => self
-                .keys
-                .iter()
+            None if access_type == "wrapped" => of_type
+                .next()
+                .map(|(_, key)| key)
+                .ok_or(LicenseError::Forbidden("unknown envelope kid")),
+            None => Err(FORBIDDEN_MANIFEST),
+            Some(Value::String(id)) => of_type
                 .find(|(k, _)| k == id)
                 .map(|(_, key)| key)
                 .ok_or(LicenseError::Forbidden("unknown envelope kid")),
             Some(_) => Err(FORBIDDEN_MANIFEST),
         }
+    }
+
+    /// The 32-byte DEK of the single key access object.
+    fn unwrap(&self, kao: &Value, kas_urls: &[String]) -> Result<Zeroizing<Vec<u8>>, LicenseError> {
+        let dek = match self.select(kao)? {
+            EnvelopeKey::Rsa(rsa) => Zeroizing::new(unwrap_key(kao, rsa, kas_urls)?),
+            EnvelopeKey::MlKem(key) => {
+                check_kas_url(kao, kas_urls)?;
+                key.unwrap_dek(&bytes(&kao["wrappedKey"])?)?
+            }
+        };
+        if dek.len() != 32 {
+            return Err(FORBIDDEN_MANIFEST);
+        }
+        Ok(dek)
     }
 }
 
@@ -156,11 +245,7 @@ pub(super) fn check(
     {
         return Err(FORBIDDEN_MANIFEST);
     }
-    let rsa = envelope_keys.select(kao)?;
-    let dek = Zeroizing::new(unwrap_key(kao, rsa, kas_urls)?);
-    if dek.len() != 32 {
-        return Err(FORBIDDEN_MANIFEST);
-    }
+    let dek = envelope_keys.unwrap(kao, kas_urls)?;
     verify_policy_binding(kao, &dek, policy_b64)?;
     let integrity = &ei["integrityInformation"];
     let segments = integrity["segments"].as_array().ok_or(FORBIDDEN_MANIFEST)?;
@@ -552,6 +637,104 @@ pub(crate) mod tests {
         manifest["encryptionInformation"]["keyAccess"][0]["wrappedKey"] =
             json!(STANDARD.encode(wrapped));
         assert!(verify(&manifest, Some(&payload)).is_err());
+    }
+    /// The fixture re-wrapped to an ML-KEM-1024 key, as new packages are.
+    fn mlkem_manifest(manifest: &Value, key: &MlKemEnvelopeKey) -> Value {
+        let mut m = manifest.clone();
+        let kao = &mut m["encryptionInformation"]["keyAccess"][0];
+        kao["type"] = json!("mlkem-wrapped");
+        kao["wrappedKey"] = json!(STANDARD.encode(key.wrap(dek())));
+        kao["kid"] = json!(kid_of_spki(key.spki_der()));
+        m
+    }
+    /// ML-KEM current, the old RSA key retired.
+    fn cutover_keys(mlkem: MlKemEnvelopeKey) -> EnvelopeKeys {
+        EnvelopeKeys::with_keys(EnvelopeKey::MlKem(mlkem), vec![EnvelopeKey::Rsa(key())]).unwrap()
+    }
+    #[test]
+    fn after_the_cutover_new_and_old_packages_both_open() {
+        let (manifest, _, _, payload) = fixture();
+        let mlkem = MlKemEnvelopeKey::generate();
+        let new = mlkem_manifest(&manifest, &mlkem);
+        let keys = cutover_keys(mlkem);
+        assert_eq!(keys.current_alg(), "ML-KEM-1024");
+        assert_eq!(keys.kids().count(), 2);
+        assert!(
+            keys.current_public_pem()
+                .unwrap()
+                .starts_with("-----BEGIN PUBLIC KEY-----\nMIIGMjAL")
+        );
+        let tracks = |r: Result<CheckedPolicy, LicenseError>| match r.unwrap().keys {
+            PolicyKeys::Components(t) => t.into_iter().map(|c| c.key).collect::<Vec<_>>(),
+            _ => panic!("expected components"),
+        };
+        assert_eq!(
+            tracks(verify_with(&new, Some(&payload), &keys)),
+            [[1; 16], [2; 16]]
+        );
+        // Packages made before the cutover: kid-less, and with the RSA kid.
+        assert!(verify_with(&manifest, Some(&payload), &keys).is_ok());
+        let rsa_kid = json!(kid(&RsaPublicKey::from(&key())).unwrap());
+        assert!(verify_with(&with_kid(&manifest, rsa_kid), Some(&payload), &keys).is_ok());
+    }
+    #[test]
+    fn mlkem_key_access_needs_its_own_key_and_kid() {
+        let (manifest, _, _, payload) = fixture();
+        let mlkem = MlKemEnvelopeKey::generate();
+        let mlkem_kid = json!(kid_of_spki(mlkem.spki_der()));
+        let new = mlkem_manifest(&manifest, &mlkem);
+        let stranger = mlkem_manifest(&manifest, &MlKemEnvelopeKey::generate());
+        let keys = cutover_keys(mlkem);
+        let rsa_kid = json!(kid(&RsaPublicKey::from(&key())).unwrap());
+        let mut no_kid = new.clone();
+        no_kid["encryptionInformation"]["keyAccess"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("kid");
+        let mut other_kas = new.clone();
+        other_kas["encryptionInformation"]["keyAccess"][0]["url"] = json!("https://evil.example");
+        let mut truncated = new.clone();
+        let der = STANDARD
+            .decode(
+                new["encryptionInformation"]["keyAccess"][0]["wrappedKey"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        truncated["encryptionInformation"]["keyAccess"][0]["wrappedKey"] =
+            json!(STANDARD.encode(&der[..der.len() - 1]));
+        let mut unknown_type = new.clone();
+        unknown_type["encryptionInformation"]["keyAccess"][0]["type"] = json!("ec-wrapped");
+        for (label, bad) in [
+            ("no kid", no_kid),
+            ("RSA kid on an ML-KEM key access", with_kid(&new, rsa_kid)),
+            (
+                "ML-KEM kid on an RSA key access",
+                with_kid(&manifest, mlkem_kid),
+            ),
+            ("wrapped to another ML-KEM key", stranger),
+            ("another KAS", other_kas),
+            ("truncated envelope", truncated),
+            ("unknown type", unknown_type),
+        ] {
+            assert!(verify_with(&bad, Some(&payload), &keys).is_err(), "{label}");
+        }
+        // Without an ML-KEM key, new packages are refused.
+        assert!(verify(&new, Some(&payload)).is_err());
+    }
+    #[test]
+    fn the_same_mlkem_key_twice_is_refused() {
+        let mlkem = MlKemEnvelopeKey::generate();
+        let copy = mlkem.duplicate();
+        assert!(
+            EnvelopeKeys::with_keys(EnvelopeKey::MlKem(mlkem), vec![EnvelopeKey::MlKem(copy)])
+                .is_err()
+        );
+        let mlkem = MlKemEnvelopeKey::generate();
+        let spki_kid = kid_of_spki(mlkem.spki_der());
+        let keys = cutover_keys(mlkem);
+        assert_eq!(keys.current_kid(), spki_kid);
+        assert_eq!(keys.rsa_keys().count(), 1);
     }
     #[test]
     fn refuses_non_canonical_policy_uuids() {
