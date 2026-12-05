@@ -221,6 +221,20 @@ fn parse_der_signature<const N: usize>(der: &[u8]) -> Result<[u8; N], SignatureE
     Ok(result)
 }
 
+/// NanoTDF ECDH: the x-coordinate of `private_key * public_key` as the raw
+/// shared secret, as OpenTDFKit and `opentdf_kas::custom_ecdh` compute it.
+///
+/// arks pins `p256` 0.13 while `opentdf-kas` 0.24 is on `p256` 0.14, so the
+/// agreement is done here on arks' own key types.
+pub fn custom_ecdh(
+    private_key: &p256::SecretKey,
+    public_key: &PublicKey,
+) -> Result<Vec<u8>, opentdf_kas::KasServerError> {
+    let shared =
+        p256::ecdh::diffie_hellman(private_key.to_nonzero_scalar(), public_key.as_affine());
+    Ok(shared.raw_secret_bytes().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +264,28 @@ mod tests {
 
         let result = verify_es256(&public_key, message, &signature);
         assert!(result.is_err());
+    }
+
+    /// NIST CAVS ECC CDH, P-256, count 0.
+    #[test]
+    fn custom_ecdh_matches_the_nist_vector() {
+        let private_key = p256::SecretKey::from_slice(
+            &hex::decode("7d7dc5f71eb29ddaf80d6214632eeae03d9058af1fb6d22ed80badb62bc1a534")
+                .unwrap(),
+        )
+        .unwrap();
+        let public_key = PublicKey::from_sec1_bytes(
+            &hex::decode(concat!(
+                "04",
+                "700c48f77f56584c5cc632ca65640db91b6bacce3a4df6b42ce7cc838833d287",
+                "db71e509e3fd9b060ddb20ba5c51dcc5948d46fbf640dfe0441782cab85fa4ac"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(custom_ecdh(&private_key, &public_key).unwrap()),
+            "46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b"
+        );
     }
 }

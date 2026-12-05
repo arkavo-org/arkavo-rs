@@ -1,4 +1,5 @@
 use crate::modules::crypto;
+use crate::modules::crypto::custom_ecdh;
 use crate::modules::rsa_key::RsaPrivateKey;
 use axum::{
     Json,
@@ -11,8 +12,7 @@ use nanotdf::BinaryParser;
 use nanotdf::chain::{ChainValidationRequest, SessionValidator, ValidationError};
 use nanotdf::{error, info, warn};
 use opentdf_kas::{
-    NanoTdfVersion, compute_nanotdf_salt, custom_ecdh, detect_nanotdf_version, rewrap_dek,
-    rewrap_dek_simple,
+    NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek, rewrap_dek_simple,
 };
 use p256::{PublicKey as P256PublicKey, SecretKey, ecdh::EphemeralSecret};
 use rand_core::OsRng;
