@@ -295,13 +295,7 @@ pub(super) fn unwrap_key(
     if kao.get("type").and_then(Value::as_str) != Some("wrapped") {
         return Err(LicenseError::Forbidden("key access type must be wrapped"));
     }
-    let url = kao
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(normalize_kas_url);
-    if !url.is_some_and(|u| kas_urls.contains(&u)) {
-        return Err(LicenseError::Forbidden("key access names another KAS"));
-    }
+    check_kas_url(kao, kas_urls)?;
     let wrapped = kao
         .get("wrappedKey")
         .and_then(Value::as_str)
@@ -309,6 +303,18 @@ pub(super) fn unwrap_key(
     let wrapped = STANDARD.decode(wrapped).map_err(|_| FORBIDDEN_MANIFEST)?;
     rsa.decrypt_oaep_sha1(&wrapped)
         .map_err(|_| LicenseError::Forbidden("key unwrap failed"))
+}
+
+/// The key access must name one of this deployment's KAS URLs.
+pub(super) fn check_kas_url(kao: &Value, kas_urls: &[String]) -> Result<(), LicenseError> {
+    let url = kao
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(normalize_kas_url);
+    if !url.is_some_and(|u| kas_urls.contains(&u)) {
+        return Err(LicenseError::Forbidden("key access names another KAS"));
+    }
+    Ok(())
 }
 
 /// The key access's binding, as a string or `{hash}`, must be
