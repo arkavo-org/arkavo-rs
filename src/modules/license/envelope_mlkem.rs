@@ -81,6 +81,47 @@ fn pem(spki: &[u8]) -> String {
     out
 }
 
+/// Decapsulation is deterministic, so a key request that repeats a package
+/// (every AVFoundation lease renewal does) reuses the shared secret instead
+/// of calling KMS again. Entries live `SECRET_TTL` and the cache holds at
+/// most `SECRET_CACHE_MAX`; when it is full of live entries, new secrets are
+/// simply not cached. Keyed by SHA-256 of the ciphertext.
+const SECRET_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const SECRET_CACHE_MAX: usize = 4096;
+
+/// Ciphertext digest to (when cached, shared secret).
+type SecretEntries = std::collections::HashMap<[u8; 32], (std::time::Instant, Zeroizing<[u8; 32]>)>;
+
+#[derive(Default)]
+struct SecretCache {
+    entries: std::sync::Mutex<SecretEntries>,
+}
+
+impl SecretCache {
+    fn digest(ciphertext: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(ciphertext).into()
+    }
+
+    fn get(&self, ciphertext: &[u8], now: std::time::Instant) -> Option<Zeroizing<[u8; 32]>> {
+        let entries = self.entries.lock().ok()?;
+        let (at, secret) = entries.get(&Self::digest(ciphertext))?;
+        (now.duration_since(*at) < SECRET_TTL).then(|| secret.clone())
+    }
+
+    fn put(&self, ciphertext: &[u8], secret: &Zeroizing<[u8; 32]>, now: std::time::Instant) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if entries.len() >= SECRET_CACHE_MAX {
+            entries.retain(|_, (at, _)| now.duration_since(*at) < SECRET_TTL);
+        }
+        if entries.len() < SECRET_CACHE_MAX {
+            entries.insert(Self::digest(ciphertext), (now, secret.clone()));
+        }
+    }
+}
+
 enum Backend {
     /// Private key in this process (tests).
     #[cfg(test)]
@@ -124,6 +165,20 @@ impl MlKemEnvelopeKey {
         }
     }
 
+    /// The same in-process key again (tests).
+    #[cfg(test)]
+    pub fn duplicate(&self) -> Self {
+        use aws_lc_rs::kem::{DecapsulationKey, ML_KEM_1024};
+        let Backend::Local(key) = &self.backend else {
+            panic!("only a local key can be duplicated")
+        };
+        let bytes = key.key_bytes().unwrap();
+        Self {
+            spki: self.spki.clone(),
+            backend: Backend::Local(DecapsulationKey::new(&ML_KEM_1024, bytes.as_ref()).unwrap()),
+        }
+    }
+
     /// SubjectPublicKeyInfo DER.
     pub fn spki_der(&self) -> &[u8] {
         &self.spki
@@ -137,15 +192,14 @@ impl MlKemEnvelopeKey {
     /// Wrap `dek` to this key, as a packager does (tests).
     #[cfg(test)]
     pub fn wrap(&self, dek: &[u8; 32]) -> Vec<u8> {
+        use aes_gcm::aead::{AeadCore, OsRng};
         use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_1024};
-        use rand_core::{OsRng, RngCore};
         let public = EncapsulationKey::new(&ML_KEM_1024, &self.spki[SPKI_HEADER.len()..]).unwrap();
         let (ciphertext, secret) = public.encapsulate().unwrap();
-        let mut nonce = [0; 12];
-        OsRng.fill_bytes(&mut nonce);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let sealed = Aes256Gcm::new_from_slice(secret.as_ref())
             .unwrap()
-            .encrypt(Nonce::from_slice(&nonce), dek.as_slice())
+            .encrypt(&nonce, dek.as_slice())
             .unwrap();
         let mut der = WRAPPED_KEY_HEADER.to_vec();
         der.extend_from_slice(ciphertext.as_ref());
@@ -200,6 +254,7 @@ mod kms {
     use tokio::runtime::Handle;
 
     const KMS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_CONCURRENT_CALLS: usize = 16;
 
     pub struct KmsKey {
         client: aws_sdk_kms::Client,
@@ -207,6 +262,10 @@ mod kms {
         /// The runtime the client was built on; `decapsulate` blocks on it
         /// from the manifest check's blocking thread.
         runtime: Handle,
+        /// Caps concurrent `Decapsulate` calls, so a burst of key requests
+        /// can't hold every blocking thread or the account's ML-KEM quota.
+        permits: tokio::sync::Semaphore,
+        secrets: SecretCache,
     }
 
     impl KmsKey {
@@ -248,6 +307,8 @@ mod kms {
                     client,
                     key_id,
                     runtime: Handle::current(),
+                    permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS),
+                    secrets: SecretCache::default(),
                 },
                 spki,
             ))
@@ -257,6 +318,10 @@ mod kms {
         /// a forged ciphertext with a pseudorandom secret (implicit
         /// rejection), which then fails the GCM open.
         pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<Zeroizing<[u8; 32]>, LicenseError> {
+            const UNAVAILABLE: LicenseError = LicenseError::Unavailable("envelope key unavailable");
+            if let Some(secret) = self.secrets.get(ciphertext, std::time::Instant::now()) {
+                return Ok(secret);
+            }
             let request = self
                 .client
                 .decapsulate()
@@ -264,21 +329,30 @@ mod kms {
                 .shared_secret_ciphertext_blob(Blob::new(ciphertext.to_vec()))
                 .encapsulation_algorithm(EncapsulationAlgorithmSpec::MlKem)
                 .send();
-            let output = self.runtime.block_on(request).map_err(|e| {
-                nanotdf::warn!(
-                    "envelope key: KMS Decapsulate failed: {}",
-                    aws_sdk_kms::error::DisplayErrorContext(e)
-                );
-                LicenseError::Unavailable("envelope key unavailable")
+            let output = self.runtime.block_on(async {
+                let _permit = tokio::time::timeout(KMS_CALL_TIMEOUT, self.permits.acquire())
+                    .await
+                    .map_err(|_| {
+                        nanotdf::warn!("envelope key: too many KMS Decapsulate calls in flight");
+                        UNAVAILABLE
+                    })?
+                    .map_err(|_| UNAVAILABLE)?;
+                request.await.map_err(|e| {
+                    nanotdf::warn!(
+                        "envelope key: KMS Decapsulate failed: {}",
+                        aws_sdk_kms::error::DisplayErrorContext(e)
+                    );
+                    UNAVAILABLE
+                })
             })?;
-            let secret = output
-                .shared_secret()
-                .ok_or(LicenseError::Unavailable("envelope key unavailable"))?;
+            let secret = output.shared_secret().ok_or(UNAVAILABLE)?;
             let mut out = Zeroizing::new([0; 32]);
             if secret.as_ref().len() != out.len() {
-                return Err(LicenseError::Unavailable("envelope key unavailable"));
+                return Err(UNAVAILABLE);
             }
             out.copy_from_slice(secret.as_ref());
+            self.secrets
+                .put(ciphertext, &out, std::time::Instant::now());
             Ok(out)
         }
     }
@@ -387,6 +461,27 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn secret_cache_expires_and_stays_bounded() {
+        use std::time::{Duration, Instant};
+        let cache = SecretCache::default();
+        let now = Instant::now();
+        let secret = Zeroizing::new([5; 32]);
+        cache.put(b"ct", &secret, now);
+        assert_eq!(*cache.get(b"ct", now).unwrap(), [5; 32]);
+        assert!(cache.get(b"other", now).is_none());
+        assert!(cache.get(b"ct", now + SECRET_TTL).is_none());
+        for i in 0..SECRET_CACHE_MAX + 10 {
+            cache.put(&i.to_le_bytes(), &secret, now);
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), SECRET_CACHE_MAX);
+        // Expired entries make room.
+        let later = now + SECRET_TTL + Duration::from_secs(1);
+        cache.put(b"fresh", &secret, later);
+        assert!(cache.get(b"fresh", later).is_some());
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
     }
 
     #[test]

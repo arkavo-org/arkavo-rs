@@ -137,6 +137,14 @@ impl EnvelopeKeys {
         self.keys.iter().map(|(k, _)| k.as_str())
     }
 
+    /// The ML-KEM keys' SubjectPublicKeyInfo DER.
+    pub fn mlkem_spkis(&self) -> impl Iterator<Item = &[u8]> {
+        self.keys.iter().filter_map(|(_, key)| match key {
+            EnvelopeKey::MlKem(key) => Some(key.spki_der()),
+            EnvelopeKey::Rsa(_) => None,
+        })
+    }
+
     /// The RSA keys, current or retired.
     pub fn rsa_keys(&self) -> impl Iterator<Item = &RsaPrivateKey> {
         self.keys.iter().filter_map(|(_, key)| match key {
@@ -716,6 +724,12 @@ pub(crate) mod tests {
     }
     #[test]
     fn the_same_mlkem_key_twice_is_refused() {
+        let mlkem = MlKemEnvelopeKey::generate();
+        let copy = mlkem.duplicate();
+        assert!(
+            EnvelopeKeys::with_keys(EnvelopeKey::MlKem(mlkem), vec![EnvelopeKey::MlKem(copy)])
+                .is_err()
+        );
         let mlkem = MlKemEnvelopeKey::generate();
         let spki_kid = kid_of_spki(mlkem.spki_der());
         let keys = cutover_keys(mlkem);

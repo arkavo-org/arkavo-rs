@@ -145,6 +145,9 @@ pub async fn license_authz_from_env(
         return Err("MEDIA_FPS_LEASE_SECONDS must be > 0 (0 means no lease)".into());
     }
     let envelope_keys = envelope_keys_from_env().await?;
+    if let Some(keys) = &envelope_keys {
+        check_platform_mlkem_key(platform_url, keys).await?;
+    }
     let pdp = PlatformPdp::new(platform_url, token_url, client_id, secret)?;
     Ok(Some(LicenseAuthz {
         pdp,
@@ -175,6 +178,72 @@ pub fn check_envelope_key(
     Ok(())
 }
 
+/// The ML-KEM envelope key must not be the platform KAS's ML-KEM key, for
+/// the same reason as `check_envelope_key`: the platform would rewrap new
+/// packages' DEKs for any entitled viewer. Both keys live in the same AWS
+/// account, so arks compares its key with the one the platform publishes
+/// (`/kas/v2/kas_public_key?algorithm=mlkem:1024`) and refuses to start on a
+/// match. A platform that can't be reached or has no ML-KEM key only logs a
+/// warning: arks may start before the platform does.
+async fn check_platform_mlkem_key(platform_url: &str, keys: &EnvelopeKeys) -> Result<(), String> {
+    let ours: Vec<&[u8]> = keys.mlkem_spkis().collect();
+    if ours.is_empty() {
+        return Ok(());
+    }
+    let url = format!(
+        "{}/kas/v2/kas_public_key?algorithm=mlkem:1024",
+        platform_url.trim_end_matches('/')
+    );
+    let fetched = async {
+        let response = crate::modules::http_client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+        body.get("publicKey")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "no publicKey in the response".to_string())
+    }
+    .await;
+    match fetched {
+        Ok(pem) => {
+            if pem_der(&pem).is_some_and(|der| ours.contains(&der.as_slice())) {
+                return Err(
+                    "MEDIA_ENVELOPE_KMS_KEY_ID is the platform KAS's ML-KEM key: the \
+                     platform KAS would release envelope DEKs to any entitled viewer."
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            nanotdf::warn!(
+                "Could not compare the envelope ML-KEM key with the platform KAS key \
+                 ({url}): {e}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The DER inside a single PEM block.
+fn pem_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
 /// Licensing gates RSA-wrapped TDF keys behind a platform decision. The local
 /// OpenTDF-compat `/kas/v2/rewrap` shim would unwrap the same keys with no
 /// decision, so with licensing and the RSA key both live, that route must be
@@ -198,6 +267,54 @@ pub fn check_rewrap_exposure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn envelope_mlkem_key_must_differ_from_the_platform_kas_key() {
+        use super::super::envelope_mlkem::MlKemEnvelopeKey;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let ours = MlKemEnvelopeKey::generate();
+        let our_pem = ours.public_key_pem();
+        let other_pem = MlKemEnvelopeKey::generate().public_key_pem();
+        let keys = EnvelopeKeys::with_keys(EnvelopeKey::MlKem(ours), vec![]).unwrap();
+        let serve = |pem: String| async move {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/kas/v2/kas_public_key"))
+                .and(query_param("algorithm", "mlkem:1024"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"publicKey": pem, "kid": "m1"})),
+                )
+                .mount(&server)
+                .await;
+            server
+        };
+        let same = serve(our_pem).await;
+        assert!(check_platform_mlkem_key(&same.uri(), &keys).await.is_err());
+        let different = serve(other_pem).await;
+        assert!(
+            check_platform_mlkem_key(&different.uri(), &keys)
+                .await
+                .is_ok()
+        );
+        // Unreachable or without an ML-KEM key: start anyway.
+        let empty = MockServer::start().await;
+        assert!(check_platform_mlkem_key(&empty.uri(), &keys).await.is_ok());
+        assert!(
+            check_platform_mlkem_key("http://127.0.0.1:9", &keys)
+                .await
+                .is_ok()
+        );
+        // RSA-only envelope keys don't ask the platform at all.
+        let f = super::super::fixtures::fixtures();
+        let rsa = EnvelopeKeys::new(
+            RsaPrivateKey::from_pkcs8_pem(&f.envelope_key_pem).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        assert!(check_platform_mlkem_key(&same.uri(), &rsa).await.is_ok());
+    }
 
     #[test]
     fn envelope_key_must_differ_from_the_kas_key() {
