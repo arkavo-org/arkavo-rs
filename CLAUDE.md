@@ -389,7 +389,7 @@ The server implements a TDF3-based DRM system for HLS/DASH streaming media. Each
 
 **C2PA Content Authenticity Endpoints:**
 - `POST /c2pa/v1/sign` - Sign C2PA manifest with pre-computed hash
-- `POST /c2pa/v1/validate` - Validate C2PA manifest
+- `POST /c2pa/v1/validate` - Validate C2PA manifest (content or collection hash; optional request anchors and crJSON; reports signer, parent ingredient, timestamp trust; `validation_time` is refused)
 (See `docs/c2pa_video_drm.md` for detailed API documentation)
 
 **Moderation Endpoints** (`MODERATION_INTAKE=on`, see `docs/moderation.md`):

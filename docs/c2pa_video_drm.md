@@ -205,7 +205,30 @@ Validate a C2PA manifest against a content hash.
 }
 ```
 
-`signed_at` is the timestamp's signing time, and is present only when the manifest has one (see [Timestamps](#timestamps)). `creator` comes from the `org.arkavo.recording` assertion, and `ai_generated`, `digital_source_type` and `provenance_chain` come from the `c2pa.actions` assertion. `digital_source_type` is the `c2pa.created` action's term, in the form the sign request takes. The server never has the asset, so it skips `assertion.dataHash.mismatch` and compares `content_hash` with `org.arkavo.c2pa.content_hash` instead. Only the configured trust anchors are trusted (see `C2PA_TRUST_ANCHORS_PATH`). By default that is the CA in our own signing chain, so a manifest arks signed returns `valid: true`. A manifest signed under any other CA, including CAs on the public C2PA trust list, returns `valid: false` with `signingCredential.untrusted`.
+`signed_at` is the timestamp's signing time, and is present only when the manifest has one (see [Timestamps](#timestamps)). `creator` comes from the `org.arkavo.recording` assertion, and `ai_generated`, `digital_source_type` and `provenance_chain` come from the `c2pa.actions` assertion. `digital_source_type` is the `c2pa.created` action's term, in the form the sign request takes. The server never has the asset, so it skips `assertion.dataHash.mismatch` and compares `content_hash` with `org.arkavo.c2pa.content_hash` instead. That binding exists only in manifests arks signed. Only the configured trust anchors are trusted (see `C2PA_TRUST_ANCHORS_PATH`). By default that is the CA in our own signing chain, so a manifest arks signed returns `valid: true`. A manifest signed under any other CA, including CAs on the public C2PA trust list, returns `valid: false` with `signingCredential.untrusted`.
+
+`valid` covers the active manifest only: its C2PA failure codes and the binding check. A parent ingredient's validation is reported separately and doesn't change it.
+
+##### Additions (arkavo-rs#185, ArkavoKit 0.27.0)
+
+These additions don't change existing fields or the default response. The client is `ArkavoC2PAVerify` in ArkavoKit 0.27.0 (`Sources/ArkavoC2PAVerify/C2PAVerifier.swift`). New request fields are optional; leave them out rather than sending `null`.
+
+| Request field | Meaning |
+|---|---|
+| `collection_hashes` | `[{"uri", "hash" (hex), "alg"?}]`, with `alg` sha256 when absent. Checked against the active manifest's `c2pa.hash.collection.data`: each hash must match, and the uri sets must be equal (`assertion.collectionHash.invalidURI` for an extra uri, `.incorrectFileCount` for a missing one). A different `alg` is an error. Send this **or** `content_hash` (with `exclusion_ranges`), never both. |
+| `zip_central_directory_hash` | Hex, only with `collection_hashes`. If the manifest and the request disagree, or only one of them has it, the result is an error, never a skip. |
+| `trust_anchors`, `tsa_trust_anchors` | PEM contents, at most 256 KiB each, every block a certificate. Each replaces the configured anchors of its kind for this request, so `valid` and `timestamp_trusted` are relative to it. |
+| `validation_time` | Always refused (400): c2pa-rs 0.91 can't validate at a given instant. |
+| `response_format` | `"crjson"`: the response is the c2pa-rs crJSON document. arks replaces the binding code that comes only from the empty stream with its own result (`assertion.dataHash.match`/`.mismatch` or `assertion.collectionHash.*`). With options the body is `{"crjson": {...}, "applied_options": {...}}`; without options it is the bare document. |
+
+| Response field | Meaning |
+|---|---|
+| `signer` | `{subject, issuer, serial, not_before, not_after}` from the claim signature's end-entity certificate; DNs in RFC 4514 form, last RDN first. |
+| `parent_ingredient` | Present when the active manifest has a `parentOf` ingredient: `{title, validation_status, errors?, digital_source_type?}`. `validation_status` is `"valid"` (its own manifest, no failure codes), `"invalid"` (with the codes in `errors`) or `"unknown"` (no manifest). |
+| `timestamp_trusted` | Whether the claim signature's timestamp chained to the TSA anchors in effect (`timeStamp.trusted`). |
+| `applied_options` | The options applied, e.g. `{"trust_anchors": true}`; present only when options were sent. |
+
+A request option arks can't apply is a 400 with body `{"error": "<message>"}` naming it. Sending `content_hash` and `collection_hashes` together, or neither, is also a 400. Since `content_hash` became optional, a request missing it gets this 400 instead of the earlier 422. A collection manifest is read as a ZIP package, so `collection_hashes` sent for a data-hash manifest gets `Collection hash assertion missing`. Third-party BMFF bindings (`c2pa.hash.bmff.v2/v3`) aren't covered.
 
 ## Configuration
 

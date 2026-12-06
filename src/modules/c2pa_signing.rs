@@ -18,6 +18,7 @@ use super::c2pa_kms::{
     CONNECT_ATTEMPTS, CONNECT_FIRST_RETRY, DigestSigner, KmsKey, RemoteKeySigner,
     connect_with_retry,
 };
+use super::c2pa_validate::{Binding, BindingFailure, RequestOptions, ValidatePlan};
 use super::license::person_token::PersonTokenVerifier;
 use axum::http::HeaderMap;
 use nanotdf::{error, info, warn};
@@ -48,9 +49,6 @@ const MANIFEST_BOX_OVERHEAD: u64 = 45;
 
 /// Upper bound on a sign request, including the TSA round trip.
 const SIGNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Hash-binding status c2pa-rs reports when the manifest is read without its asset.
-const DATA_HASH_MISMATCH: &str = "assertion.dataHash.mismatch";
 
 // ==================== Configuration ====================
 
@@ -305,13 +303,33 @@ pub struct C2paSignResponse {
 pub struct C2paValidateRequest {
     /// C2PA manifest (base64-encoded JUMBF data)
     pub manifest: String,
-    /// Content hash to validate against (hex-encoded)
-    pub content_hash: String,
+    /// Content hash to validate against (hex-encoded). Exactly one of this and
+    /// `collection_hashes` (arkavo-rs#185).
+    #[serde(default)]
+    pub content_hash: Option<String>,
     /// Where the client found the manifest box. When given, it must be the exclusion the
     /// manifest was signed with: a box that grew or moved leaves the hash of the other
     /// bytes unchanged while the media offsets point elsewhere.
     #[serde(default)]
     pub exclusion_ranges: Option<Vec<ExclusionRange>>,
+    /// A package's members and their hashes, checked against c2pa.hash.collection.data
+    #[serde(default)]
+    pub collection_hashes: Option<Vec<super::c2pa_validate::CollectionHashEntry>>,
+    /// Hex; only with `collection_hashes`
+    #[serde(default)]
+    pub zip_central_directory_hash: Option<String>,
+    /// PEM bundle that replaces the configured manifest anchors for this request
+    #[serde(default)]
+    pub trust_anchors: Option<String>,
+    /// PEM bundle that replaces the configured TSA anchors for this request
+    #[serde(default)]
+    pub tsa_trust_anchors: Option<String>,
+    /// Refused: c2pa-rs can't validate at a given instant
+    #[serde(default)]
+    pub validation_time: Option<serde_json::Value>,
+    /// "crjson" for a crJSON document
+    #[serde(default)]
+    pub response_format: Option<String>,
 }
 
 /// Provenance chain entry
@@ -324,7 +342,7 @@ pub struct ProvenanceEntry {
 }
 
 /// C2PA validation response
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct C2paValidateResponse {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -340,6 +358,18 @@ pub struct C2paValidateResponse {
     /// Trusted signing time from the RFC 3161 timestamp, if the manifest has one
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_at: Option<String>,
+    /// The claim signature's end-entity certificate (arkavo-rs#185)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer: Option<super::c2pa_validate::SignerInfo>,
+    /// The active manifest's parentOf ingredient; it doesn't affect `valid`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ingredient: Option<super::c2pa_validate::ParentIngredient>,
+    /// Whether the claim signature's timestamp chained to the TSA anchors in effect
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_trusted: Option<bool>,
+    /// The request options applied, when any were sent
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_options: Option<super::c2pa_validate::AppliedOptions>,
 }
 
 // ==================== Shared State ====================
@@ -664,30 +694,55 @@ pub async fn validate_manifest(
                     Json(C2paValidateResponse {
                         valid: false,
                         errors: vec![format!("Invalid base64 encoding: {}", e)],
-                        creator: None,
-                        provenance_chain: None,
-                        ai_generated: None,
-                        digital_source_type: None,
-                        signed_at: None,
+                        ..Default::default()
                     }),
                 )
                     .into_response();
             }
         };
 
-    // Parse and validate C2PA manifest
-    match validate_c2pa_manifest(
-        &manifest_bytes,
-        &req.content_hash,
+    // Options it can't apply are a 400 naming them, never a silent skip (arkavo-rs#185)
+    let plan = match ValidatePlan::from_request(
+        RequestOptions {
+            content_hash: req.content_hash.as_deref(),
+            exclusion_ranges: req.exclusion_ranges.as_deref(),
+            collection_hashes: req.collection_hashes.as_deref(),
+            zip_central_directory_hash: req.zip_central_directory_hash.as_deref(),
+            trust_anchors: req.trust_anchors.as_deref(),
+            tsa_trust_anchors: req.tsa_trust_anchors.as_deref(),
+            validation_time: req.validation_time.is_some(),
+            response_format: req.response_format.as_deref(),
+        },
         &state.config.trust_anchors,
         &state.config.tsa_trust_anchors,
-        req.exclusion_ranges.as_deref(),
     ) {
-        Ok(response) => {
+        Ok(plan) => plan,
+        Err(message) => {
+            warn!("C2PA validation request refused: {}", message);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": message })),
+            )
+                .into_response();
+        }
+    };
+
+    match validate_with(&manifest_bytes, &plan) {
+        Ok((mut response, crjson)) => {
             if response.valid {
                 info!("C2PA manifest validation successful");
             } else {
                 warn!("C2PA manifest validation failed: {:?}", response.errors);
+            }
+            if let Some(crjson) = crjson {
+                return (
+                    StatusCode::OK,
+                    Json(super::c2pa_validate::crjson_body(crjson, &plan.applied)),
+                )
+                    .into_response();
+            }
+            if !plan.applied.is_empty() {
+                response.applied_options = Some(plan.applied.clone());
             }
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -698,11 +753,7 @@ pub async fn validate_manifest(
                 Json(C2paValidateResponse {
                     valid: false,
                     errors: vec![format!("Validation error: {}", e)],
-                    creator: None,
-                    provenance_chain: None,
-                    ai_generated: None,
-                    digital_source_type: None,
-                    signed_at: None,
+                    ..Default::default()
                 }),
             )
                 .into_response()
@@ -935,7 +986,7 @@ fn is_ai_generated(source_type: &DigitalSourceType) -> bool {
 }
 
 /// A source type as a client names it: the last segment of its URI, e.g. `screenCapture`
-fn source_term(source_type: &DigitalSourceType) -> String {
+pub(crate) fn source_term(source_type: &DigitalSourceType) -> String {
     let uri = source_type.to_string();
     uri.rsplit('/').next().unwrap_or(&uri).to_string()
 }
@@ -1092,10 +1143,12 @@ fn validation_context(trust_anchors: &str, tsa_trust_anchors: &str) -> Result<Co
         .map_err(|e| format!("Invalid C2PA trust anchors: {}", e))
 }
 
-/// Validate a C2PA manifest by parsing JUMBF data and verifying the signature chain.
+/// Validate a C2PA manifest by parsing JUMBF data and verifying the signature chain,
+/// bound to arks' own content hash.
 ///
 /// Server-side validation verifies the COSE signature chain and extracts metadata.
 /// Full asset-hash binding verification requires the actual asset (done client-side).
+#[cfg(test)]
 fn validate_c2pa_manifest(
     manifest_bytes: &[u8],
     expected_hash: &str,
@@ -1103,46 +1156,93 @@ fn validate_c2pa_manifest(
     tsa_trust_anchors: &str,
     exclusion_ranges: Option<&[ExclusionRange]>,
 ) -> Result<C2paValidateResponse, String> {
-    // Use Reader to parse JUMBF and verify signature chain.
-    // We provide an empty stream since the actual asset is on the client side;
-    // the Reader will still verify COSE signatures on the manifest itself.
-    let empty_stream = Cursor::new(Vec::<u8>::new());
-    let reader = Reader::from_context(validation_context(trust_anchors, tsa_trust_anchors)?)
-        .with_manifest_data_and_stream(manifest_bytes, "video/mp4", empty_stream)
-        .map_err(|e| format!("Failed to parse C2PA manifest: {}", e))?;
+    let plan = ValidatePlan {
+        binding: Binding::Content {
+            hash: expected_hash.to_string(),
+            exclusion: exclusion_ranges.map(<[_]>::to_vec),
+        },
+        trust_anchors: trust_anchors.to_string(),
+        tsa_trust_anchors: tsa_trust_anchors.to_string(),
+        applied: Default::default(),
+        crjson: false,
+    };
+    validate_with(manifest_bytes, &plan).map(|(response, _)| response)
+}
 
+/// Validate a manifest against a checked request. Returns the JSON response and,
+/// when the request asked for it, the crJSON document.
+///
+/// `valid` covers the active manifest only: its failure codes (except the binding
+/// code an empty stream causes) and arks' own binding check. The parent
+/// ingredient's validation is reported apart and doesn't change it.
+fn validate_with(
+    manifest_bytes: &[u8],
+    plan: &ValidatePlan,
+) -> Result<(C2paValidateResponse, Option<serde_json::Value>), String> {
+    // We provide an empty stream since the actual asset is on the client side;
+    // the Reader still verifies the COSE signatures on the manifest itself.
+    let empty_stream = Cursor::new(Vec::<u8>::new());
+    let reader = Reader::from_context(validation_context(
+        &plan.trust_anchors,
+        &plan.tsa_trust_anchors,
+    )?)
+    .with_manifest_data_and_stream(manifest_bytes, plan.binding.reader_format(), empty_stream)
+    .map_err(|e| format!("Failed to parse C2PA manifest: {}", e))?;
+
+    let mut response = C2paValidateResponse::default();
     let mut errors = Vec::new();
-    let mut creator = None;
-    let mut ai_generated = None;
-    let mut digital_source_type = None;
-    let mut signed_at = None;
     let mut provenance_chain = Vec::new();
 
-    // Check validation status from c2pa-rs signature verification. The server never has
-    // the asset, so the data-hash check runs against an empty stream and always mismatches;
-    // the binding is checked against org.arkavo.c2pa.content_hash below instead.
-    if let Some(statuses) = reader.validation_status() {
-        for status in statuses {
-            if status.code() == DATA_HASH_MISMATCH {
-                continue;
-            }
-            errors.push(format!("C2PA validation: {}", status.code()));
+    // The server never has the asset, so the Reader's binding check runs against an
+    // empty stream and always mismatches; the binding is checked below instead.
+    let empty_stream_code = plan.binding.empty_stream_code();
+    let failures: Vec<String> = match reader
+        .validation_results()
+        .and_then(|r| r.active_manifest())
+    {
+        Some(active) => active
+            .failure()
+            .iter()
+            .map(|s| s.code().to_string())
+            .collect(),
+        None => reader
+            .validation_status()
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.code().to_string())
+            .collect(),
+    };
+    for code in failures {
+        if code != empty_stream_code {
+            errors.push(format!("C2PA validation: {}", code));
         }
     }
 
+    let mut crjson = match (&plan.binding, plan.crjson) {
+        (Binding::Collection { .. }, _) | (_, true) => Some(
+            reader
+                .to_crjson_value()
+                .map_err(|e| format!("Failed to build crJSON: {}", e))?,
+        ),
+        _ => None,
+    };
+
     // Extract metadata from the active manifest
-    if let Some(manifest) = reader.active_manifest() {
-        signed_at = manifest.signature_info().and_then(|info| info.time.clone());
+    if let (Some(manifest), Some(label)) = (reader.active_manifest(), reader.active_label()) {
+        response.signed_at = manifest.signature_info().and_then(|info| info.time.clone());
+        response.signer = super::c2pa_validate::signer(manifest);
+        response.timestamp_trusted = Some(super::c2pa_validate::timestamp_trusted(&reader));
+        response.parent_ingredient = super::c2pa_validate::parent_ingredient(&reader, manifest);
 
         if let Ok(recording) = manifest.find_assertion::<serde_json::Value>(RECORDING_LABEL) {
-            creator = recording
+            response.creator = recording
                 .get("creator")
                 .and_then(|n| n.as_str())
                 .map(String::from);
         } else if let Ok(work) =
             manifest.find_assertion::<serde_json::Value>(LEGACY_CREATIVE_WORK_LABEL)
         {
-            creator = work
+            response.creator = work
                 .pointer("/author/0/name")
                 .and_then(|n| n.as_str())
                 .map(String::from);
@@ -1151,8 +1251,8 @@ fn validate_c2pa_manifest(
         if let Ok(actions) = manifest.find_assertion::<Actions>(Actions::LABEL) {
             for action in actions.actions() {
                 if action.action() == c2pa_action::CREATED {
-                    ai_generated = Some(action.source_type().is_some_and(is_ai_generated));
-                    digital_source_type = action.source_type().map(source_term);
+                    response.ai_generated = Some(action.source_type().is_some_and(is_ai_generated));
+                    response.digital_source_type = action.source_type().map(source_term);
                 }
                 let software = match action.software_agent() {
                     Some(SoftwareAgent::ClaimGeneratorInfo(info)) => Some(info.name.clone()),
@@ -1161,75 +1261,111 @@ fn validate_c2pa_manifest(
                 };
                 provenance_chain.push(ProvenanceEntry {
                     action: action.action().trim_start_matches("c2pa.").to_string(),
-                    actor: creator.clone().unwrap_or_default(),
+                    actor: response.creator.clone().unwrap_or_default(),
                     timestamp: action.when().map(String::from),
                     software,
                 });
             }
         }
 
-        // The exclusion the manifest was signed with, from arks' own content-hash
-        // assertion: it holds the same ranges as c2pa.hash.data, which the Reader's
-        // manifest view leaves out.
-        if let Some(observed) = exclusion_ranges {
-            let mut observed: Vec<(u64, u64)> = observed.iter().map(|r| (r.start, r.end)).collect();
-            observed.sort_unstable();
-            // arks always signs exactly one range, so a missing, malformed or empty one
-            // means the signed exclusion is unknown, and nothing matches it
-            let signed: Option<Vec<(u64, u64)>> = manifest
-                .find_assertion::<serde_json::Value>("org.arkavo.c2pa.content_hash")
-                .ok()
-                .and_then(|data| data.get("exclusion_ranges").cloned())
-                .and_then(|ranges| serde_json::from_value::<Vec<ExclusionRange>>(ranges).ok())
-                .filter(|ranges| !ranges.is_empty())
-                .map(|ranges| {
-                    let mut signed: Vec<(u64, u64)> =
-                        ranges.iter().map(|r| (r.start, r.end)).collect();
-                    signed.sort_unstable();
-                    signed
-                });
-            match signed {
-                Some(signed) if signed == observed => {}
-                Some(signed) => errors.push(format!(
-                    "Exclusion mismatch: the manifest box is at {:?}, signed at {:?}",
-                    observed, signed
-                )),
-                None => errors.push(
-                    "Exclusion mismatch: the manifest does not say where it was signed".to_string(),
-                ),
+        let binding_failures = match &plan.binding {
+            Binding::Content { hash, exclusion } => {
+                content_binding(manifest, hash, exclusion.as_deref())
             }
-        }
-
-        match manifest.find_assertion::<serde_json::Value>("org.arkavo.c2pa.content_hash") {
-            Ok(data) => match data.get("hash").and_then(|h| h.as_str()) {
-                Some(hash_value) if hash_value != expected_hash => errors.push(format!(
-                    "Hash mismatch: expected {}, got {}",
-                    expected_hash, hash_value
-                )),
-                Some(_) => {}
-                None => errors.push("Content hash assertion missing hash value".to_string()),
+            Binding::Collection {
+                entries,
+                zip_central_directory_hash,
+            } => match crjson.as_mut() {
+                Some(crjson) => super::c2pa_validate::check_collection(
+                    crjson,
+                    label,
+                    entries,
+                    zip_central_directory_hash.as_deref(),
+                ),
+                None => Vec::new(),
             },
-            Err(_) => errors.push("Content hash assertion missing".to_string()),
+        };
+        errors.extend(binding_failures.iter().map(|f| f.message.clone()));
+
+        if plan.crjson
+            && let Some(crjson) = crjson.as_mut()
+        {
+            super::c2pa_validate::patch_crjson_binding(
+                crjson,
+                label,
+                &plan.binding,
+                &binding_failures,
+            );
         }
     } else {
         errors.push("No active manifest found".to_string());
     }
 
-    let chain = if provenance_chain.is_empty() {
-        None
-    } else {
-        Some(provenance_chain)
-    };
+    response.provenance_chain = (!provenance_chain.is_empty()).then_some(provenance_chain);
+    response.valid = errors.is_empty();
+    response.errors = errors;
+    Ok((response, if plan.crjson { crjson } else { None }))
+}
 
-    Ok(C2paValidateResponse {
-        valid: errors.is_empty(),
-        errors,
-        creator,
-        provenance_chain: chain,
-        ai_generated,
-        digital_source_type,
-        signed_at,
-    })
+/// Checks arks' own content-hash binding: the hash in org.arkavo.c2pa.content_hash
+/// and, when the client says where the manifest box is, the exclusion it was signed
+/// with.
+fn content_binding(
+    manifest: &c2pa::Manifest,
+    expected_hash: &str,
+    exclusion_ranges: Option<&[ExclusionRange]>,
+) -> Vec<BindingFailure> {
+    let fail = |message: String| BindingFailure {
+        code: super::c2pa_validate::DATA_HASH_MISMATCH,
+        message,
+    };
+    let mut failures = Vec::new();
+
+    // The exclusion the manifest was signed with, from arks' own content-hash
+    // assertion: it holds the same ranges as c2pa.hash.data, which the Reader's
+    // manifest view leaves out.
+    if let Some(observed) = exclusion_ranges {
+        let mut observed: Vec<(u64, u64)> = observed.iter().map(|r| (r.start, r.end)).collect();
+        observed.sort_unstable();
+        // arks always signs exactly one range, so a missing, malformed or empty one
+        // means the signed exclusion is unknown, and nothing matches it
+        let signed: Option<Vec<(u64, u64)>> = manifest
+            .find_assertion::<serde_json::Value>("org.arkavo.c2pa.content_hash")
+            .ok()
+            .and_then(|data| data.get("exclusion_ranges").cloned())
+            .and_then(|ranges| serde_json::from_value::<Vec<ExclusionRange>>(ranges).ok())
+            .filter(|ranges| !ranges.is_empty())
+            .map(|ranges| {
+                let mut signed: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+                signed.sort_unstable();
+                signed
+            });
+        match signed {
+            Some(signed) if signed == observed => {}
+            Some(signed) => failures.push(fail(format!(
+                "Exclusion mismatch: the manifest box is at {:?}, signed at {:?}",
+                observed, signed
+            ))),
+            None => failures.push(fail(
+                "Exclusion mismatch: the manifest does not say where it was signed".to_string(),
+            )),
+        }
+    }
+
+    match manifest.find_assertion::<serde_json::Value>("org.arkavo.c2pa.content_hash") {
+        Ok(data) => match data.get("hash").and_then(|h| h.as_str()) {
+            Some(hash_value) if hash_value != expected_hash => failures.push(fail(format!(
+                "Hash mismatch: expected {}, got {}",
+                expected_hash, hash_value
+            ))),
+            Some(_) => {}
+            None => failures.push(fail(
+                "Content hash assertion missing hash value".to_string(),
+            )),
+        },
+        Err(_) => failures.push(fail("Content hash assertion missing".to_string())),
+    }
+    failures
 }
 
 #[cfg(test)]
@@ -1353,7 +1489,7 @@ mod tests {
         }
     }
 
-    fn make_test_request(content_hash: &str) -> C2paSignRequest {
+    pub(super) fn make_test_request(content_hash: &str) -> C2paSignRequest {
         C2paSignRequest {
             content_hash: content_hash.to_string(),
             exclusion_ranges: vec![ExclusionRange {
@@ -2096,12 +2232,14 @@ mod tests {
             with_tsa_root.errors
         );
         assert!(with_tsa_root.signed_at.is_some());
+        assert_eq!(with_tsa_root.timestamp_trusted, Some(true));
 
         let without_tsa_root = check(&timestamped, "");
         assert!(
             !without_tsa_root.valid,
             "An untrusted timestamp must not extend validity"
         );
+        assert_eq!(without_tsa_root.timestamp_trusted, Some(false));
     }
 
     /// A key held by a key service signs manifests that validate like file-key ones:
@@ -2760,5 +2898,444 @@ mod sign_endpoint_tests {
         let other = "arkavo:9b1d3c5e-0000-4000-8000-000000000002";
         let (third, _, _) = sign(&state, Some(&token(other)), body(uuid_range(0, 1))).await;
         assert_eq!(third, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// The validate handler: a 400 names the option, applied options are echoed,
+    /// and crJSON is wrapped only when options were sent (arkavo-rs#185).
+    #[tokio::test]
+    async fn test_validate_options_contract() {
+        let state = state_with(10, false);
+        let (b64, _) = build_c2pa_manifest(
+            &state.config,
+            &tests::make_test_request(HASH),
+            SignPass::Sign,
+        )
+        .unwrap();
+        let call = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let req: C2paValidateRequest = serde_json::from_value(body).unwrap();
+                let response = validate_manifest(State(state), Json(req)).await;
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+
+        let (status, body) = call(serde_json::json!({
+            "manifest": b64, "content_hash": HASH, "validation_time": "2026-10-25T17:30:00Z",
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "validation_time is not supported" })
+        );
+
+        let (status, body) = call(serde_json::json!({ "manifest": b64 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].as_str().unwrap().contains("content_hash"));
+
+        // Without options the response is as before, plus the new fields
+        let (status, body) =
+            call(serde_json::json!({ "manifest": b64, "content_hash": HASH })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], true, "{body}");
+        assert!(body.get("applied_options").is_none());
+        assert!(body["signer"]["subject"].is_string());
+
+        let anchors = state.config.trust_anchors.clone();
+        let (_, body) = call(serde_json::json!({
+            "manifest": b64, "content_hash": HASH, "trust_anchors": anchors,
+        }))
+        .await;
+        assert_eq!(body["valid"], true, "{body}");
+        assert_eq!(
+            body["applied_options"],
+            serde_json::json!({ "trust_anchors": true })
+        );
+
+        let (_, bare) = call(serde_json::json!({
+            "manifest": b64, "content_hash": HASH, "response_format": "crjson",
+        }))
+        .await;
+        assert!(bare.get("manifests").is_some(), "{bare}");
+        let (_, wrapped) = call(serde_json::json!({
+            "manifest": b64, "content_hash": HASH, "response_format": "crjson",
+            "trust_anchors": anchors,
+        }))
+        .await;
+        assert!(wrapped["crjson"].get("manifests").is_some(), "{wrapped}");
+        assert_eq!(
+            wrapped["applied_options"],
+            serde_json::json!({ "trust_anchors": true })
+        );
+    }
+}
+
+/// `/c2pa/v1/validate` additions agreed with ArkavoKit 0.27.0 (arkavo-rs#185).
+#[cfg(test)]
+mod validate_contract_tests {
+    use super::super::c2pa_validate::{AppliedOptions, CollectionEntries};
+    use super::tests::{make_test_config, make_test_request};
+    use super::*;
+
+    const HASH: &str = "a1b2c3d4e5f67890123456789012345678901234567890123456789012345678";
+
+    fn signed(config: &C2paConfig) -> Vec<u8> {
+        let (b64, _) = build_c2pa_manifest(config, &make_test_request(HASH), SignPass::Sign)
+            .expect("Signing should succeed");
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap()
+    }
+
+    fn file_signer(config: &C2paConfig) -> c2pa::BoxedSigner {
+        let chain = std::fs::read(&config.signing_cert_path).unwrap();
+        let SigningKey::File(path) = &config.signing_key else {
+            panic!("test configs use file keys")
+        };
+        let key = signing_key_pkcs8_pem(&std::fs::read(path).unwrap()).unwrap();
+        c2pa::create_signer::from_keys(&chain, key.as_bytes(), SigningAlg::Es256, None).unwrap()
+    }
+
+    fn plain_zip() -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("0.manifest.json", stored).unwrap();
+            std::io::Write::write_all(&mut z, b"{}").unwrap();
+            z.start_file("0.payload", stored).unwrap();
+            std::io::Write::write_all(&mut z, b"payload bytes").unwrap();
+            z.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    /// A ZIP package signed with a c2pa.hash.collection.data binding: (package, manifest).
+    fn signed_package(config: &C2paConfig) -> (Vec<u8>, Vec<u8>) {
+        let mut builder = Builder::from_context(Context::new());
+        builder.definition.instance_id = "xmp:iid:package".to_string();
+        builder
+            .add_action(
+                Action::new(c2pa_action::CREATED)
+                    .set_source_type(DigitalSourceType::DigitalCapture),
+            )
+            .unwrap();
+        let mut source = Cursor::new(plain_zip());
+        let mut dest = Cursor::new(Vec::new());
+        let manifest = builder
+            .sign(&*file_signer(config), "zip", &mut source, &mut dest)
+            .unwrap();
+        (dest.into_inner(), manifest)
+    }
+
+    fn plan(binding: Binding, config: &C2paConfig, crjson: bool) -> ValidatePlan {
+        ValidatePlan {
+            binding,
+            trust_anchors: config.trust_anchors.clone(),
+            tsa_trust_anchors: String::new(),
+            applied: AppliedOptions::default(),
+            crjson,
+        }
+    }
+
+    fn content(hash: &str) -> Binding {
+        Binding::Content {
+            hash: hash.to_string(),
+            exclusion: None,
+        }
+    }
+
+    /// The package's signed collection, as a client computing it would send it.
+    fn signed_collection(
+        config: &C2paConfig,
+        manifest: &[u8],
+    ) -> (CollectionEntries, Option<Vec<u8>>) {
+        let reader = Reader::from_context(validation_context(&config.trust_anchors, "").unwrap())
+            .with_manifest_data_and_stream(manifest, "zip", Cursor::new(Vec::new()))
+            .unwrap();
+        let assertion = reader
+            .to_crjson_value()
+            .unwrap()
+            .pointer("/manifests/0/assertions/c2pa.hash.collection.data")
+            .cloned()
+            .unwrap();
+        let bytes = |v: &serde_json::Value| -> Vec<u8> {
+            match v {
+                serde_json::Value::String(s) => base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    s.trim_start_matches("b64'").trim_end_matches('\''),
+                )
+                .unwrap(),
+                serde_json::Value::Array(a) => {
+                    a.iter().map(|n| n.as_u64().unwrap() as u8).collect()
+                }
+                _ => panic!("unexpected hash {v}"),
+            }
+        };
+        let entries = assertion["uris"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(uri, d)| (uri.clone(), bytes(&d["hash"]), "sha256".to_string()))
+            .collect();
+        (
+            entries,
+            assertion.get("zip_central_directory_hash").map(bytes),
+        )
+    }
+
+    #[test]
+    fn the_signer_is_reported_as_rfc4514() {
+        let config = make_test_config();
+        let (response, _) =
+            validate_with(&signed(&config), &plan(content(HASH), &config, false)).unwrap();
+        assert!(response.valid, "{:?}", response.errors);
+        let signer = response.signer.expect("signer");
+        // rcgen writes CN, O, C in that order; RFC 4514 lists them last first
+        assert_eq!(
+            signer.subject.as_deref(),
+            Some("C=US,O=Arkavo Test,CN=C2PA Test Signer")
+        );
+        assert_eq!(
+            signer.issuer.as_deref(),
+            Some("C=US,O=Arkavo Test CA,CN=Test CA")
+        );
+        assert!(signer.not_before.is_some() && signer.not_after.is_some());
+        assert_eq!(response.timestamp_trusted, Some(false));
+        assert!(response.parent_ingredient.is_none());
+        assert!(response.applied_options.is_none());
+    }
+
+    #[test]
+    fn crjson_carries_arks_binding_result() {
+        let config = make_test_config();
+        let bytes = signed(&config);
+        for (hash, code, bucket) in [
+            (HASH, "assertion.dataHash.match", "success"),
+            (
+                &"0".repeat(64) as &str,
+                "assertion.dataHash.mismatch",
+                "failure",
+            ),
+        ] {
+            let (response, crjson) =
+                validate_with(&bytes, &plan(content(hash), &config, true)).unwrap();
+            let crjson = crjson.expect("crJSON asked for");
+            assert!(crjson.get("manifests").is_some());
+            let results = &crjson["manifests"][0]["validationResults"];
+            let codes = |b: &str| -> Vec<String> {
+                results[b]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|s| s["code"].as_str().unwrap().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            assert!(codes(bucket).contains(&code.to_string()), "{results}");
+            // The empty stream's mismatch is gone when arks' own check matched
+            if bucket == "success" {
+                assert!(response.valid);
+                assert!(codes("failure").is_empty(), "{results}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_collection_binding_is_checked_against_the_assertion() {
+        let config = make_test_config();
+        let (_, manifest) = signed_package(&config);
+        let (entries, cd) = signed_collection(&config, &manifest);
+        assert!(cd.is_some(), "ZIP packages carry a central directory hash");
+        let collection = |entries: CollectionEntries, cd: Option<Vec<u8>>| Binding::Collection {
+            entries,
+            zip_central_directory_hash: cd,
+        };
+        let check = |binding| {
+            validate_with(&manifest, &plan(binding, &config, false))
+                .unwrap()
+                .0
+        };
+
+        let good = check(collection(entries.clone(), cd.clone()));
+        assert!(good.valid, "{:?}", good.errors);
+
+        let mut tampered = entries.clone();
+        tampered[0].1[0] ^= 1;
+        let bad = check(collection(tampered, cd.clone()));
+        assert!(!bad.valid);
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.starts_with("Collection hash mismatch")),
+            "{:?}",
+            bad.errors
+        );
+
+        let missing = check(collection(entries[1..].to_vec(), cd.clone()));
+        assert!(
+            missing.errors.iter().any(|e| e.ends_with("was not sent")),
+            "{:?}",
+            missing.errors
+        );
+
+        let mut extra = entries.clone();
+        extra.push(("1.payload".into(), vec![0; 32], "sha256".into()));
+        let extra = check(collection(extra, cd.clone()));
+        assert!(
+            extra
+                .errors
+                .iter()
+                .any(|e| e.contains("1.payload is not in the manifest")),
+            "{:?}",
+            extra.errors
+        );
+
+        let no_cd = check(collection(entries.clone(), None));
+        assert!(
+            no_cd
+                .errors
+                .contains(&"zip central directory hash required".to_string()),
+            "{:?}",
+            no_cd.errors
+        );
+
+        let mut wrong_alg = entries.clone();
+        wrong_alg[0].2 = "sha384".into();
+        assert!(!check(collection(wrong_alg, cd.clone())).valid);
+
+        // A collection request can't be satisfied by a data-hash manifest
+        let data_hashed = validate_with(
+            &signed(&config),
+            &plan(collection(entries, cd), &config, false),
+        )
+        .unwrap()
+        .0;
+        assert!(
+            data_hashed
+                .errors
+                .contains(&"Collection hash assertion missing".to_string()),
+            "{:?}",
+            data_hashed.errors
+        );
+    }
+
+    #[test]
+    fn request_trust_anchors_replace_the_configured_ones() {
+        let ours = make_test_config();
+        let theirs = make_test_config();
+        let bytes = signed(&theirs);
+        let request = |anchors: Option<&str>| {
+            ValidatePlan::from_request(
+                RequestOptions {
+                    content_hash: Some(HASH),
+                    exclusion_ranges: None,
+                    collection_hashes: None,
+                    zip_central_directory_hash: None,
+                    trust_anchors: anchors,
+                    tsa_trust_anchors: None,
+                    validation_time: false,
+                    response_format: None,
+                },
+                &ours.trust_anchors,
+                "",
+            )
+            .unwrap()
+        };
+        let configured = validate_with(&bytes, &request(None)).unwrap().0;
+        assert!(!configured.valid, "their CA isn't ours");
+        let plan = request(Some(&theirs.trust_anchors));
+        assert_eq!(plan.applied.trust_anchors, Some(true));
+        let applied = validate_with(&bytes, &plan).unwrap().0;
+        assert!(applied.valid, "{:?}", applied.errors);
+    }
+
+    /// A manifest whose parent is `parent` (a ZIP stream), signed by `config`.
+    fn child_of(config: &C2paConfig, parent: Vec<u8>) -> Vec<u8> {
+        let context = validation_context(&config.trust_anchors, "")
+            .unwrap()
+            .with_signer(file_signer(config));
+        let mut builder = Builder::from_context(context);
+        builder.definition.instance_id = "xmp:iid:child".to_string();
+        builder
+            .add_action(serde_json::json!({
+                "action": c2pa_action::OPENED,
+                "parameters": { "ingredientIds": ["parent"] },
+            }))
+            .unwrap();
+        builder
+            .add_ingredient_from_stream(
+                serde_json::json!({
+                    "title": "recording.tdf",
+                    "relationship": "parentOf",
+                    "label": "parent",
+                })
+                .to_string(),
+                "zip",
+                &mut Cursor::new(parent),
+            )
+            .unwrap();
+        builder
+            .add_assertion(
+                "org.arkavo.c2pa.content_hash",
+                &serde_json::json!({ "hash": HASH, "algorithm": "sha256" }),
+            )
+            .unwrap();
+        let mut data_hash = c2pa::assertions::DataHash::new("jumbf manifest", "sha256");
+        data_hash.set_hash(hex::decode(HASH).unwrap());
+        builder
+            .add_assertion(c2pa::assertions::DataHash::LABEL, &data_hash)
+            .unwrap();
+        builder.sign_embeddable("c2pa").unwrap()
+    }
+
+    #[test]
+    fn the_parent_ingredient_is_reported_and_does_not_change_valid() {
+        let config = make_test_config();
+        let check = |bytes: &[u8]| {
+            validate_with(bytes, &plan(content(HASH), &config, false))
+                .unwrap()
+                .0
+        };
+
+        let (package, _) = signed_package(&config);
+        let good = check(&child_of(&config, package));
+        assert!(good.valid, "{:?}", good.errors);
+        let parent = good.parent_ingredient.expect("parent");
+        assert_eq!(parent.title.as_deref(), Some("recording.tdf"));
+        assert_eq!(parent.validation_status, "valid", "{:?}", parent.errors);
+        assert_eq!(
+            parent.digital_source_type.as_deref(),
+            Some("digitalCapture")
+        );
+
+        let unsigned = check(&child_of(&config, plain_zip()));
+        assert!(unsigned.valid, "{:?}", unsigned.errors);
+        let parent = unsigned.parent_ingredient.expect("parent");
+        assert_eq!(parent.validation_status, "unknown");
+
+        let (foreign, _) = signed_package(&make_test_config());
+        let untrusted = check(&child_of(&config, foreign));
+        assert!(untrusted.valid, "{:?}", untrusted.errors);
+        let parent = untrusted.parent_ingredient.expect("parent");
+        assert_eq!(parent.validation_status, "invalid");
+        assert!(
+            parent
+                .errors
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e == "signingCredential.untrusted"),
+            "{:?}",
+            parent.errors
+        );
     }
 }
