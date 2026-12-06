@@ -178,7 +178,7 @@ checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arkavo-rs"
-version = "0.11.3"
+version = "0.11.4"
 dependencies = [
  "aes-gcm",
  "async-nats",

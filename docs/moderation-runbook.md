@@ -147,20 +147,28 @@ curl -s -X PUT -H "X-Auth-Token: $OP" -H 'content-type: application/json' \
   -d '{"reason":"<reason>","reportId":"<report id>"}' \
   "$IDP/admin/users/<account uuid>/publishing-suspension"
 
-# c) node: refuses sessions, pushes and catalog publishes at once; hideCatalog takes the catalog down
+# c) node: block the creator's catalog, so it and its documents are refused
 curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
-  -d '{"reason":"<reason>","reportId":"<report id>","hideCatalog":true}' \
-  "$NODE/moderation/suspensions/<creatorSubject>"
+  -d '{"reason":"<reason>","reportId":"<report id>"}' \
+  "$NODE/moderation/blocks/catalogs/<creatorSubject>"
 ```
+
+The node keeps no suspension state (owner decisions 2026-10-22 and 2026-10-25,
+tdf-iroh-s3#35, arkavo-rs#93): don't use its `/moderation/suspensions` route,
+which is being removed. Publishing is refused by the platform's decision
+service, which reads arks' suspension record (a), at the creator's next publish
+session, within 15 minutes. Identity (b) drops the publish entitlement from new
+tokens. The creator's recordings stay up unless they are also taken down.
 
 For a takedown and a suspension together, do steps 3.1–3.4 and 4b–4c, then
 send one PATCH with `"actions":["takedown","suspend"]`.
 
 ## Limits
 
-- **No key denial.** Rewraps for a blocked recording are not refused, so a copy a
-  viewer has already downloaded can still be decrypted. A block stops further
-  distribution only (#93, step 1).
+- **No key denial yet.** The decided takedown is a node block **and** refused
+  rewraps (#93); the rewrap denial isn't built. Until it is, a copy a viewer
+  has already downloaded can still be decrypted, and a block stops further
+  distribution only.
 - **Bytes stay in S3.** A block does not delete the blob.
 - **Earlier versions** of a recording have other payload hashes. Block each one
   you know of.
@@ -170,7 +178,6 @@ send one PATCH with `"actions":["takedown","suspend"]`.
 ```sh
 curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/blocks/<payloadHash>"
 curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/blocks/catalogs/<creatorSubject>"
-curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/suspensions/<creatorSubject>"
 curl -s -X DELETE -H "X-Auth-Token: $OP" "$IDP/admin/users/<account uuid>/publishing-suspension"
 curl -s -X DELETE -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
   -d '{"reason":"<why>"}' "$ARKS/moderation/v1/suspensions/<creatorSubject>"
