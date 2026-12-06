@@ -270,10 +270,18 @@ fn request_anchors(pem_text: &str, option: &str) -> Result<String, String> {
             ));
         }
     }
-    Ok(pem::encode_many_config(
+    let pem = pem::encode_many_config(
         &blocks,
         pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
-    ))
+    );
+    // c2pa-rs must accept the bundle too, or the request would end in a 500
+    let checked = if option == "trust_anchors" {
+        super::c2pa_signing::validation_context(&pem, "")
+    } else {
+        super::c2pa_signing::validation_context("", &pem)
+    };
+    checked.map_err(|_| format!("{} is not usable as C2PA trust anchors", option))?;
+    Ok(pem)
 }
 
 // ==================== Signer ====================

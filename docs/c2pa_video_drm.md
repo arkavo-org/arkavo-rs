@@ -228,7 +228,7 @@ These additions don't change existing fields or the default response. The client
 | `timestamp_trusted` | Whether the claim signature's timestamp chained to the TSA anchors in effect (`timeStamp.trusted`). |
 | `applied_options` | The options applied, e.g. `{"trust_anchors": true}`; present only when options were sent. |
 
-A request option arks can't apply is a 400 with body `{"error": "<message>"}` naming it. Sending `content_hash` and `collection_hashes` together, or neither, is also a 400. Since `content_hash` became optional, a request missing it gets this 400 instead of the earlier 422. A collection manifest is read as a ZIP package, so `collection_hashes` sent for a data-hash manifest gets `Collection hash assertion missing`. Third-party BMFF bindings (`c2pa.hash.bmff.v2/v3`) aren't covered.
+A request option arks can't apply is a 400 with body `{"error": "<message>"}` naming it. Sending `content_hash` and `collection_hashes` together, or neither, is also a 400. Since `content_hash` became optional, a request missing it gets this 400 instead of the earlier 422. A collection manifest is read as a ZIP package, so `collection_hashes` sent for a data-hash manifest gets `Collection hash assertion missing`. Third-party BMFF bindings (`c2pa.hash.bmff.v2/v3`) aren't covered. A `content_hash` sent for a collection (ZIP) manifest fails to parse as video and returns 500; send `collection_hashes` for packages.
 
 ## Configuration
 

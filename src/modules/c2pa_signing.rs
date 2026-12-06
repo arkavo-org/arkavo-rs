@@ -1128,7 +1128,10 @@ fn usable_trust_anchors(pem: String, kind: AnchorKind) -> String {
 
 /// Reader context that trusts only `trust_anchors` for manifest signing credentials and
 /// only `tsa_trust_anchors` for timestamps.
-fn validation_context(trust_anchors: &str, tsa_trust_anchors: &str) -> Result<Context, String> {
+pub(crate) fn validation_context(
+    trust_anchors: &str,
+    tsa_trust_anchors: &str,
+) -> Result<Context, String> {
     let anchors: Vec<serde_json::Value> = [(trust_anchors, "manifest"), (tsa_trust_anchors, "tsa")]
         .into_iter()
         .filter(|(pem, _)| !pem.is_empty())
@@ -2981,7 +2984,7 @@ mod sign_endpoint_tests {
 /// `/c2pa/v1/validate` additions agreed with ArkavoKit 0.27.0 (arkavo-rs#185).
 #[cfg(test)]
 mod validate_contract_tests {
-    use super::super::c2pa_validate::{AppliedOptions, CollectionEntries};
+    use super::super::c2pa_validate::{AppliedOptions, CollectionEntries, CollectionHashEntry};
     use super::tests::{make_test_config, make_test_request};
     use super::*;
 
@@ -3228,6 +3231,54 @@ mod validate_contract_tests {
         );
     }
 
+    /// Hex collection hashes as a client sends them, with crJSON asked for: arks'
+    /// collection result replaces the empty-stream mismatch.
+    #[test]
+    fn a_collection_request_parses_and_patches_crjson() {
+        let config = make_test_config();
+        let (_, manifest) = signed_package(&config);
+        let (entries, cd) = signed_collection(&config, &manifest);
+        let sent: Vec<CollectionHashEntry> = entries
+            .iter()
+            .map(|(uri, hash, _)| CollectionHashEntry {
+                uri: uri.clone(),
+                hash: hex::encode(hash),
+                alg: None,
+            })
+            .collect();
+        let cd = cd.map(hex::encode);
+        let plan = ValidatePlan::from_request(
+            RequestOptions {
+                content_hash: None,
+                exclusion_ranges: None,
+                collection_hashes: Some(&sent),
+                zip_central_directory_hash: cd.as_deref(),
+                trust_anchors: None,
+                tsa_trust_anchors: None,
+                validation_time: false,
+                response_format: Some("crjson"),
+            },
+            &config.trust_anchors,
+            "",
+        )
+        .unwrap();
+        let (response, crjson) = validate_with(&manifest, &plan).unwrap();
+        assert!(response.valid, "{:?}", response.errors);
+        let results = &crjson.unwrap()["manifests"][0]["validationResults"];
+        let codes = |bucket: &str| -> Vec<String> {
+            results[bucket]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|s| s["code"].as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(codes("success").contains(&"assertion.collectionHash.match".to_string()));
+        assert!(codes("failure").is_empty(), "{results}");
+    }
+
     #[test]
     fn request_trust_anchors_replace_the_configured_ones() {
         let ours = make_test_config();
@@ -3260,7 +3311,12 @@ mod validate_contract_tests {
 
     /// A manifest whose parent is `parent` (a ZIP stream), signed by `config`.
     fn child_of(config: &C2paConfig, parent: Vec<u8>) -> Vec<u8> {
-        let context = validation_context(&config.trust_anchors, "")
+        child_of_trusting(config, &config.trust_anchors, parent)
+    }
+
+    /// As `child_of`, with the signer trusting `anchors` when it records the parent.
+    fn child_of_trusting(config: &C2paConfig, anchors: &str, parent: Vec<u8>) -> Vec<u8> {
+        let context = validation_context(anchors, "")
             .unwrap()
             .with_signer(file_signer(config));
         let mut builder = Builder::from_context(context);
@@ -3321,6 +3377,16 @@ mod validate_contract_tests {
         assert!(unsigned.valid, "{:?}", unsigned.errors);
         let parent = unsigned.parent_ingredient.expect("parent");
         assert_eq!(parent.validation_status, "unknown");
+
+        // Recorded clean by a signer that trusted the parent's CA, but failing when
+        // arks reads it: the read-time delta makes it invalid
+        let other = make_test_config();
+        let (foreign, _) = signed_package(&other);
+        let both = format!("{}{}", config.trust_anchors, other.trust_anchors);
+        let later = check(&child_of_trusting(&config, &both, foreign.clone()));
+        assert!(later.valid, "{:?}", later.errors);
+        let parent = later.parent_ingredient.expect("parent");
+        assert_eq!(parent.validation_status, "invalid", "{:?}", parent);
 
         let (foreign, _) = signed_package(&make_test_config());
         let untrusted = check(&child_of(&config, foreign));
