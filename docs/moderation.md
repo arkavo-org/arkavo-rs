@@ -78,7 +78,9 @@ person's session: an agent marker, the `agent` or `service-account` role,
 Without the role, a person gets `403 {"error":"not a moderator"}`.
 
 Removing the role takes effect when the moderator's current token expires,
-since arks reads it from the token and doesn't ask identity on each request.
+since arks reads it from the token and doesn't ask identity on each request:
+at most 1 hour plus 60 seconds of clock skew. Session renewal re-reads the
+account, so a renewed token drops the role at once.
 
 The production moderator is the official `arkavo` account.
 
