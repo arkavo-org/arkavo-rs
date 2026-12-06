@@ -102,9 +102,19 @@ The report names the recording by `contentId` and, from viewers on arks
      "$NODE/moderation/blocks/<payloadHash>"
    ```
    The node checks `owner` against its own record of who pushed the hash, so a
-   wrong or hostile hash can't take down another creator's recording. A
-   refusal means the hash isn't that creator's: dismiss the report, or use the
-   catalog block below. *(Pending: the node's `owner` check is being added in
+   wrong or hostile hash can't take down another creator's recording:
+   - 200: blocked; the record shows `"ownerCheck": "passed"`.
+   - 409 `recording belongs to another account`: the hash isn't that creator's.
+     Dismiss the report, or use the catalog block below.
+   - 409 `recording has no owner`: the node has no owner record for the hash.
+     Use the catalog block. Only when the content must come down at once (for
+     example, reported non-consensual intimate imagery) send `"owner": null` in
+     a second, deliberate call, with a `reason` that says why. The block is
+     then recorded with `"ownerCheck": "skipped"`.
+   - 502 `storage unavailable`: nothing was written; retry.
+
+   Always send `owner`. Leaving the key out is an unchecked block on the
+   current node, and the node will refuse it once it requires the key. *(Pending: the node's `owner` check is being added in
    tdf-iroh-s3. Until it ships, the node refuses `owner` as an unknown field
    (400). Don't drop `owner` to get around that, because the hash would then be
    blocked unchecked; use the catalog block.)*
