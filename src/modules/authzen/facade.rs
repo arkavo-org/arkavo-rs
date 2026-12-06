@@ -477,6 +477,7 @@ fn apply_decisions(
                 rid,
                 Some(*index),
                 &d.required_obligations,
+                d.reason,
                 None,
             )),
             // No decision came back for this ephemeral id — e.g. two evaluations
@@ -648,6 +649,7 @@ async fn evaluation(
                 &rid,
                 None,
                 &out.required_obligations,
+                out.reason,
                 None,
             )),
         )

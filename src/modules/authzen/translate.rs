@@ -94,6 +94,30 @@ pub struct DecisionOut {
     pub ephemeral_id: String,
     pub permit: bool,
     pub required_obligations: Vec<String>,
+    /// The platform's `denyReason` on a deny (opentdf-platform#78), when it is
+    /// one of [`DENY_REASONS`]; never on a permit.
+    pub reason: Option<&'static str>,
+}
+
+/// The deny reasons the platform may give a person's read, in its precedence
+/// order. Anything else it sends is dropped, so a PEP only ever sees these.
+pub const DENY_REASONS: [&str; 6] = [
+    "unavailable",
+    "denied",
+    "device",
+    "owner_only",
+    "patreon_membership",
+    "subscription_available",
+];
+
+/// The platform's `denyReason` for a decision, kept only on a deny and only
+/// when it is one of [`DENY_REASONS`].
+fn deny_reason(permit: bool, d: Option<&Value>) -> Option<&'static str> {
+    if permit {
+        return None;
+    }
+    let got = d?.get("denyReason")?.as_str()?;
+    DENY_REASONS.iter().copied().find(|r| *r == got)
 }
 
 /// OpenTDF identifier charset after lowercasing.
@@ -517,10 +541,12 @@ pub fn parse_get_decision_response(resp: &Value) -> DecisionOut {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let permit = is_permit(decision);
     DecisionOut {
         ephemeral_id,
-        permit: is_permit(decision),
+        permit,
         required_obligations: obligations_from(nested.and_then(|d| d.get("requiredObligations"))),
+        reason: deny_reason(permit, nested),
     }
 }
 
@@ -529,14 +555,18 @@ pub fn parse_resource_decisions(resp: &Value) -> Vec<DecisionOut> {
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .map(|d| DecisionOut {
-                    ephemeral_id: d
-                        .get("ephemeralResourceId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    permit: is_permit(d.get("decision").and_then(Value::as_str).unwrap_or("")),
-                    required_obligations: obligations_from(d.get("requiredObligations")),
+                .map(|d| {
+                    let permit = is_permit(d.get("decision").and_then(Value::as_str).unwrap_or(""));
+                    DecisionOut {
+                        ephemeral_id: d
+                            .get("ephemeralResourceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        permit,
+                        required_obligations: obligations_from(d.get("requiredObligations")),
+                        reason: deny_reason(permit, Some(d)),
+                    }
                 })
                 .collect()
         })
@@ -561,32 +591,46 @@ pub fn decision_context(
     rid: &str,
     index: Option<usize>,
     obligations: &[String],
+    reason: Option<&str>,
     error: Option<Value>,
 ) -> Value {
     let mut ctx = Map::new();
     ctx.insert("evaluation_id".into(), json!(evaluation_id(rid, index)));
     ctx.insert("obligations".into(), json!({ "required": obligations }));
+    if let Some(reason) = reason {
+        ctx.insert("reason".into(), json!(reason));
+    }
     if let Some(err) = error {
         ctx.insert("error".into(), err);
     }
     Value::Object(ctx)
 }
 
+/// An AuthZEN decision. `reason` is the platform's deny reason; a deny the
+/// facade decides itself carries none.
 pub fn authzen_decision(
     permit: bool,
     rid: &str,
     index: Option<usize>,
     obligations: &[String],
+    reason: Option<&str>,
     error: Option<Value>,
 ) -> Value {
     json!({
         "decision": permit,
-        "context": decision_context(rid, index, obligations, error),
+        "context": decision_context(rid, index, obligations, reason, error),
     })
 }
 
 pub fn deny_closed(rid: &str, index: Option<usize>, message: &str) -> Value {
-    authzen_decision(false, rid, index, &[], Some(json!({ "message": message })))
+    authzen_decision(
+        false,
+        rid,
+        index,
+        &[],
+        None,
+        Some(json!({ "message": message })),
+    )
 }
 
 #[cfg(test)]
@@ -1137,9 +1181,54 @@ mod tests {
     fn evaluation_id_and_obligations_shape() {
         assert_eq!(evaluation_id("rid", None), "rid");
         assert_eq!(evaluation_id("rid", Some(1)), "rid:1");
-        let ctx = decision_context("rid", Some(0), &["https://o".into()], None);
+        let ctx = decision_context("rid", Some(0), &["https://o".into()], None, None);
         assert_eq!(ctx["evaluation_id"], json!("rid:0"));
         assert_eq!(ctx["obligations"]["required"], json!(["https://o"]));
+        assert!(ctx.get("reason").is_none());
+    }
+
+    /// The platform's deny reason (opentdf-platform#78) reaches the PEP as
+    /// `context.reason`, on a deny only and only when it is a known value.
+    #[test]
+    fn deny_reason_passes_through_whitelisted() {
+        for reason in DENY_REASONS {
+            let one = json!({ "decision": { "decision": "DECISION_DENY", "denyReason": reason } });
+            assert_eq!(parse_get_decision_response(&one).reason, Some(reason));
+            let multi = json!({ "resourceDecisions": [
+                { "ephemeralResourceId": "a", "decision": "DECISION_DENY", "denyReason": reason }
+            ] });
+            assert_eq!(parse_resource_decisions(&multi)[0].reason, Some(reason));
+        }
+        for (decision, reason) in [
+            ("DECISION_DENY", json!("buy_now")),
+            ("DECISION_DENY", json!("")),
+            ("DECISION_DENY", json!(7)),
+            ("DECISION_PERMIT", json!("denied")),
+        ] {
+            let one = json!({ "decision": { "decision": decision, "denyReason": reason } });
+            assert_eq!(
+                parse_get_decision_response(&one).reason,
+                None,
+                "{decision} {reason}"
+            );
+        }
+        let missing = json!({ "decision": { "decision": "DECISION_DENY" } });
+        assert_eq!(parse_get_decision_response(&missing).reason, None);
+
+        let out = authzen_decision(
+            false,
+            "rid",
+            None,
+            &[],
+            Some("subscription_available"),
+            None,
+        );
+        assert_eq!(out["context"]["reason"], json!("subscription_available"));
+        assert!(
+            deny_closed("rid", Some(0), "unspecified")["context"]
+                .get("reason")
+                .is_none()
+        );
     }
 
     #[test]

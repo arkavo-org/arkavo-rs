@@ -78,6 +78,15 @@ The PEP authenticates with a **service CWT** (`Authorization: Bearer`). SARC
 `EntityIdentifier.token`. Upstream timeout is 10s; upstream failure is HTTP 500
 (not 502). `/ws` NanoTDF rewrap is unchanged.
 
+**Deny reasons.** A deny the platform decided carries its `denyReason`
+(opentdf-platform#78) as `context.reason`, one of `unavailable`, `denied`,
+`device`, `owner_only`, `patreon_membership`, `subscription_available`. The
+platform gives one only for a person's `read`; any other value is dropped. A
+permit, and a deny the facade decides itself (`context.error`, such as
+`unspecified` or `no upstream decision for resource`), carry none. A PEP must
+treat a missing reason as `denied`, and `unavailable` as retryable. A reason
+never changes the decision.
+
 When both flags are on, PEPs must pin the AuthZEN well-known URLs and must not
 POST to `/authorization.v2.AuthorizationService/*`.
 
