@@ -112,6 +112,10 @@ pub struct ReportSubmission {
     pub timestamp: String,
     #[serde(default)]
     pub content_id: Option<String>,
+    /// The recording's payload hash (BLAKE3 of its TDF), as the viewer's
+    /// catalog entry names it. Optional: older viewers don't send it.
+    #[serde(default)]
+    pub payload_hash: Option<String>,
     #[serde(default, rename = "blockedPublicID")]
     pub blocked_public_id: Option<String>,
     #[serde(default)]
@@ -127,6 +131,7 @@ pub struct ValidReport {
     pub blocked_on_device: bool,
     pub client_timestamp: DateTime<Utc>,
     pub content_id: Option<String>,
+    pub payload_hash: Option<String>,
     pub creator_subject: Option<String>,
     pub app_version: Option<String>,
     pub note: Option<String>,
@@ -153,6 +158,11 @@ impl ReportSubmission {
             .map_err(|_| InvalidReport("timestamp must be RFC 3339"))?
             .with_timezone(&Utc);
         let content_id = identifier(self.content_id, "invalid contentId")?;
+        let payload_hash = match self.payload_hash {
+            None => None,
+            Some(h) if is_payload_hash(&h) && content_id.is_some() => Some(h),
+            Some(_) => return Err(InvalidReport("invalid payloadHash")),
+        };
         let creator_subject = identifier(self.blocked_public_id, "invalid blockedPublicID")?;
         let app_version = match self.app_version {
             None => None,
@@ -180,11 +190,17 @@ impl ReportSubmission {
             blocked_on_device: self.block_user,
             client_timestamp,
             content_id,
+            payload_hash,
             creator_subject,
             app_version,
             note,
         })
     }
+}
+
+/// A BLAKE3 hash as the catalog writes it: 64 lowercase hex characters.
+fn is_payload_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Subjects and content IDs: null is absent; a present value must be non-empty,
@@ -230,6 +246,9 @@ pub struct ReportRecord {
     pub reasons: Vec<Reason>,
     pub creator_subject: Option<String>,
     pub content_id: Option<String>,
+    /// Absent on reports from viewers that predate the field.
+    #[serde(default)]
+    pub payload_hash: Option<String>,
     pub blocked_on_device: bool,
     pub app_version: Option<String>,
     pub note: Option<String>,
@@ -261,6 +280,7 @@ impl ReportRecord {
             reasons: report.reasons,
             creator_subject: report.creator_subject,
             content_id: report.content_id,
+            payload_hash: report.payload_hash,
             blocked_on_device: report.blocked_on_device,
             app_version: report.app_version,
             note: report.note,
@@ -285,6 +305,7 @@ impl ReportRecord {
             && self.reasons == other.reasons
             && self.creator_subject == other.creator_subject
             && self.content_id == other.content_id
+            && self.payload_hash == other.payload_hash
             && self.blocked_on_device == other.blocked_on_device
             && self.app_version == other.app_version
             && self.note == other.note
@@ -400,6 +421,44 @@ mod tests {
         assert_eq!(r.content_id.as_deref(), Some("content-1"));
         assert_eq!(r.note, None);
         assert_eq!(r.app_version, None);
+    }
+
+    const HASH: &str = "4f8a0c1e2b3d4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c";
+
+    #[test]
+    fn payload_hash_is_optional_and_strict() {
+        // Older viewers don't send it.
+        assert_eq!(submission(ios_payload()).unwrap().payload_hash, None);
+        let mut p = ios_payload();
+        p["payloadHash"] = json!(HASH);
+        assert_eq!(submission(p).unwrap().payload_hash.as_deref(), Some(HASH));
+        let mut p = ios_payload();
+        p["payloadHash"] = json!(null);
+        assert_eq!(submission(p).unwrap().payload_hash, None);
+        for bad in [
+            HASH.to_uppercase(),
+            HASH[..63].to_string(),
+            format!("{HASH}0"),
+            format!("{}g", &HASH[..63]),
+            String::new(),
+        ] {
+            let mut p = ios_payload();
+            p["payloadHash"] = json!(bad);
+            assert_eq!(submission(p).unwrap_err(), "invalid payloadHash", "{bad}");
+        }
+        // A hash names a recording, so it needs the recording's contentId.
+        let mut p = ios_payload();
+        p["payloadHash"] = json!(HASH);
+        p["contentId"] = json!(null);
+        assert_eq!(submission(p).unwrap_err(), "invalid payloadHash");
+    }
+
+    #[test]
+    fn a_stored_report_without_payload_hash_still_reads() {
+        let mut v = serde_json::to_value(record()).unwrap();
+        v.as_object_mut().unwrap().remove("payloadHash");
+        let r: ReportRecord = serde_json::from_value(v).unwrap();
+        assert_eq!(r.payload_hash, None);
     }
 
     #[test]
