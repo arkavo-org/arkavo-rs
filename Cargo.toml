@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -119,6 +119,8 @@ wiremock = "0.6"
 rcgen = "0.13"
 # Short-lived signer certificates for the C2PA timestamp test.
 time = "0.3"
+# ZIP packages for the collection-hash validate tests (arkavo-rs#185).
+zip = { version = "9", default-features = false }
 
 [[bench]]
 name = "benchmarks"

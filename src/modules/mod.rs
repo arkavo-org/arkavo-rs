@@ -8,6 +8,8 @@ pub mod c2pa_device;
 pub mod c2pa_kms;
 #[cfg(feature = "c2pa_signing")]
 pub mod c2pa_signing;
+#[cfg(feature = "c2pa_signing")]
+pub mod c2pa_validate;
 pub mod cbor_protocol;
 pub mod crypto;
 pub mod env_flag;
