@@ -385,7 +385,6 @@ struct Prepared {
     resource: ResourceMap,
     chain_deny: Option<&'static str>,
     fulfillable: Vec<String>,
-    subject_id: String,
     resource_type: String,
 }
 
@@ -415,11 +414,6 @@ fn prepare_one(
         resource: resource_map,
         chain_deny,
         fulfillable: fulfillable_from_context(context),
-        subject_id: subject
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
         resource_type: resource
             .get("type")
             .and_then(Value::as_str)
@@ -821,12 +815,11 @@ async fn evaluations(
 
     fill_remaining_deny(&mut results, &rid, "unspecified");
     let evaluations: Vec<Value> = results.into_iter().map(|v| v.unwrap()).collect();
-    if let Some(first) = prepared.first() {
+    if !prepared.is_empty() {
         nanotdf::info!(
-            "authzen evaluations evaluation_id={} pep_sub={} subject_id={} batch={}",
+            "authzen evaluations evaluation_id={} pep_sub={} batch={}",
             rid,
             pep.sub,
-            first.subject_id,
             evaluations.len()
         );
     }
@@ -838,10 +831,9 @@ async fn evaluations(
 
 fn log_eval(pep_sub: &str, p: &Prepared, permit: bool, rid: &str) {
     nanotdf::info!(
-        "authzen evaluation evaluation_id={} pep_sub={} subject_id={} action={} resource_type={} decision={}",
+        "authzen evaluation evaluation_id={} pep_sub={} action={} resource_type={} decision={}",
         rid,
         pep_sub,
-        p.subject_id,
         p.action,
         p.resource_type,
         permit

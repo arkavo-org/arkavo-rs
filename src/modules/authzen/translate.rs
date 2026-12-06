@@ -316,7 +316,7 @@ fn pe_claims(subject: &Value) -> Result<Value, TranslateError> {
                 }
                 Ok(None) => {}
                 Err(count) => nanotdf::warn!(
-                    "dropping forwarded arkavo_entitlements for subject {id}: {count} Patreon \
+                    "dropping forwarded arkavo_entitlements: {count} Patreon \
                      entitlements exceeds cap {MAX_FORWARDED_ENTITLEMENTS}"
                 ),
             }

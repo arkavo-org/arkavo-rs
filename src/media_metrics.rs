@@ -260,13 +260,12 @@ impl MediaMetrics {
             }
             MediaEvent::C2paValidationSuccess {
                 asset_id,
-                creator,
                 ai_generated,
                 ..
             } => {
                 info!(
-                    "C2PA_VALIDATION_SUCCESS asset={} creator={:?} ai_generated={:?}",
-                    asset_id, creator, ai_generated
+                    "C2PA_VALIDATION_SUCCESS asset={} ai_generated={:?}",
+                    asset_id, ai_generated
                 );
             }
             MediaEvent::C2paValidationFailure {

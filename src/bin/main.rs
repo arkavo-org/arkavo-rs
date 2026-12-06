@@ -353,7 +353,7 @@ async fn ws_handler(
                     &state.server_state.settings.ntdf_expected_audience,
                 ) {
                     Ok(claims) => {
-                        info!("NTDF token validated: sub_id={}", claims.sub_id_hex());
+                        info!("NTDF token validated");
                         return ws
                             .on_upgrade(move |socket| {
                                 handle_websocket_axum_with_ntdf(socket, state, claims)
@@ -518,7 +518,7 @@ async fn handle_websocket_axum_with_ntdf(
 
     // Subscribe to user-specific subject based on sub_id from NTDF token
     let user_subject = format!("profile.{}", ntdf_claims.sub_id_hex());
-    info!("Subscribing to user subject: {}", user_subject);
+    info!("Subscribing to the profile subject of the token");
     let public_id_nats_task = Some(tokio::spawn(handle_nats_subscription(
         state.nats_connection.clone(),
         user_subject,
@@ -1635,10 +1635,7 @@ fn verify_token(
         };
 
         let token_data = decode::<Claims>(token, &decoding_key, &validation)?;
-        info!(
-            "JWT signature verified successfully for subject: {}",
-            token_data.claims.sub
-        );
+        info!("JWT signature verified successfully");
         Ok(token_data.claims)
     }
 }

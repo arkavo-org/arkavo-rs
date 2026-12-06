@@ -560,7 +560,7 @@ pub async fn sign_manifest(
     }
 
     if let Err(retry_after) = state.admit(&person.sub) {
-        warn!("C2PA signing rate limited for {}", person.sub);
+        warn!("C2PA signing rate limited");
         let mut response = sign_error(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many signing requests",
@@ -574,8 +574,8 @@ pub async fn sign_manifest(
         return response;
     }
     info!(
-        "C2PA sign request: sub={} content_hash={} exclusion={}..{} format={:?}",
-        person.sub, req.content_hash, exclusion.start, exclusion.end, req.container_format
+        "C2PA sign request: content_hash={} exclusion={}..{} format={:?}",
+        req.content_hash, exclusion.start, exclusion.end, req.container_format
     );
 
     // Measure the manifest box first, without a KMS signature or a timestamp: a

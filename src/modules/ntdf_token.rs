@@ -436,10 +436,8 @@ pub fn validate_ntdf_token(
     }
 
     info!(
-        "NTDF token valid: sub_id={}, flags=0x{:X}, scopes={:?}",
-        payload.sub_id_hex(),
-        payload.flags,
-        payload.scopes
+        "NTDF token valid: flags=0x{:X}, scopes={:?}",
+        payload.flags, payload.scopes
     );
 
     Ok(payload)
