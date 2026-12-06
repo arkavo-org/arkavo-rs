@@ -30,7 +30,8 @@ below returns 404, except the suspension read route, which returns 503 (see
 ## Report payload (frozen contract)
 
 These are the keys of the viewer's `ModerationReport.jsonPayload()` plus
-`appVersion` and `note`. Any other key is refused.
+`appVersion`, `note` and, since arks 0.13.0, `payloadHash`. Any other key is
+refused.
 
 ```json
 {
@@ -39,6 +40,7 @@ These are the keys of the viewer's `ModerationReport.jsonPayload()` plus
   "blockUser": true,
   "timestamp": "2026-10-02T12:00:00Z",
   "contentId": "content-1",
+  "payloadHash": "4f8a0c1e…64 lowercase hex…",
   "blockedPublicID": "creator-subject",
   "appVersion": "App: Arkavo 3.0 (112)",
   "note": "optional, up to 1000 characters"
@@ -52,6 +54,7 @@ These are the keys of the viewer's `ModerationReport.jsonPayload()` plus
 | `blockUser` | Whether the creator is blocked on the reporter's device. |
 | `timestamp` | RFC 3339; the time the viewer built the report. The server's receive time is the authoritative one. |
 | `contentId`, `blockedPublicID` | Optional, and `null` means absent. When present: 1–256 bytes, with no whitespace or control characters. Both are `null` for a recording imported from Files that has no valid asset ID. |
+| `payloadHash` | Optional (0.13.0); `null` means absent. The recording's payload hash as its catalog entry names it: exactly 64 lowercase hex characters (BLAKE3 of the TDF). Only with `contentId`. A moderator's takedown blocks this hash on the node, which checks that the hash is `blockedPublicID`'s recording. A report without it (older viewers) gets the creator's catalog block instead. |
 | `appVersion` | Optional, up to 128 characters. |
 | `note` | Optional. It is normalised as on the device (ARK-280) and must be at most 1,000 extended grapheme clusters. A note that is empty after normalisation counts as no note. |
 
@@ -204,8 +207,8 @@ curl -s -X DELETE -H "Authorization: Bearer $CWT" -H 'content-type: application/
 
 | Subject | When | Body |
 |---|---|---|
-| `moderation.reports.received` | A new report is stored | `type`, `id`, `reasons`, `creatorSubject`, `contentId`, `receivedAt` |
-| `moderation.actions.takedown` | A report is actioned with `takedown` | `type`, `action`, `reportId`, `creatorSubject`, `account`, `contentId`, `moderator`, `reason`, `at` |
+| `moderation.reports.received` | A new report is stored | `type`, `id`, `reasons`, `creatorSubject`, `contentId`, `payloadHash`, `receivedAt` |
+| `moderation.actions.takedown` | A report is actioned with `takedown` | `type`, `action`, `reportId`, `creatorSubject`, `account`, `contentId`, `payloadHash`, `moderator`, `reason`, `at` |
 | `moderation.actions.suspend` | A report is actioned with `suspend` | same |
 | `moderation.actions.lift` | A moderator lifts a suspension | `type`, `action`, `creatorSubject`, `account`, `reportId` (the lifted suspension's, if one was stored), `moderator`, `reason`, `at` |
 

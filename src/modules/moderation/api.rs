@@ -260,6 +260,7 @@ impl ModerationState {
                 "reasons": r.reasons,
                 "creatorSubject": r.creator_subject,
                 "contentId": r.content_id,
+                "payloadHash": r.payload_hash,
                 "receivedAt": rfc3339(r.received_at),
             }),
         )
@@ -284,6 +285,7 @@ impl ModerationState {
                     // suspension: enforcers pair a suspend with its lift on it.
                     "account": r.creator_subject.as_deref().and_then(account_id),
                     "contentId": r.content_id,
+                "payloadHash": r.payload_hash,
                     "moderator": r.moderator_subject,
                     // The moderator's note, which is a suspend's reason
                     "reason": r.resolution_note,
@@ -731,6 +733,7 @@ mod tests {
     const KID: &[u8] = b"kid-1";
     const VIEWER: &str = "11111111-1111-1111-1111-111111111111";
     const MODERATOR: &str = "22222222-2222-2222-2222-222222222222";
+    const PAYLOAD_HASH: &str = "4f8a0c1e2b3d4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c";
     const REPORT_ID: &str = "6F9619FF-8B86-D011-B42D-00C04FC964FF";
 
     /// Published events, and whether the bus is down.
@@ -891,6 +894,7 @@ mod tests {
             "blockUser": true,
             "blockedPublicID": "creator-a",
             "contentId": "content-1",
+            "payloadHash": PAYLOAD_HASH,
             "id": id,
             "reasons": ["harassment"],
             "timestamp": "2026-10-02T12:00:00Z",
@@ -951,6 +955,7 @@ mod tests {
         assert_eq!(notes[0].0, "moderation.reports.received");
         assert_eq!(notes[0].1["id"], id);
         assert_eq!(notes[0].1["contentId"], "content-1");
+        assert_eq!(notes[0].1["payloadHash"], PAYLOAD_HASH);
         // The alert carries neither the note nor the reporter.
         let alert = notes[0].1.to_string();
         assert!(!alert.contains("please look"));
@@ -1306,6 +1311,7 @@ mod tests {
         let takedown = h.notes.0.lock().unwrap()[1].1.clone();
         assert_eq!(takedown["reportId"], id);
         assert_eq!(takedown["contentId"], "content-1");
+        assert_eq!(takedown["payloadHash"], PAYLOAD_HASH);
         assert_eq!(takedown["creatorSubject"], "creator-a");
 
         // A resolved report is final.

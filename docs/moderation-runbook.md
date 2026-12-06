@@ -37,7 +37,6 @@ identity calls below, and keep the record outside arks.
 |---|---|
 | `$CWT`: a moderator's **person** session CWT | Sign in with a passkey to an account listed in arks' `MODERATION_MODERATORS`. Agent tokens are refused. |
 | `$OP`: an operator **service** CWT | `client_credentials` for the moderation client at identity (below). One client must be listed in both the node's `[publishing] operator_client_ids` and identity's `MODERATION_CLIENT_IDS`. |
-| Read access to the node's S3 bucket: `$NODE_BUCKET` and its key prefix `$NODE_PREFIX` (`[s3]` in `/etc/tdf-iroh-s3/config.toml` on the node; verify there) | Needed only to turn a `contentId` into a payload hash: the catalog index is never served over HTTP. |
 
 ```sh
 # Operator token. Keep the secret off argv and out of shell history.
@@ -91,40 +90,38 @@ so enforce first (steps 3 and 4) and mark the report `actioned` last.
 
 ## 3. Takedown of a recording
 
-The report has `contentId` (the catalog entry's `contentID`) and
-`creatorSubject`. The node blocks by payload hash.
+The report names the recording by `contentId` and, from viewers on arks
+0.13.0 or later, by `payloadHash`, the hash the node blocks.
 
-1. Find the creator's current catalog. The operator token skips the read decision.
-   ```sh
-   curl -s -H "Authorization: Bearer $OP" "$NODE/v2/catalogs/<creatorSubject>"
-   ```
-   The response is the signed bundle. Its pointer is base64url (no padding) JSON
-   with `catalogHash`.
-2. Read the clear index and find the entry:
-   ```sh
-   aws s3 cp "s3://$NODE_BUCKET/${NODE_PREFIX}catalog-indexes/<catalogHash>" - \
-     | python3 -I -c 'import json,sys; [print(e["payloadHash"]) for e in json.load(sys.stdin) if e["contentID"]=="<contentId>"]'
-   ```
-3. Block the hash:
+**With `payloadHash`:**
+
+1. Block the hash, naming the creator it must belong to:
    ```sh
    curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
-     -d '{"reason":"<short reason>","reportId":"<report id>"}' \
+     -d '{"reason":"<short reason>","reportId":"<report id>","owner":"<creatorSubject>"}' \
      "$NODE/moderation/blocks/<payloadHash>"
    ```
+   The node checks `owner` against its own record of who pushed the hash, so a
+   wrong or hostile hash can't take down another creator's recording. A
+   refusal means the hash isn't that creator's: dismiss the report, or use the
+   catalog block below. *(Pending: the node's `owner` check is being added in
+   tdf-iroh-s3. Until it ships, the node refuses `owner` as an unknown field
+   (400). Don't drop `owner` to get around that, because the hash would then be
+   blocked unchecked; use the catalog block.)*
+
    It takes effect on every node instance within 30 seconds
    (`moderation_refresh_secs`). Iroh fetches and pushes of the hash are refused,
    and no catalog may list it.
-4. Confirm: `curl -s -H "Authorization: Bearer $OP" "$NODE/moderation/blocks"` lists it.
-5. Record the decision. This also publishes the NATS event, which is harmless.
+2. Confirm: `curl -s -H "Authorization: Bearer $OP" "$NODE/moderation/blocks"` lists it.
+3. Record the decision:
    ```sh
    curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
      -d '{"status":"actioned","actions":["takedown"],"note":"<what was done, incl. payloadHash>"}' \
      "$ARKS/moderation/v1/reports/<id>"
    ```
 
-**When the index has no entry for the `contentId`** (the report has no `contentId`,
-the recording was an earlier version, or the creator left it out of the index):
-block the whole catalog, then work out the hash later.
+**Without `payloadHash`** (an older viewer), or when the node refuses the
+hash: block the creator's whole catalog, then record the decision as above.
 
 ```sh
 curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
@@ -160,7 +157,7 @@ service, which reads arks' suspension record (a), at the creator's next publish
 session, within 15 minutes. Identity (b) drops the publish entitlement from new
 tokens. The creator's recordings stay up unless they are also taken down.
 
-For a takedown and a suspension together, do steps 3.1–3.4 and 4b–4c, then
+For a takedown and a suspension together, do steps 3.1–3.2 and 4b–4c, then
 send one PATCH with `"actions":["takedown","suspend"]`.
 
 ## Limits
