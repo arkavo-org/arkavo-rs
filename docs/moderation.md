@@ -18,7 +18,7 @@ below returns 404, except the suspension read route, which returns 503 (see
 |---|---|
 | Transport | HTTPS, `POST https://platform.arkavo.net/moderation/v1/reports`. Not `/ws`: a report is one request with a JSON reply, and `/ws` has no per-request status code. |
 | Signed-out reporters | Refused (401). The product owner decided on 2026-10-02 that reporting requires sign-in (ADR-0043). |
-| Credential | `Authorization: Bearer <session CWT>`, the `identity.arkavo.net` passkey auth token that the app already sends to the KAS. It must carry `aud` `arkavo`. Service-account, `client:` and OIDC access tokens (those with `scope` or `auth_time`) are refused, and so is any token with an agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version` or the `agent` role). |
+| Credential | `Authorization: Bearer <session CWT>`, the `identity.arkavo.net` passkey auth token that the app already sends to the KAS. It must carry `aud` `arkavo`. Service-account, `client:` and OIDC access tokens (those with `scope`) are refused; a passkey token renewed through identity's `POST /session/refresh` (it carries `auth_time`) is accepted, and so is any token with an agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version` or the `agent` role). |
 | Reporter identity | Taken only from the token's `sub` and stored with the report. The payload has no reporter field, and unknown keys are refused. |
 | One record per report | Keyed by the report ID with a conditional put. A second report about the same recording is a new record. A resubmission of the same ID by the same account with the same content returns 200 with the original receipt, before any rate limit is applied. Any other reuse of an ID returns 409. |
 | Abuse limits | 10 reports per account per hour and 50 per day, counted in Redis. Over a limit returns 429 with `Retry-After`. Only new reports are counted: a retry of a stored report, or a request that fails because the store is down, uses no quota. If Redis is unreachable, the report is accepted, because losing a report is worse than accepting one more. The body is capped at 64 KiB, which holds any note the viewer accepts. |
@@ -68,10 +68,19 @@ These are the keys of the viewer's `ModerationReport.jsonPayload()` plus
 
 ## Moderators
 
-A moderator is a person whose account ID is listed in `MODERATION_MODERATORS`.
-They authenticate with their own session CWT, the same way a reporter does.
-Agent tokens are refused here as everywhere in the intake; letting AI agents
-moderate needs its own credential decision first.
+A moderator is a person whose session CWT carries the role `moderator` in
+`arkavo_roles` (exact match). identity grants and removes the role, and it is
+never delegated to agents (authnz-rs#182). arks keeps no list of its own
+(arkavo-rs#180), so the apps can read the same claim to decide whether to show
+moderator screens. A token with the role is still refused (401) unless it is a
+person's session: an agent marker, the `agent` or `service-account` role,
+`scope` (an OIDC access token) or a `client:` subject each rule it out.
+Without the role, a person gets `403 {"error":"not a moderator"}`.
+
+Removing the role takes effect when the moderator's current token expires,
+since arks reads it from the token and doesn't ask identity on each request.
+
+The production moderator is the official `arkavo` account.
 
 A moderator never acts for themselves (403): they can't respond in any way to
 a report they filed or one about their own account, and can't lift their own
@@ -348,7 +357,6 @@ MODERATION_REPORTS_TABLE=prod-moderation-reports  # required when on
 MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may read suspensions; empty = none
 MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also required in a suspension reader token's aud
 MODERATION_STATUS_INDEX=status-received_at-index  # default shown
-MODERATION_MODERATORS=<account-uuid>,<account-uuid>  # who may read and respond; `arkavo:` prefix optional
 MODERATION_EXPECTED_AUD=arkavo                    # default shown
 MODERATION_COSE_KEYS_URL=…                        # default ${OIDC_ISSUER}/.well-known/cose-keys
 OIDC_ISSUER=https://identity.arkavo.net           # default shown; shared with the AuthZEN facade

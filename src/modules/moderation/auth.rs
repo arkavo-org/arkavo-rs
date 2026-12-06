@@ -37,6 +37,20 @@ impl SessionVerifier {
         person_subject(&claims).ok_or(AuthError::Unauthenticated)
     }
 
+    /// The account behind a moderator's session: a person's session token
+    /// (as [`Self::person`]) whose `arkavo_roles` holds [`MODERATOR_ROLE`].
+    /// identity grants the role (authnz-rs#182); arks keeps no list of its
+    /// own. Any other person is `Forbidden`.
+    pub async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
+        let claims = self.verified(headers, Some(&self.audience)).await?;
+        let sub = person_subject(&claims).ok_or(AuthError::Unauthenticated)?;
+        if is_moderator(&claims) {
+            Ok(sub)
+        } else {
+            Err(AuthError::Forbidden)
+        }
+    }
+
     /// The service client behind a `client_credentials` token, if it is one of
     /// `allowed`. The same rules as the AuthZEN facade's PEP check: `sub`
     /// `client:<id>`, role `service-account`, `<id>` in `aud`, and `aud` also
@@ -101,9 +115,11 @@ pub fn person_subject(claims: &DecodedClaims) -> Option<String> {
     if claims.sub.starts_with("client:") || claims.client_id.is_some() {
         return None;
     }
-    // authnz-rs never sets `scope` or `auth_time` on a passkey auth CWT;
-    // every OIDC access token carries `scope`.
-    if claims.scope.is_some() || claims.auth_time.is_some() {
+    // Every OIDC access token for a person carries `scope`; a passkey auth
+    // CWT never does. `auth_time` doesn't tell them apart: a passkey CWT
+    // renewed through identity's `POST /session/refresh` (authnz-rs 0.23.0)
+    // carries it too, as the time of the passkey assertion.
+    if claims.scope.is_some() {
         return None;
     }
     // Any agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version`
@@ -122,14 +138,16 @@ pub fn person_subject(claims: &DecodedClaims) -> Option<String> {
     (!sub.is_empty()).then(|| sub.to_string())
 }
 
-/// Moderator account IDs, from a comma-separated list. Entries may carry the
-/// `arkavo:` prefix.
-pub fn parse_moderators(raw: &str) -> HashSet<String> {
-    parse_client_ids(raw)
-        .iter()
-        .map(|s| subject_id_bind(s).to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// The `arkavo_roles` value identity mints for a moderator (authnz-rs#182).
+pub const MODERATOR_ROLE: &str = "moderator";
+
+/// Whether the token carries the moderator role. Exact match: no case folding
+/// or prefixes.
+pub fn is_moderator(claims: &DecodedClaims) -> bool {
+    claims
+        .arkavo_roles
+        .as_ref()
+        .is_some_and(|r| r.iter().any(|x| x == MODERATOR_ROLE))
 }
 
 #[cfg(test)]
@@ -175,6 +193,13 @@ mod tests {
     }
 
     #[test]
+    fn a_renewed_passkey_session_is_a_person() {
+        let mut c = person();
+        c.auth_time = Some(1);
+        assert_eq!(person_subject(&c), person_subject(&person()));
+    }
+
+    #[test]
     fn other_tokens_are_not_people() {
         let mut c = person();
         c.sub = "client:catalog-node".into();
@@ -184,9 +209,6 @@ mod tests {
         assert_eq!(person_subject(&c), None);
         let mut c = person();
         c.scope = Some("openid".into());
-        assert_eq!(person_subject(&c), None);
-        let mut c = person();
-        c.auth_time = Some(1);
         assert_eq!(person_subject(&c), None);
         let mut c = person();
         c.agent_marker = true;
@@ -240,8 +262,30 @@ mod tests {
     }
 
     #[test]
-    fn moderators_list_normalises_prefix() {
-        let m = parse_moderators(" arkavo:a , b,, ");
-        assert_eq!(m, HashSet::from(["a".to_string(), "b".to_string()]));
+    fn the_moderator_role_is_matched_exactly() {
+        assert!(!is_moderator(&person()));
+        for (roles, want) in [
+            (vec!["user", "moderator"], true),
+            (vec!["moderator"], true),
+            (vec!["Moderator"], false),
+            (vec!["moderators"], false),
+            (vec!["arkavo:moderator"], false),
+            (vec![], false),
+        ] {
+            let mut c = person();
+            c.arkavo_roles = Some(roles.iter().map(|s| s.to_string()).collect());
+            assert_eq!(is_moderator(&c), want, "{roles:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_with_the_moderator_role_is_not_a_person() {
+        let mut c = person();
+        c.arkavo_roles = Some(vec!["moderator".into(), "agent".into()]);
+        assert_eq!(person_subject(&c), None);
+        let mut c = person();
+        c.arkavo_roles = Some(vec!["moderator".into()]);
+        c.agent_marker = true;
+        assert_eq!(person_subject(&c), None);
     }
 }

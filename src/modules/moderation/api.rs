@@ -123,7 +123,6 @@ pub struct ModerationState {
     pub suspension_reader_audience: String,
     pub limiter: Arc<dyn RateLimiter>,
     pub notifier: Arc<dyn Notifier>,
-    pub moderators: HashSet<String>,
     /// Kept this long after a report is resolved.
     pub retention_secs: i64,
     /// Reports per account per hour; 0 disables.
@@ -296,12 +295,7 @@ impl ModerationState {
     }
 
     async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
-        let sub = self.verifier.person(headers).await?;
-        if self.moderators.contains(&sub) {
-            Ok(sub)
-        } else {
-            Err(AuthError::Forbidden)
-        }
+        self.verifier.moderator(headers).await
     }
 }
 
@@ -797,7 +791,6 @@ mod tests {
             },
             limiter: limiter.clone(),
             notifier: notes.clone(),
-            moderators: HashSet::from([MODERATOR.to_string()]),
             retention_secs: 365 * 86_400,
             hourly_limit: hourly,
             daily_limit: 100,
@@ -871,7 +864,12 @@ mod tests {
         (status, body)
     }
 
+    /// A passkey session token for `sub`. [`MODERATOR`]'s carries the
+    /// moderator role, as identity mints it (authnz-rs#182).
     fn token(sub: &str) -> String {
+        if sub == MODERATOR {
+            return token_with(sub, &["user", "moderator"], &[]);
+        }
         let (sk, _) = keypair();
         let now = chrono::Utc::now().timestamp();
         mint(
@@ -884,6 +882,31 @@ mod tests {
             now + 3_600,
             sub.as_bytes(),
         )
+    }
+
+    /// A passkey session token with `arkavo_roles` and any extra claims.
+    fn token_with(sub: &str, roles: &[&str], extra: &[(&str, Cbor)]) -> String {
+        let (sk, _) = keypair();
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = vec![
+            (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
+            (Cbor::Integer(2.into()), Cbor::Text(sub.into())),
+            (Cbor::Integer(3.into()), Cbor::Text("arkavo".into())),
+            (Cbor::Integer(4.into()), Cbor::Integer((now + 3_600).into())),
+            (Cbor::Integer(6.into()), Cbor::Integer(now.into())),
+            (
+                Cbor::Integer(7.into()),
+                Cbor::Bytes(sub.as_bytes().to_vec()),
+            ),
+            (
+                Cbor::Text("arkavo_roles".into()),
+                Cbor::Array(roles.iter().map(|r| Cbor::Text(r.to_string())).collect()),
+            ),
+        ];
+        for (k, v) in extra {
+            claims.push((Cbor::Text(k.to_string()), v.clone()));
+        }
+        mint_map(&sk, KID, claims)
     }
 
     fn payload(id: &str) -> Value {
@@ -1163,6 +1186,56 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(h.notes.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_moderator_role_comes_from_the_token() {
+        let h = harness(20);
+        let uri = "/moderation/v1/reports";
+        let now = chrono::Utc::now().timestamp();
+        // Any account holding the role, with no list in arks.
+        let other = "33333333-3333-3333-3333-333333333333";
+        let held = token_with(other, &["user", "moderator"], &[]);
+        assert_eq!(
+            call(&h.app, "GET", uri, Some(&held), None).await.0,
+            StatusCode::OK
+        );
+        // A session renewed through identity's /session/refresh carries auth_time.
+        let renewed = token_with(
+            other,
+            &["moderator"],
+            &[("auth_time", Cbor::Integer((now - 7_200).into()))],
+        );
+        assert_eq!(
+            call(&h.app, "GET", uri, Some(&renewed), None).await.0,
+            StatusCode::OK
+        );
+        // No role, or a near miss: a person, but not a moderator.
+        for roles in [&["user"][..], &["Moderator"], &[]] {
+            let t = token_with(other, roles, &[]);
+            assert_eq!(
+                call(&h.app, "GET", uri, Some(&t), None).await.0,
+                StatusCode::FORBIDDEN,
+                "{roles:?}"
+            );
+        }
+        // The role never makes an agent, a service or an OIDC access token a moderator.
+        for t in [
+            token_with(other, &["moderator", "agent"], &[]),
+            token_with(other, &["moderator", "service-account"], &[]),
+            token_with(other, &["moderator"], &[("arkavo_npe", Cbor::Bool(true))]),
+            token_with(
+                other,
+                &["moderator"],
+                &[("scope", Cbor::Text("openid".into()))],
+            ),
+            token_with("client:opentdf-platform", &["moderator"], &[]),
+        ] {
+            assert_eq!(
+                call(&h.app, "GET", uri, Some(&t), None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
     }
 
     #[tokio::test]
