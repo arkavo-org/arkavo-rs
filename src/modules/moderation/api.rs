@@ -536,8 +536,7 @@ pub async fn update_report(
     };
     match stored {
         Ok(Some(created)) => info!(
-            "moderation suspension for {} (report {}): {}",
-            suspension.as_ref().map_or("", |s| s.subject.as_str()),
+            "moderation suspension (report {}): {}",
             next.id,
             if created {
                 "recorded"
@@ -706,7 +705,7 @@ pub async fn lift_suspension(
     if let Err(e) = state.suspensions.lift(history, version, &lift).await {
         return suspension_fail(e);
     }
-    info!("moderation suspension from report {report_id} lifted by {moderator}");
+    info!("moderation suspension from report {report_id} lifted");
     Json(json!({ "subject": subject, "suspended": false, "lifted": true })).into_response()
 }
 
