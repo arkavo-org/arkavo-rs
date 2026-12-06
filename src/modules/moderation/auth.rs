@@ -101,9 +101,11 @@ pub fn person_subject(claims: &DecodedClaims) -> Option<String> {
     if claims.sub.starts_with("client:") || claims.client_id.is_some() {
         return None;
     }
-    // authnz-rs never sets `scope` or `auth_time` on a passkey auth CWT;
-    // every OIDC access token carries `scope`.
-    if claims.scope.is_some() || claims.auth_time.is_some() {
+    // Every OIDC access token for a person carries `scope`; a passkey auth
+    // CWT never does. `auth_time` doesn't tell them apart: a passkey CWT
+    // renewed through identity's `POST /session/refresh` (authnz-rs 0.23.0)
+    // carries it too, as the time of the passkey assertion.
+    if claims.scope.is_some() {
         return None;
     }
     // Any agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version`
@@ -175,6 +177,13 @@ mod tests {
     }
 
     #[test]
+    fn a_renewed_passkey_session_is_a_person() {
+        let mut c = person();
+        c.auth_time = Some(1);
+        assert_eq!(person_subject(&c), person_subject(&person()));
+    }
+
+    #[test]
     fn other_tokens_are_not_people() {
         let mut c = person();
         c.sub = "client:catalog-node".into();
@@ -184,9 +193,6 @@ mod tests {
         assert_eq!(person_subject(&c), None);
         let mut c = person();
         c.scope = Some("openid".into());
-        assert_eq!(person_subject(&c), None);
-        let mut c = person();
-        c.auth_time = Some(1);
         assert_eq!(person_subject(&c), None);
         let mut c = person();
         c.agent_marker = true;
