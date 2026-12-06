@@ -112,17 +112,20 @@ The report names the recording by `contentId` and, from viewers on arks
      example, reported non-consensual intimate imagery) send `"owner": null` in
      a second, deliberate call, with a `reason` that says why. The block is
      then recorded with `"ownerCheck": "skipped"`.
+   - 400 `invalid owner`: `owner` isn't a valid subject. Check the report's
+     `creatorSubject`.
    - 502 `storage unavailable`: nothing was written; retry.
 
-   Always send `owner`. Leaving the key out is an unchecked block on the
-   current node, and the node will refuse it once it requires the key. *(Pending: the node's `owner` check is being added in
-   tdf-iroh-s3. Until it ships, the node refuses `owner` as an unknown field
-   (400). Don't drop `owner` to get around that, because the hash would then be
-   blocked unchecked; use the catalog block.)*
+   A refusal writes no block and no audit event. The owner check is live on
+   the node since 2026-12-06 (tdf-iroh-s3 #75).
 
-   It takes effect on every node instance within 30 seconds
+   A block takes effect on every node instance within 30 seconds
    (`moderation_refresh_secs`). Iroh fetches and pushes of the hash are refused,
    and no catalog may list it.
+
+   Always send `owner`. Leaving the key out is an unchecked block on the
+   current node, and the node will refuse it once it requires the key
+   (tdf-iroh-s3#76).
 2. Confirm: `curl -s -H "Authorization: Bearer $OP" "$NODE/moderation/blocks"` lists it.
 3. Record the decision:
    ```sh
