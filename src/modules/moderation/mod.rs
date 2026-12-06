@@ -25,7 +25,6 @@ pub struct Settings {
     pub issuer: String,
     pub cose_keys_url: String,
     pub audience: String,
-    pub moderators: HashSet<String>,
     pub retention_days: i64,
     pub hourly_limit: u64,
     pub daily_limit: u64,
@@ -63,6 +62,15 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
                 .ok_or(format!("{k} must be a non-negative integer, got {v}")),
         }
     };
+    // Moderators are a role at identity now (arkavo-rs#180): refuse to start
+    // on a leftover list rather than let it look as if it still applied.
+    if get("MODERATION_MODERATORS").is_some() {
+        return Err(
+            "MODERATION_MODERATORS was removed: moderators are accounts \
+             holding the `moderator` role at identity (arkavo-rs#180); unset it"
+                .into(),
+        );
+    }
     let retention_days = number("MODERATION_RETENTION_DAYS", 365)?;
     if retention_days == 0 {
         return Err("MODERATION_RETENTION_DAYS must be at least 1".into());
@@ -78,9 +86,6 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         issuer,
         cose_keys_url,
         audience: get("MODERATION_EXPECTED_AUD").unwrap_or_else(|| "arkavo".into()),
-        moderators: get("MODERATION_MODERATORS")
-            .map(|v| auth::parse_moderators(&v))
-            .unwrap_or_default(),
         retention_days,
         hourly_limit: number("MODERATION_RATE_LIMIT_HOURLY", 10)? as u64,
         daily_limit: number("MODERATION_RATE_LIMIT_DAILY", 50)? as u64,
@@ -114,12 +119,31 @@ mod tests {
     }
 
     #[test]
+    fn a_leftover_moderator_list_stops_startup() {
+        let err = settings(&[
+            ("MODERATION_INTAKE", "on"),
+            ("MODERATION_REPORTS_TABLE", "t"),
+            ("MODERATION_MODERATORS", "arkavo:m1"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("MODERATION_MODERATORS was removed"), "{err}");
+        // An empty value is the same as unset.
+        assert!(
+            settings(&[
+                ("MODERATION_INTAKE", "on"),
+                ("MODERATION_REPORTS_TABLE", "t"),
+                ("MODERATION_MODERATORS", ""),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn on_requires_a_table_and_has_defaults() {
         assert!(settings(&[("MODERATION_INTAKE", "on")]).is_err());
         let s = settings(&[
             ("MODERATION_INTAKE", "ON"),
             ("MODERATION_REPORTS_TABLE", "prod-moderation-reports"),
-            ("MODERATION_MODERATORS", "arkavo:m1,m2"),
         ])
         .unwrap()
         .unwrap();
@@ -133,7 +157,6 @@ mod tests {
             "https://identity.arkavo.net/.well-known/cose-keys"
         );
         assert_eq!(s.audience, "arkavo");
-        assert_eq!(s.moderators.len(), 2);
         assert_eq!(s.retention_days, 365);
         assert_eq!((s.hourly_limit, s.daily_limit), (10, 50));
         assert_eq!(s.subject_prefix, "moderation");

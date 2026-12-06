@@ -1150,11 +1150,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if s.suspension_readers.is_empty() {
                 warn!("MODERATION_SUSPENSION_READER_IDS is empty: no service can read suspensions");
             }
-            if s.moderators.is_empty() {
-                warn!(
-                    "MODERATION_MODERATORS is empty: reports are accepted but no one can read them"
-                );
-            }
             info!(
                 "Moderation intake enabled, table={}, issuer={}",
                 s.table, s.issuer
@@ -1173,7 +1168,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     server_state.redis_client.clone(),
                 )),
                 notifier: nats_connection.clone(),
-                moderators: s.moderators,
                 retention_secs: s.retention_days * 86_400,
                 hourly_limit: s.hourly_limit,
                 daily_limit: s.daily_limit,

@@ -24,7 +24,8 @@ UUID, never in a call or a configuration list. In the calls below,
 `<creatorSubject>` takes either form; identity's `<account uuid>` takes the
 bare UUID.
 
-Arkavo's moderator is the official `arkavo` account. arks refuses (403) any
+Arkavo's moderator is the official `arkavo` account, which holds the
+`moderator` role at identity. arks refuses (403) any
 response by a moderator to a report they filed or one about their own account.
 Arkavo's own recordings are published by the Patreon campaign owner's account,
 not by `arkavo`, so they can be moderated as usual. Only a report naming
@@ -35,7 +36,7 @@ identity calls below, and keep the record outside arks.
 
 | Item | Where it comes from |
 |---|---|
-| `$CWT`: a moderator's **person** session CWT | Sign in with a passkey to an account listed in arks' `MODERATION_MODERATORS`. Agent tokens are refused. |
+| `$CWT`: a moderator's **person** session CWT | Sign in with a passkey to an account holding the `moderator` role at identity. Agent tokens are refused. |
 | `$OP`: an operator **service** CWT | `client_credentials` for the moderation client at identity (below). One client must be listed in both the node's `[publishing] operator_client_ids` and identity's `MODERATION_CLIENT_IDS`. |
 | Read access to the node's S3 bucket: `$NODE_BUCKET` and its key prefix `$NODE_PREFIX` (`[s3]` in `/etc/tdf-iroh-s3/config.toml` on the node; verify there) | Needed only to turn a `contentId` into a payload hash: the catalog index is never served over HTTP. |
 
