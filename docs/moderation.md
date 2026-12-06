@@ -221,10 +221,12 @@ flushed to the NATS server within 2 seconds.
   (`GET … ?status=received`) is the backstop when NATS is down.
 - The action subjects are the hand-off to the enforcing services. A successful
   publish means the NATS server has the event, not that a subscriber took it:
-  core NATS keeps nothing for a subscriber that is down. Until the enforcing
-  services subscribe, a moderator must also carry out the takedown, and the
-  node's catalog block for a suspension, by hand. The publishing refusal
-  itself comes from the suspension record (see [Suspensions](#suspensions)).
+  core NATS keeps nothing for a subscriber that is down. The node can't reach
+  this NATS and identity doesn't subscribe, so until arkavo-rs#93 makes arks
+  call them directly, a moderator carries out the takedown, the identity
+  suspension and the node's suspension by hand: see
+  [moderation-runbook.md](moderation-runbook.md). The platform's publishing
+  refusal comes from the suspension record (see [Suspensions](#suspensions)).
 
 ## Storage
 

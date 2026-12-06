@@ -1,0 +1,179 @@
+# Moderation runbook: working reports and enforcing actions by hand
+
+A moderator follows this procedure until arkavo-rs#93 ships. Today, actioning a
+report in arks (`PATCH … "actioned"`) records the decision and publishes
+`moderation.actions.*` on NATS, but **nothing enforces it**. The tdf-iroh-s3
+node can't reach that NATS (see its `docs/publishing-and-moderation.md`, "Not
+included"), and identity doesn't subscribe either. Until #93 makes arks call
+both services itself, the moderator carries out each takedown and suspension
+with the calls below.
+
+Commitment: Arkavo reviews reports within 24 hours (App Store Guideline 1.2).
+Reported non-consensual intimate imagery must be removed within 48 hours (TAKE
+IT DOWN Act). Check the queue at least once a day, and every few hours while an
+App Store review is open.
+
+## Identifiers
+
+An account is its **account UUID**. arks, the node and identity all compare on
+it: the token `sub` is `arkavo:<uuid>`, a report's `creatorSubject` is the
+creator's subject in the same form, and `arkavo:<uuid>` and a bare `<uuid>`
+are the same account everywhere. The username, the `.arkavo.social` handle and
+the `did:web`/`did:webvh` IDs only name an account: use them to look up the
+UUID, never in a call or a configuration list. In the calls below,
+`<creatorSubject>` takes either form; identity's `<account uuid>` takes the
+bare UUID.
+
+Arkavo's moderator is the official `arkavo` account. arks refuses (403) any
+response by a moderator to a report they filed or one about their own account.
+Arkavo's own recordings are published by the Patreon campaign owner's account,
+not by `arkavo`, so they can be moderated as usual. Only a report naming
+`arkavo` itself can't be recorded through the API: act on it with the node and
+identity calls below, and keep the record outside arks.
+
+## What you need
+
+| Item | Where it comes from |
+|---|---|
+| `$CWT`: a moderator's **person** session CWT | Sign in with a passkey to an account listed in arks' `MODERATION_MODERATORS`. Agent tokens are refused. |
+| `$OP`: an operator **service** CWT | `client_credentials` for the moderation client at identity (below). One client must be listed in both the node's `[publishing] operator_client_ids` and identity's `MODERATION_CLIENT_IDS`. |
+| Read access to the node's S3 bucket: `$NODE_BUCKET` and its key prefix `$NODE_PREFIX` (`[s3]` in `/etc/tdf-iroh-s3/config.toml` on the node; verify there) | Needed only to turn a `contentId` into a payload hash: the catalog index is never served over HTTP. |
+
+```sh
+# Operator token. Keep the secret off argv and out of shell history.
+OP=$(printf 'grant_type=client_credentials&client_id=%s&client_secret=%s' \
+       "$MOD_CLIENT_ID" "$MOD_CLIENT_SECRET" \
+     | curl -s -X POST https://identity.arkavo.net/oauth/token \
+         -H 'content-type: application/x-www-form-urlencoded' --data-binary @- \
+     | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+ARKS=https://platform.arkavo.net
+NODE=https://iroh.arkavo.net
+IDP=https://identity.arkavo.net
+```
+
+### Pre-flight (once, before relying on this runbook)
+
+Each check is read-only.
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $CWT" \
+  "$ARKS/moderation/v1/reports?status=received"         # 200: you are a moderator (403: not listed)
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OP" \
+  "$NODE/moderation/blocks"                              # 200: the client is a node operator (403/503: it isn't)
+curl -s -o /dev/null -w '%{http_code}\n' -H "X-Auth-Token: $OP" \
+  "$IDP/admin/users/<any account uuid>/publishing-suspension"  # 200: the client is an identity moderation client
+```
+
+## 1. Watch the queue
+
+`moderation.reports.received` on NATS is best effort and nobody subscribes to it,
+so the queue is the source of truth:
+
+```sh
+curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports?status=received"
+curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports/<id>"    # full record, with note and reporter
+```
+
+## 2. Acknowledge it
+
+The first change out of `received` sets `firstResponseAt` and
+`responseSeconds`, the measure behind the 24-hour commitment. Do it as soon as
+you start on a report:
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
+  -d '{"status":"reviewing"}' "$ARKS/moderation/v1/reports/<id>"
+```
+
+If no action is warranted, finish with
+`{"status":"dismissed","note":"…"}`. `actioned` and `dismissed` are final,
+so enforce first (steps 3 and 4) and mark the report `actioned` last.
+
+## 3. Takedown of a recording
+
+The report has `contentId` (the catalog entry's `contentID`) and
+`creatorSubject`. The node blocks by payload hash.
+
+1. Find the creator's current catalog. The operator token skips the read decision.
+   ```sh
+   curl -s -H "Authorization: Bearer $OP" "$NODE/v2/catalogs/<creatorSubject>"
+   ```
+   The response is the signed bundle. Its pointer is base64url (no padding) JSON
+   with `catalogHash`.
+2. Read the clear index and find the entry:
+   ```sh
+   aws s3 cp "s3://$NODE_BUCKET/${NODE_PREFIX}catalog-indexes/<catalogHash>" - \
+     | python3 -I -c 'import json,sys; [print(e["payloadHash"]) for e in json.load(sys.stdin) if e["contentID"]=="<contentId>"]'
+   ```
+3. Block the hash:
+   ```sh
+   curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
+     -d '{"reason":"<short reason>","reportId":"<report id>"}' \
+     "$NODE/moderation/blocks/<payloadHash>"
+   ```
+   It takes effect on every node instance within 30 seconds
+   (`moderation_refresh_secs`). Iroh fetches and pushes of the hash are refused,
+   and no catalog may list it.
+4. Confirm: `curl -s -H "Authorization: Bearer $OP" "$NODE/moderation/blocks"` lists it.
+5. Record the decision. This also publishes the NATS event, which is harmless.
+   ```sh
+   curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
+     -d '{"status":"actioned","actions":["takedown"],"note":"<what was done, incl. payloadHash>"}' \
+     "$ARKS/moderation/v1/reports/<id>"
+   ```
+
+**When the index has no entry for the `contentId`** (the report has no `contentId`,
+the recording was an earlier version, or the creator left it out of the index):
+block the whole catalog, then work out the hash later.
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
+  -d '{"reason":"<short reason>","reportId":"<report id>"}' \
+  "$NODE/moderation/blocks/catalogs/<creatorSubject>"
+```
+
+## 4. Suspending a creator
+
+Make all three calls. `:id` at identity is the bare account uuid, without `arkavo:`.
+
+```sh
+# a) arks: the decision, plus the suspension record that the platform's publishing_status reads
+curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
+  -d '{"status":"actioned","actions":["suspend"],"note":"<reason, ≤1024 chars>"}' \
+  "$ARKS/moderation/v1/reports/<id>"
+
+# b) identity: the next token for the account lacks the publishing entitlement (current tokens last up to 1 h)
+curl -s -X PUT -H "X-Auth-Token: $OP" -H 'content-type: application/json' \
+  -d '{"reason":"<reason>","reportId":"<report id>"}' \
+  "$IDP/admin/users/<account uuid>/publishing-suspension"
+
+# c) node: refuses sessions, pushes and catalog publishes at once; hideCatalog takes the catalog down
+curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \
+  -d '{"reason":"<reason>","reportId":"<report id>","hideCatalog":true}' \
+  "$NODE/moderation/suspensions/<creatorSubject>"
+```
+
+For a takedown and a suspension together, do steps 3.1–3.4 and 4b–4c, then
+send one PATCH with `"actions":["takedown","suspend"]`.
+
+## Limits
+
+- **No key denial.** Rewraps for a blocked recording are not refused, so a copy a
+  viewer has already downloaded can still be decrypted. A block stops further
+  distribution only (#93, step 1).
+- **Bytes stay in S3.** A block does not delete the blob.
+- **Earlier versions** of a recording have other payload hashes. Block each one
+  you know of.
+
+## Undoing an action
+
+```sh
+curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/blocks/<payloadHash>"
+curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/blocks/catalogs/<creatorSubject>"
+curl -s -X DELETE -H "Authorization: Bearer $OP" "$NODE/moderation/suspensions/<creatorSubject>"
+curl -s -X DELETE -H "X-Auth-Token: $OP" "$IDP/admin/users/<account uuid>/publishing-suspension"
+curl -s -X DELETE -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
+  -d '{"reason":"<why>"}' "$ARKS/moderation/v1/suspensions/<creatorSubject>"
+```
+
+The report itself stays `actioned`. Every lift is recorded, never deleted.
