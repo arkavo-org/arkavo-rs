@@ -772,6 +772,7 @@ mod dynamodb_local {
                 blocked_on_device: false,
                 client_timestamp: chrono::Utc::now(),
                 content_id: Some("content-1".into()),
+                payload_hash: None,
                 creator_subject: Some("creator-a".into()),
                 app_version: None,
                 note: Some("look".into()),
