@@ -79,7 +79,8 @@ pub struct DecodedClaims {
     pub arkavo_patreon: Option<Value>,
     /// OIDC access tokens carry `scope`; a passkey auth CWT never does.
     pub scope: Option<String>,
-    /// OIDC access tokens carry `auth_time`; a passkey auth CWT never does.
+    /// OIDC access tokens, and passkey auth CWTs renewed through identity's
+    /// `POST /session/refresh`, carry `auth_time`.
     pub auth_time: Option<u64>,
     /// Any agent marker (arkavo_npe, arkavo_swarm, arkavo_state_version, or
     /// the `agent` role). Presence alone counts, whatever the value.
