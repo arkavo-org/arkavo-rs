@@ -746,6 +746,20 @@ pub async fn validate_manifest(
             }
             (StatusCode::OK, Json(response)).into_response()
         }
+        // A content hash can't bind a ZIP package: the Reader fails to parse it as
+        // video, which is the caller's mistake, not arks'
+        Err(_)
+            if matches!(plan.binding, Binding::Content { .. })
+                && parses_as_package(&manifest_bytes) =>
+        {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "the manifest binds a collection hash; send collection_hashes"
+                })),
+            )
+                .into_response()
+        }
         Err(e) => {
             error!("C2PA validation error: {}", e);
             (
@@ -1175,9 +1189,9 @@ fn validate_c2pa_manifest(
 /// Validate a manifest against a checked request. Returns the JSON response and,
 /// when the request asked for it, the crJSON document.
 ///
-/// `valid` covers the active manifest only: its failure codes (except the binding
-/// code an empty stream causes) and arks' own binding check. The parent
-/// ingredient's validation is reported apart and doesn't change it.
+/// `valid` is false on any failure the Reader reports (except the binding code an
+/// empty stream causes), including a parent ingredient's, and on arks' own
+/// binding check. The parent's validation is also reported on its own.
 fn validate_with(
     manifest_bytes: &[u8],
     plan: &ValidatePlan,
@@ -1199,22 +1213,14 @@ fn validate_with(
     // The server never has the asset, so the Reader's binding check runs against an
     // empty stream and always mismatches; the binding is checked below instead.
     let empty_stream_code = plan.binding.empty_stream_code();
-    let failures: Vec<String> = match reader
-        .validation_results()
-        .and_then(|r| r.active_manifest())
-    {
-        Some(active) => active
-            .failure()
-            .iter()
-            .map(|s| s.code().to_string())
-            .collect(),
-        None => reader
-            .validation_status()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.code().to_string())
-            .collect(),
-    };
+    // Every failure the Reader reports, ingredients' included, as before 0.15.0:
+    // a failing parent keeps `valid` false for every client (arkavo-rs#185).
+    let failures: Vec<String> = reader
+        .validation_status()
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.code().to_string())
+        .collect();
     for code in failures {
         if code != empty_stream_code {
             errors.push(format!("C2PA validation: {}", code));
@@ -1308,6 +1314,14 @@ fn validate_with(
     response.valid = errors.is_empty();
     response.errors = errors;
     Ok((response, if plan.crjson { crjson } else { None }))
+}
+
+/// Whether a manifest the Reader can't parse as video parses as a ZIP package,
+/// i.e. it binds a collection hash rather than a content hash.
+fn parses_as_package(manifest_bytes: &[u8]) -> bool {
+    Reader::from_context(Context::new())
+        .with_manifest_data_and_stream(manifest_bytes, "zip", Cursor::new(Vec::<u8>::new()))
+        .is_ok()
 }
 
 /// Checks arks' own content-hash binding: the hash in org.arkavo.c2pa.content_hash
@@ -3162,6 +3176,10 @@ mod validate_contract_tests {
             entries,
             zip_central_directory_hash: cd,
         };
+        // A content hash can't bind it; the handler answers 400
+        assert!(validate_with(&manifest, &plan(content(HASH), &config, false)).is_err());
+        assert!(parses_as_package(&manifest));
+
         let check = |binding| {
             validate_with(&manifest, &plan(binding, &config, false))
                 .unwrap()
@@ -3354,7 +3372,7 @@ mod validate_contract_tests {
     }
 
     #[test]
-    fn the_parent_ingredient_is_reported_and_does_not_change_valid() {
+    fn the_parent_ingredient_is_reported() {
         let config = make_test_config();
         let check = |bytes: &[u8]| {
             validate_with(bytes, &plan(content(HASH), &config, false))
@@ -3384,12 +3402,16 @@ mod validate_contract_tests {
         let (foreign, _) = signed_package(&other);
         let both = format!("{}{}", config.trust_anchors, other.trust_anchors);
         let later = check(&child_of_trusting(&config, &both, foreign.clone()));
-        assert!(later.valid, "{:?}", later.errors);
+        // A failing parent keeps `valid` false, as before 0.15.0
+        assert!(!later.valid);
         let parent = later.parent_ingredient.expect("parent");
         assert_eq!(parent.validation_status, "invalid", "{:?}", parent);
 
         let (foreign, _) = signed_package(&make_test_config());
         let untrusted = check(&child_of(&config, foreign));
+        // Failures the signer recorded in the ingredient aren't reported again by
+        // the Reader, so they never made `valid` false; only parent_ingredient
+        // shows them (unchanged from before 0.15.0)
         assert!(untrusted.valid, "{:?}", untrusted.errors);
         let parent = untrusted.parent_ingredient.expect("parent");
         assert_eq!(parent.validation_status, "invalid");

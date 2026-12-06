@@ -207,7 +207,7 @@ Validate a C2PA manifest against a content hash.
 
 `signed_at` is the timestamp's signing time, and is present only when the manifest has one (see [Timestamps](#timestamps)). `creator` comes from the `org.arkavo.recording` assertion, and `ai_generated`, `digital_source_type` and `provenance_chain` come from the `c2pa.actions` assertion. `digital_source_type` is the `c2pa.created` action's term, in the form the sign request takes. The server never has the asset, so it skips `assertion.dataHash.mismatch` and compares `content_hash` with `org.arkavo.c2pa.content_hash` instead. That binding exists only in manifests arks signed. Only the configured trust anchors are trusted (see `C2PA_TRUST_ANCHORS_PATH`). By default that is the CA in our own signing chain, so a manifest arks signed returns `valid: true`. A manifest signed under any other CA, including CAs on the public C2PA trust list, returns `valid: false` with `signingCredential.untrusted`.
 
-`valid` covers the active manifest only: its C2PA failure codes and the binding check. A parent ingredient's validation is reported separately and doesn't change it.
+`valid` is false on any failure code c2pa-rs reports, a parent ingredient's included (as before 0.15.0), and on a failed binding check. `parent_ingredient` also reports the parent's own validation, including failures its signer recorded, which never affected `valid`.
 
 ##### Additions (arkavo-rs#185, ArkavoKit 0.27.0)
 
@@ -228,7 +228,7 @@ These additions don't change existing fields or the default response. The client
 | `timestamp_trusted` | Whether the claim signature's timestamp chained to the TSA anchors in effect (`timeStamp.trusted`). |
 | `applied_options` | The options applied, e.g. `{"trust_anchors": true}`; present only when options were sent. |
 
-A request option arks can't apply is a 400 with body `{"error": "<message>"}` naming it. Sending `content_hash` and `collection_hashes` together, or neither, is also a 400. Since `content_hash` became optional, a request missing it gets this 400 instead of the earlier 422. A collection manifest is read as a ZIP package, so `collection_hashes` sent for a data-hash manifest gets `Collection hash assertion missing`. Third-party BMFF bindings (`c2pa.hash.bmff.v2/v3`) aren't covered. A `content_hash` sent for a collection (ZIP) manifest fails to parse as video and returns 500; send `collection_hashes` for packages.
+A request option arks can't apply is a 400 with body `{"error": "<message>"}` naming it. Sending `content_hash` and `collection_hashes` together, or neither, is also a 400. Since `content_hash` became optional, a request missing it gets this 400 instead of the earlier 422. A collection manifest is read as a ZIP package, so `collection_hashes` sent for a data-hash manifest gets `Collection hash assertion missing`. Third-party BMFF bindings (`c2pa.hash.bmff.v2/v3`) aren't covered. A `content_hash` sent for a collection (ZIP) manifest is a 400: `the manifest binds a collection hash; send collection_hashes`.
 
 ## Configuration
 
