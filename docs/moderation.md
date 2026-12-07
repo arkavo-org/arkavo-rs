@@ -400,7 +400,26 @@ Each arks instance keeps the active uuids in memory and swaps the whole map in
 place after each scan. Key release reads the map with no I/O.
 
 - **Startup.** arks scans the table once at startup. If that first load fails,
-  arks does not start.
+  arks does not start, unless a saved copy is configured (below).
+- **Saved copy.** With `TAKEDOWN_SAVED_LIST_PATH` set (an absolute file path
+  in a directory only arks can write), arks writes the active list there after
+  every successful scan: a temporary file in the same directory, fsync, then a
+  rename, mode 0600. The file holds a read time, the policy uuids and their
+  scopes, and a SHA-256 over them; no reasons, reporters or report ids. If the
+  first scan at startup fails, arks starts from the copy only when it is
+  intact and was read from the table no more than
+  `TAKEDOWN_SAVED_LIST_MAX_AGE_SECS` ago (default 86400, 24 hours). A missing,
+  unreadable, corrupt, foreign or too old copy means arks does not start, as
+  with no copy configured; so does a first start before any copy was written.
+  Starting from the copy logs `ERROR takedown list: first load failed: …;
+  starting from the saved copy …`, and every refresh that fails after it logs
+  `ERROR takedown list is the saved copy …` until a scan succeeds, which logs
+  `INFO takedown list read from the table; no longer the saved copy`. The
+  stale alarm counts from the copy's read time. A takedown made while the
+  table cannot be read is not enforced until a scan succeeds. A copy that
+  cannot be written logs a WARN and changes nothing else. The reader route
+  always scans the table itself, so it never serves the saved copy (503 while
+  the table cannot be read).
 - **Background refresh.** The table is then scanned every
   `TAKEDOWN_REFRESH_SECS` (default 30). A failed scan on any page fails the
   whole refresh, and the last map is kept. A scan that takes longer than 30
@@ -645,6 +664,8 @@ MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 # development only: DynamoDB 
 MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns # set: takedowns on (key release checks); unset: off
 TAKEDOWN_REFRESH_SECS=30                          # at least 1; scan interval
 TAKEDOWN_STALE_ALARM_SECS=300                     # at least 1; a failed refresh past this logs ERROR "takedown list stale"
+TAKEDOWN_SAVED_LIST_PATH=/var/db/arks/takedowns.saved # optional, absolute; unset: arks does not start when the first scan fails
+TAKEDOWN_SAVED_LIST_MAX_AGE_SECS=86400            # at least 1; the oldest saved copy arks starts from
 ```
 
 ## Privacy

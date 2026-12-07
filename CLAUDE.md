@@ -284,6 +284,8 @@ export MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns  # with MODERATION_I
 export MODERATION_TAKEDOWN_READER_IDS=catalog-node      # service clients that may GET the active takedown list (same token rules as suspension readers, aud must contain MEDIA_PLATFORM_AUDIENCE); empty -> none
 export TAKEDOWN_REFRESH_SECS=30                        # full-table scan interval (>= 1); a failure keeps the last list
 export TAKEDOWN_STALE_ALARM_SECS=300                   # failed refreshes past this age log ERROR "takedown list stale" (the alarm)
+export TAKEDOWN_SAVED_LIST_PATH=/var/db/arks/takedowns.saved  # optional; last good list, written after each scan; arks starts from it when the first scan fails (unset -> does not start)
+export TAKEDOWN_SAVED_LIST_MAX_AGE_SECS=86400          # oldest saved copy arks starts from (default 24 h)
 
 # Assessment-record intake (arkavo-rs#94) — see docs/assessment-records.md
 export ASSESSMENT_INTAKE=on                            # off (default) | on; off -> POST /moderation/v1/assessment-records 503

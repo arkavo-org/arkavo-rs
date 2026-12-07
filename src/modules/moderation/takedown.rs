@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::takedown_saved::SavedList;
 
 /// A moderator's takedown: every package bound to the uuid is refused. The
 /// only scope written today; the field is kept so an owner scope can be
@@ -533,6 +535,22 @@ impl TakedownList {
     pub fn active_count(&self) -> usize {
         self.snapshot().len()
     }
+
+    /// `(policy uuid, scope)` for every active takedown, for the saved copy.
+    pub fn entries(&self) -> Vec<(String, String)> {
+        self.snapshot()
+            .iter()
+            .map(|(u, s)| (u.clone(), s.clone()))
+            .collect()
+    }
+
+    /// A list holding exactly `entries`, from the saved copy.
+    pub fn from_entries(entries: Vec<(String, String)>) -> Self {
+        let list = Self::default();
+        *list.map.write().unwrap_or_else(|p| p.into_inner()) =
+            Arc::new(entries.into_iter().collect());
+        list
+    }
 }
 
 /// What one refresh did.
@@ -560,6 +578,11 @@ pub struct Refresher {
     pub stale_after: Duration,
     last_success: Instant,
     alarmed: bool,
+    /// Written after every successful read, when configured.
+    saved: Option<Arc<SavedList>>,
+    /// The list came from the saved copy at startup and no live read has
+    /// succeeded since: every failed refresh logs at ERROR.
+    from_saved: bool,
 }
 
 impl Refresher {
@@ -576,7 +599,21 @@ impl Refresher {
             stale_after,
             last_success: loaded_at,
             alarmed: false,
+            saved: None,
+            from_saved: false,
         }
+    }
+
+    /// Save the list after every successful read.
+    pub fn with_saved(mut self, saved: Option<Arc<SavedList>>) -> Self {
+        self.saved = saved;
+        self
+    }
+
+    /// The list was started from the saved copy; no live read yet.
+    pub fn started_from_saved(mut self) -> Self {
+        self.from_saved = true;
+        self
     }
 
     /// Scan once and swap the map in; on failure keep the last map. `now` is
@@ -609,6 +646,13 @@ impl Refresher {
                 Some(StoreError::StatusChanged) | None => "changed".into(),
             };
             let age = now.saturating_duration_since(self.last_success);
+            if self.from_saved {
+                error!(
+                    "takedown list is the saved copy, last read from the table {}s ago; \
+                     takedowns issued since are not enforced until a read succeeds: {detail}",
+                    age.as_secs()
+                );
+            }
             return if age > self.stale_after {
                 self.alarmed = true;
                 error!(
@@ -624,6 +668,10 @@ impl Refresher {
         }
         // The store answered, even if the map was kept.
         self.last_success = now;
+        if std::mem::take(&mut self.from_saved) {
+            info!("takedown list read from the table; no longer the saved copy");
+        }
+        save_copy(self.saved.as_deref(), &self.list);
         let n = self.list.active_count();
         let recovered = std::mem::take(&mut self.alarmed);
         if recovered {
@@ -656,20 +704,76 @@ impl Refresher {
     }
 }
 
-/// Load the list once, which must succeed (arks does not start without it),
-/// then refresh it in the background.
+/// Write the saved copy, if configured. A failure is logged and never stops
+/// enforcement: the in-memory list is what key release reads.
+fn save_copy(saved: Option<&SavedList>, list: &TakedownList) {
+    if let Some(saved) = saved
+        && let Err(e) = saved.save(&list.entries(), SystemTime::now())
+    {
+        warn!("takedown list: could not update the saved copy: {e}");
+    }
+}
+
+/// Load the list once, then refresh it in the background. The first load
+/// must succeed, unless a saved copy is configured and is intact and young
+/// enough, in which case arks starts from it and says so at ERROR until a
+/// live read succeeds. With no usable copy arks does not start.
 pub async fn start(
     store: Arc<dyn TakedownStore>,
     refresh: Duration,
     stale_after: Duration,
+    saved: Option<Arc<SavedList>>,
 ) -> Result<Arc<TakedownList>, String> {
-    let items = scan_active(store.as_ref())
-        .await
-        .map_err(|e| format!("takedown list: first load failed: {e:?}"))?;
-    let list = Arc::new(TakedownList::from_items(&items));
-    info!("takedown list loaded: {} active", list.active_count());
-    Refresher::new(list.clone(), store, stale_after, Instant::now()).spawn(refresh);
+    let (list, refresher) = first_load(store, stale_after, saved, SystemTime::now()).await?;
+    refresher.spawn(refresh);
     Ok(list)
+}
+
+async fn first_load(
+    store: Arc<dyn TakedownStore>,
+    stale_after: Duration,
+    saved: Option<Arc<SavedList>>,
+    wall_now: SystemTime,
+) -> Result<(Arc<TakedownList>, Refresher), String> {
+    match scan_active(store.as_ref()).await {
+        Ok(items) => {
+            let list = Arc::new(TakedownList::from_items(&items));
+            info!("takedown list loaded: {} active", list.active_count());
+            save_copy(saved.as_deref(), &list);
+            let refresher =
+                Refresher::new(list.clone(), store, stale_after, Instant::now()).with_saved(saved);
+            Ok((list, refresher))
+        }
+        Err(e) => {
+            let failed = format!("takedown list: first load failed: {e:?}");
+            let Some(copy) = saved else {
+                return Err(failed);
+            };
+            let loaded = copy
+                .load(wall_now)
+                .map_err(|why| format!("{failed}; no usable saved copy: {why}"))?;
+            let list = Arc::new(TakedownList::from_entries(loaded.entries));
+            error!(
+                "{failed}; starting from the saved copy at {}, read from the table {}s ago ({} active). \
+                 Takedowns issued since are not enforced until a read succeeds",
+                copy.path().display(),
+                loaded.age.as_secs(),
+                list.active_count()
+            );
+            // The stale alarm measures from the copy's read time, not from now.
+            // If the monotonic clock cannot go back that far (recent boot),
+            // place it just past the alarm threshold so the alarm still fires.
+            let now = Instant::now();
+            let read_at = now
+                .checked_sub(loaded.age)
+                .or_else(|| now.checked_sub(stale_after + Duration::from_secs(1)))
+                .unwrap_or(now);
+            let refresher = Refresher::new(list.clone(), store, stale_after, read_at)
+                .with_saved(Some(copy))
+                .started_from_saved();
+            Ok((list, refresher))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1047,6 +1151,7 @@ mod tests {
             store.clone(),
             Duration::from_secs(30),
             Duration::from_secs(300),
+            None,
         )
         .await
         .err()
@@ -1057,9 +1162,14 @@ mod tests {
         take_down(store.as_ref(), U, "m", 1, "r", None)
             .await
             .unwrap();
-        let list = start(store, Duration::from_secs(30), Duration::from_secs(300))
-            .await
-            .unwrap();
+        let list = start(
+            store,
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(list.taken_down(U).is_some());
     }
 }
@@ -1151,6 +1261,7 @@ mod dynamodb_local {
             Arc::new(DynamoTakedownStore::new(client.clone(), table.clone())),
             Duration::from_secs(30),
             Duration::from_secs(300),
+            None,
         )
         .await
         .unwrap();
@@ -1163,5 +1274,216 @@ mod dynamodb_local {
             .send()
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod saved_copy_tests {
+    use super::memory::MemoryTakedownStore;
+    use super::*;
+    use std::path::PathBuf;
+
+    const U: &str = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+    const V: &str = "11111111-2222-4333-8444-555555555555";
+    const STALE: Duration = Duration::from_secs(300);
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn dir() -> Dir {
+        use std::sync::atomic::AtomicU64;
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "arks-takedown-start-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Dir(p)
+    }
+    fn copy(d: &Dir, max_age_secs: u64) -> Arc<SavedList> {
+        Arc::new(SavedList::new(
+            d.0.join("takedowns.saved"),
+            Duration::from_secs(max_age_secs),
+        ))
+    }
+    async fn store_with(uuids: &[&str]) -> Arc<MemoryTakedownStore> {
+        let store = Arc::new(MemoryTakedownStore::default());
+        for u in uuids {
+            take_down(store.as_ref(), u, "m", 1, "r", None)
+                .await
+                .unwrap();
+        }
+        store
+    }
+    fn down(store: &MemoryTakedownStore, yes: bool) {
+        *store.fail.lock().unwrap() = yes;
+    }
+
+    #[tokio::test]
+    async fn a_successful_first_read_writes_the_copy() {
+        let d = dir();
+        let saved = copy(&d, 86_400);
+        let store = store_with(&[U]).await;
+        let (list, _) = first_load(store, STALE, Some(saved.clone()), SystemTime::now())
+            .await
+            .unwrap();
+        assert!(list.taken_down(U).is_some());
+        let loaded = saved.load(SystemTime::now()).unwrap();
+        assert_eq!(loaded.entries, vec![(U.to_string(), SCOPE_ALL.to_string())]);
+    }
+
+    #[tokio::test]
+    async fn with_no_copy_configured_a_failed_first_read_still_stops_arks() {
+        let store = store_with(&[U]).await;
+        down(&store, true);
+        let err = first_load(store, STALE, None, SystemTime::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.starts_with("takedown list: first load failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_first_start_with_no_copy_ever_written_stops_arks() {
+        let d = dir();
+        let store = store_with(&[U]).await;
+        down(&store, true);
+        let err = first_load(store, STALE, Some(copy(&d, 86_400)), SystemTime::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("no usable saved copy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_over_the_age_limit_stops_arks() {
+        let d = dir();
+        let saved = copy(&d, 3_600);
+        saved
+            .save(
+                &[(U.into(), SCOPE_ALL.into())],
+                SystemTime::now() - Duration::from_secs(3_601),
+            )
+            .unwrap();
+        let store = store_with(&[]).await;
+        down(&store, true);
+        let err = first_load(store, STALE, Some(saved), SystemTime::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("over the 3600s limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_copy_stops_arks() {
+        let d = dir();
+        let saved = copy(&d, 86_400);
+        saved
+            .save(&[(U.into(), SCOPE_ALL.into())], SystemTime::now())
+            .unwrap();
+        let mut bytes = std::fs::read(saved.path()).unwrap();
+        let last = bytes.len() - 3;
+        bytes[last] ^= 0x01;
+        std::fs::write(saved.path(), bytes).unwrap();
+        let store = store_with(&[]).await;
+        down(&store, true);
+        let err = first_load(store, STALE, Some(saved), SystemTime::now())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("no usable saved copy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_young_copy_starts_arks_enforcing_it_until_a_read_succeeds() {
+        let d = dir();
+        let saved = copy(&d, 86_400);
+        // Written by an earlier run: U taken down.
+        saved
+            .save(
+                &[(U.into(), SCOPE_ALL.into())],
+                SystemTime::now() - Duration::from_secs(60),
+            )
+            .unwrap();
+        // Meanwhile V was taken down too, but the table cannot be read.
+        let store = store_with(&[U, V]).await;
+        down(&store, true);
+        let (list, mut r) =
+            first_load(store.clone(), STALE, Some(saved.clone()), SystemTime::now())
+                .await
+                .unwrap();
+        assert!(list.taken_down(U).is_some());
+        assert!(
+            list.taken_down(V).is_none(),
+            "issued during the outage: not enforced yet"
+        );
+        assert!(r.from_saved);
+
+        // Failed refreshes keep the copy; the stale alarm counts from its read time.
+        let t = Instant::now();
+        assert_eq!(r.refresh_once(t).await, Refreshed::Failed { stale: false });
+        assert_eq!(
+            r.refresh_once(t + STALE).await,
+            Refreshed::Failed { stale: true }
+        );
+        assert!(r.from_saved);
+
+        // The table answers: the live list replaces the copy, and the copy is rewritten.
+        down(&store, false);
+        assert_eq!(
+            r.refresh_once(t + STALE + Duration::from_secs(30)).await,
+            Refreshed::Recovered(2)
+        );
+        assert!(!r.from_saved);
+        assert!(list.taken_down(V).is_some());
+        let mut entries = saved.load(SystemTime::now()).unwrap().entries;
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                (V.to_string(), SCOPE_ALL.to_string()),
+                (U.to_string(), SCOPE_ALL.to_string())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_older_than_the_stale_alarm_fires_it_on_the_first_failed_refresh() {
+        let d = dir();
+        let saved = copy(&d, 86_400);
+        saved
+            .save(
+                &[(U.into(), SCOPE_ALL.into())],
+                SystemTime::now() - Duration::from_secs(3_600),
+            )
+            .unwrap();
+        let store = store_with(&[U]).await;
+        down(&store, true);
+        let (_, mut r) = first_load(store, STALE, Some(saved), SystemTime::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            r.refresh_once(Instant::now()).await,
+            Refreshed::Failed { stale: true }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_cannot_be_written_does_not_stop_the_refresh() {
+        let d = dir();
+        let saved = Arc::new(SavedList::new(
+            d.0.join("absent/takedowns.saved"),
+            Duration::from_secs(60),
+        ));
+        let store = store_with(&[U]).await;
+        let (list, mut r) = first_load(store, STALE, Some(saved), SystemTime::now())
+            .await
+            .unwrap();
+        assert!(list.taken_down(U).is_some());
+        assert_eq!(r.refresh_once(Instant::now()).await, Refreshed::Loaded(1));
     }
 }

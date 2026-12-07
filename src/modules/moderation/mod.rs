@@ -7,6 +7,7 @@ pub mod auth;
 pub mod report;
 pub mod store;
 pub mod takedown;
+pub mod takedown_saved;
 
 use std::collections::HashSet;
 
@@ -49,10 +50,16 @@ pub struct TakedownSettings {
     pub refresh_secs: u64,
     /// A failed refresh logs the ERROR alarm once the last success is older.
     pub stale_alarm_secs: u64,
+    /// Where the last good list is saved; unset means arks does not start
+    /// when the first read fails (`TAKEDOWN_SAVED_LIST_PATH`).
+    pub saved_list_path: Option<std::path::PathBuf>,
+    /// The oldest saved copy arks starts from (`TAKEDOWN_SAVED_LIST_MAX_AGE_SECS`).
+    pub saved_list_max_age_secs: u64,
 }
 
 pub const DEFAULT_TAKEDOWN_REFRESH_SECS: u64 = 30;
 pub const DEFAULT_TAKEDOWN_STALE_ALARM_SECS: u64 = 300;
+pub const DEFAULT_TAKEDOWN_SAVED_LIST_MAX_AGE_SECS: u64 = 86_400;
 
 pub const DEFAULT_STATUS_INDEX: &str = "status-received_at-index";
 
@@ -104,12 +111,30 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
                 }
                 Ok(n as u64)
             };
+            let saved_list_path = match get("TAKEDOWN_SAVED_LIST_PATH") {
+                None => None,
+                Some(p) => {
+                    let p = std::path::PathBuf::from(p.trim());
+                    if !p.is_absolute() || p.file_name().is_none() {
+                        return Err(format!(
+                            "TAKEDOWN_SAVED_LIST_PATH must be an absolute file path, got {}",
+                            p.display()
+                        ));
+                    }
+                    Some(p)
+                }
+            };
             Some(TakedownSettings {
                 table,
                 refresh_secs: positive("TAKEDOWN_REFRESH_SECS", DEFAULT_TAKEDOWN_REFRESH_SECS)?,
                 stale_alarm_secs: positive(
                     "TAKEDOWN_STALE_ALARM_SECS",
                     DEFAULT_TAKEDOWN_STALE_ALARM_SECS,
+                )?,
+                saved_list_path,
+                saved_list_max_age_secs: positive(
+                    "TAKEDOWN_SAVED_LIST_MAX_AGE_SECS",
+                    DEFAULT_TAKEDOWN_SAVED_LIST_MAX_AGE_SECS,
                 )?,
             })
         }
@@ -230,6 +255,30 @@ mod tests {
         q.push(("TAKEDOWN_STALE_ALARM_SECS", "60"));
         let t = settings(&q).unwrap().unwrap().takedowns.unwrap();
         assert_eq!((t.refresh_secs, t.stale_alarm_secs), (5, 60));
+        // No saved copy unless a path is set; 24 h limit by default.
+        assert_eq!(t.saved_list_path, None);
+        assert_eq!(
+            t.saved_list_max_age_secs,
+            DEFAULT_TAKEDOWN_SAVED_LIST_MAX_AGE_SECS
+        );
+        let mut r = p.clone();
+        r.push(("TAKEDOWN_SAVED_LIST_PATH", "/var/db/arks/takedowns.saved"));
+        r.push(("TAKEDOWN_SAVED_LIST_MAX_AGE_SECS", "3600"));
+        let t = settings(&r).unwrap().unwrap().takedowns.unwrap();
+        assert_eq!(
+            t.saved_list_path.as_deref(),
+            Some(std::path::Path::new("/var/db/arks/takedowns.saved"))
+        );
+        assert_eq!(t.saved_list_max_age_secs, 3600);
+        for (k, v) in [
+            ("TAKEDOWN_SAVED_LIST_PATH", "relative/takedowns.saved"),
+            ("TAKEDOWN_SAVED_LIST_PATH", "/"),
+            ("TAKEDOWN_SAVED_LIST_MAX_AGE_SECS", "0"),
+        ] {
+            let mut r = p.clone();
+            r.push((k, v));
+            assert!(settings(&r).is_err(), "{k}={v}");
+        }
         for (k, v) in [
             ("TAKEDOWN_REFRESH_SECS", "0"),
             ("TAKEDOWN_STALE_ALARM_SECS", "0"),
