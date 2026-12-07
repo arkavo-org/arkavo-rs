@@ -219,7 +219,7 @@ These additions don't change existing fields or the default response. The client
 | `zip_central_directory_hash` | Hex, only with `collection_hashes`. If the manifest and the request disagree, or only one of them has it, the result is an error, never a skip. |
 | `trust_anchors`, `tsa_trust_anchors` | PEM contents, at most 256 KiB each, every block a certificate. Each replaces the configured anchors of its kind for this request, so `valid` and `timestamp_trusted` are relative to it. |
 | `validation_time` | Always refused (400): c2pa-rs 0.91 can't validate at a given instant. |
-| `response_format` | `"crjson"`: the response is the c2pa-rs crJSON document. arks replaces the binding code that comes only from the empty stream with its own result (`assertion.dataHash.match`/`.mismatch` or `assertion.collectionHash.*`). With options the body is `{"crjson": {...}, "applied_options": {...}}`; without options it is the bare document. |
+| `response_format` | `"crjson"`: the response is the c2pa-rs crJSON document. arks replaces the binding code that comes only from the empty stream with its own result (`assertion.dataHash.match`/`.mismatch` or `assertion.collectionHash.*`). With options the body is `{"crjson": {...}, "applied_options": {...}}`; without options it is the bare document. The document's shape follows c2pa-rs (0.92 since arks 0.21.0): in `c2pa.hash.collection.data`, `uris` is an array of `{uri, hash, size, pad}` and `zip_central_directory_hash` is a base64 string, and a collection manifest's `c2pa.actions.v2` is listed under the claim's `created_assertions`. |
 
 | Response field | Meaning |
 |---|---|
