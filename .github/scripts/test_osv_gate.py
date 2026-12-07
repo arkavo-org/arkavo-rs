@@ -239,6 +239,13 @@ class GateTest(unittest.TestCase):
             sets = osv_gate.scan_alias_sets(rp)
         self.assertEqual(sets, [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc", "CVE-2026-0001"}])
 
+    def test_a_non_string_id_is_reported_not_a_crash(self):
+        config = '[[IgnoredVulns]]\nid = 123\nignoreUntil = %s\nreason = "Detected %s. x"\n' % (
+            days(5).isoformat(), TODAY.isoformat())
+        code, out = self.run_gate(results(), config)
+        self.assertEqual(code, 2, out)
+        self.assertIn("the waiver id must be a string", out)
+
     def test_a_failed_osv_lookup_fails_the_gate(self):
         def lookup(vid):
             raise RuntimeError(f"cannot read the OSV record of {vid}: offline")

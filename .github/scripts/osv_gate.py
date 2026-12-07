@@ -333,6 +333,9 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
         reason = str(entry.get("reason", ""))
         if not entry.get("id"):
             problems.append("a waiver has no id")
+        elif not isinstance(entry["id"], str):
+            problems.append(f"{vid!r}: the waiver id must be a string")
+            continue
         k = key(vid)
         if k in seen:
             first_id = seen[k]
@@ -450,7 +453,11 @@ def main():
     args = parser.parse_args()
 
     history, approvals = {}, {}
-    waived = [e["id"] for e in load_waivers(args.config).get("IgnoredVulns", []) if e.get("id")]
+    # Only string ids are looked up; lint_waivers reports any other id.
+    waived = [
+        e["id"] for e in load_waivers(args.config).get("IgnoredVulns", [])
+        if isinstance(e.get("id"), str) and e["id"]
+    ]
     try:
         # One key per advisory, so a waiver under another alias renews nothing.
         key = alias_key(
