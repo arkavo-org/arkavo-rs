@@ -122,6 +122,11 @@ pub struct ReportSubmission {
     pub app_version: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// The recording's TDF policy uuid, as the viewer read it from the
+    /// manifest: lowercase canonical UUID. Optional, and may be the report's
+    /// only target. A takedown action on the report takes this uuid down.
+    #[serde(default)]
+    pub policy_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +140,7 @@ pub struct ValidReport {
     pub creator_subject: Option<String>,
     pub app_version: Option<String>,
     pub note: Option<String>,
+    pub policy_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +190,12 @@ impl ReportSubmission {
                 (!note.is_empty()).then_some(note)
             }
         };
+        // Only the lowercase canonical form; never parsed out of `contentId`.
+        let policy_id = match self.policy_id {
+            None => None,
+            Some(p) if super::takedown::strict_uuid(&p).is_some() => Some(p),
+            Some(_) => return Err(InvalidReport("invalid policyId")),
+        };
         Ok(ValidReport {
             id,
             reasons,
@@ -194,8 +206,24 @@ impl ReportSubmission {
             creator_subject,
             app_version,
             note,
+            policy_id,
         })
     }
+}
+
+/// Whether two subjects name the same account: the `arkavo:` prefix is
+/// dropped on both sides, and a hyphenated UUID compares in any case.
+pub fn same_account(a: &str, b: &str) -> bool {
+    let key = |s: &str| {
+        let k = crate::modules::authzen::cwt_subject::subject_id_bind(s);
+        if k.len() == 36 && Uuid::parse_str(k).is_ok() {
+            k.to_ascii_lowercase()
+        } else {
+            k.to_string()
+        }
+    };
+    let (a, b) = (key(a), key(b));
+    !a.is_empty() && a == b
 }
 
 /// A BLAKE3 hash as the catalog writes it: 64 lowercase hex characters.
@@ -270,10 +298,23 @@ pub struct ReportRecord {
     /// Unset until the report is resolved, so an open report never expires.
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// The policy uuid as the reporter asserted it (lowercase canonical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
+    /// The reporter names their own account as the creator (`blockedPublicID`
+    /// equals the reporter's token `sub`): a creator asking for their own
+    /// recording to come down. Unverified, since the reporter writes
+    /// `blockedPublicID`; only for sorting and filtering, it triggers nothing.
+    #[serde(default)]
+    pub from_creator: bool,
 }
 
 impl ReportRecord {
     pub fn new(report: ValidReport, reporter_subject: String, received_at: i64) -> Self {
+        let from_creator = report
+            .creator_subject
+            .as_deref()
+            .is_some_and(|c| same_account(c, &reporter_subject));
         Self {
             id: report.id.to_string(),
             status: Status::Received,
@@ -294,6 +335,8 @@ impl ReportRecord {
             moderator_subject: None,
             resolution_note: None,
             expires_at: None,
+            policy_id: report.policy_id,
+            from_creator,
         }
     }
 
@@ -310,6 +353,7 @@ impl ReportRecord {
             && self.app_version == other.app_version
             && self.note == other.note
             && self.client_timestamp == other.client_timestamp
+            && self.policy_id == other.policy_id
     }
 }
 
@@ -347,8 +391,13 @@ impl StatusUpdate {
                 return Err(InvalidReport("actioned requires at least one action"));
             }
             Status::Actioned => {
-                if actions.contains(&Action::Takedown) && record.content_id.is_none() {
-                    return Err(InvalidReport("takedown requires a reported content ID"));
+                if actions.contains(&Action::Takedown)
+                    && record.content_id.is_none()
+                    && record.policy_id.is_none()
+                {
+                    return Err(InvalidReport(
+                        "takedown requires a reported content ID or policy ID",
+                    ));
                 }
                 if actions.contains(&Action::Suspend) && record.creator_subject.is_none() {
                     return Err(InvalidReport("suspend requires a reported creator"));
@@ -544,6 +593,76 @@ mod tests {
             p[k] = v.clone();
             assert!(submission(p).is_err(), "{k}={v}");
         }
+    }
+
+    const POLICY: &str = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+
+    #[test]
+    fn policy_id_is_optional_and_lowercase_canonical() {
+        assert_eq!(submission(ios_payload()).unwrap().policy_id, None);
+        let mut p = ios_payload();
+        p["policyId"] = json!(POLICY);
+        assert_eq!(submission(p).unwrap().policy_id.as_deref(), Some(POLICY));
+        for bad in [
+            POLICY.to_uppercase(),
+            POLICY.replace('-', ""),
+            format!("{{{POLICY}}}"),
+            "content-1".into(),
+            String::new(),
+        ] {
+            let mut p = ios_payload();
+            p["policyId"] = json!(bad);
+            assert_eq!(submission(p).unwrap_err(), "invalid policyId", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_policy_id_can_be_the_only_target() {
+        let p = json!({
+            "id": "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+            "reasons": ["copyright"],
+            "blockUser": false,
+            "timestamp": "2026-10-02T12:00:00Z",
+            "contentId": null,
+            "blockedPublicID": null,
+            "payloadHash": null,
+            "policyId": POLICY
+        });
+        let r = ReportRecord::new(submission(p).unwrap(), "u1".into(), 1);
+        assert_eq!(r.policy_id.as_deref(), Some(POLICY));
+        assert!(!r.from_creator);
+        // A takedown on it is allowed: the policy uuid is its target.
+        let done = update(json!({"status": "actioned", "actions": ["takedown"]}))
+            .apply(&r, "m", 2)
+            .unwrap();
+        assert_eq!(done.actions, vec![Action::Takedown]);
+    }
+
+    #[test]
+    fn from_creator_compares_accounts_without_the_prefix() {
+        let acct = "550e8400-e29b-41d4-a716-446655440000";
+        for (blocked, reporter, want) in [
+            (format!("arkavo:{acct}"), acct.to_string(), true),
+            (acct.to_string(), acct.to_string(), true),
+            (acct.to_uppercase(), acct.to_string(), true),
+            ("creator-a".to_string(), acct.to_string(), false),
+            ("arkavo:".to_string(), String::new(), false),
+        ] {
+            let mut p = ios_payload();
+            p["blockedPublicID"] = json!(blocked);
+            p["policyId"] = json!(POLICY);
+            let r = ReportRecord::new(submission(p).unwrap(), reporter.clone(), 1);
+            assert_eq!(r.from_creator, want, "{blocked} {reporter}");
+        }
+    }
+
+    #[test]
+    fn an_older_record_is_not_from_a_creator() {
+        let mut v = serde_json::to_value(record()).unwrap();
+        v.as_object_mut().unwrap().remove("fromCreator");
+        let r: ReportRecord = serde_json::from_value(v).unwrap();
+        assert!(!r.from_creator);
+        assert_eq!(r.policy_id, None);
     }
 
     fn record() -> ReportRecord {

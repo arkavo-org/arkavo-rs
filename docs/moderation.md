@@ -43,8 +43,28 @@ refused.
   "payloadHash": "4f8a0c1e…64 lowercase hex…",
   "blockedPublicID": "creator-subject",
   "appVersion": "App: Arkavo 3.0 (112)",
-  "note": "optional, up to 1000 characters"
+  "note": "optional, up to 1000 characters",
+  "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b"
 }
+```
+
+Since 0.19.0 these shapes are accepted too:
+
+```json
+{"id": "…", "reasons": ["copyright"], "blockUser": false, "timestamp": "…",
+ "contentId": null, "blockedPublicID": null, "payloadHash": null,
+ "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b"}
+```
+
+The first names the recording only by its policy uuid. The second is a
+creator asking for their own recording to come down. Its `blockedPublicID`
+is the reporter's own account, and arks stores it with `fromCreator: true`:
+
+```json
+{"id": "…", "reasons": ["other"], "blockUser": false, "timestamp": "…",
+ "blockedPublicID": "arkavo:<own account uuid>",
+ "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b",
+ "note": "please take my recording down"}
 ```
 
 | Key | Rule |
@@ -57,6 +77,14 @@ refused.
 | `payloadHash` | Optional (0.13.0); `null` means absent. The recording's payload hash as its catalog entry names it: exactly 64 lowercase hex characters (BLAKE3 of the TDF). Only with `contentId`. A moderator's takedown blocks this hash on the node, which checks that the hash is `blockedPublicID`'s recording. A report without it (older viewers) gets the creator's catalog block instead. |
 | `appVersion` | Optional, up to 128 characters. |
 | `note` | Optional. It is normalised as on the device (ARK-280) and must be at most 1,000 extended grapheme clusters. A note that is empty after normalisation counts as no note. |
+| `policyId` | Optional (0.19.0); `null` means absent. The recording's TDF policy uuid as the viewer read it from the manifest, as a lowercase canonical UUID; any other form is a 400 (`invalid policyId`). It is stored as the reporter asserted it, with nothing checked against a package, and it may be the report's only target. A `takedown` action on the report takes the uuid down (see [Takedowns](#takedowns)). `contentId` is never parsed as a uuid. |
+
+arks adds `fromCreator` to the stored record (0.19.0). It is true when the
+reporter's token `sub` equals `blockedPublicID`, comparing with any `arkavo:`
+prefix removed on both sides, and a UUID compared in any case. It is
+**unverified**, since the reporter writes `blockedPublicID`. It is used only
+for sorting and filtering and triggers nothing. Records stored earlier read
+as `false`.
 
 | Response | Meaning |
 |---|---|
@@ -93,7 +121,9 @@ suspension.
 
 - `GET /moderation/v1/reports?status=received&limit=50&cursor=…` lists a status
   queue, oldest first. `limit` is at most 100. Pass `nextCursor` as `cursor` to
-  get the next page.
+  get the next page. `fromCreator=true|false` keeps only reports whose
+  (unverified) `fromCreator` matches. The filter applies after `limit`, so a
+  filtered page can be short or empty and still have a `nextCursor`.
 - `GET /moderation/v1/reports/{id}` returns the full record, including the note
   and the reporter.
 - `PATCH /moderation/v1/reports/{id}` with `{"status": "...", "actions": [...], "note": "..."}`.
@@ -102,7 +132,8 @@ Status moves `received → reviewing → actioned | dismissed`. A report can als
 from `received` straight to `actioned` or `dismissed`. `actioned` and
 `dismissed` are final (409).
 
-- `actioned` needs at least one action. `takedown` needs a reported `contentId`,
+- `actioned` needs at least one action. `takedown` needs a reported `contentId`
+  or `policyId` (with `policyId`, it also records a [takedown](#takedowns)),
   and `suspend` needs a reported creator and a `note` in the same request, of
   at most 1,024 characters, which becomes the suspension's reason (identity's
   publishing-suspension API takes no longer reason). A note left by an earlier
@@ -214,12 +245,243 @@ curl -s -X DELETE -H "Authorization: Bearer $CWT" -H 'content-type: application/
   https://platform.arkavo.net/moderation/v1/suspensions/<subject>
 ```
 
+## Takedowns
+
+A takedown stops new FairPlay keys for a recording. It is keyed on the
+recording's TDF policy uuid, which arks reads from the policy that the key
+access binds at key release. Takedowns are on when `MODERATION_INTAKE=on` and
+`MODERATION_TAKEDOWNS_TABLE` is set. With the intake on and the table unset,
+takedowns are off: there are no takedown routes and key release does not check.
+arks logs which state it is in at startup. Added in arks 0.19.0.
+
+### Record
+
+There is one DynamoDB item per policy uuid in its own table, separate from the
+reports table, because each refresh scans the whole table.
+
+| Field | Meaning |
+|---|---|
+| `policyUuid` | Partition key. Lowercase canonical UUID. |
+| `state` | `active` or `lifted`. |
+| `scope` | Always `all`: every package bound to the uuid is refused. The field is kept so that a narrower scope, such as a creator's own, can be added later without a migration. |
+| `since` | When the current (or last) takedown began, in Unix seconds. |
+| `reason` | The latest takedown's reason. |
+| `reportId` | Optional. The report that led to the latest takedown. |
+| `payloadHash` | Optional. The `payloadHash` of that report, when a report action made the latest takedown and the report had one. |
+| `reportReasons` | Optional. That report's reason codes, as the report stores them (`["copyright", "spam"]`), when a report action made the latest takedown. |
+| `history` | Append-only list of `{action: takedown\|lift, by, at, reason, reportId?, scope}`. |
+
+Rules:
+
+- **Never deleted.** A lift sets `state=lifted` and appends to `history`.
+- **Repeat takedowns.** Taking down an active uuid again is idempotent. The
+  item stays active from its first `since`, `reason`, `reportId`,
+  `payloadHash` and `reportReasons` take the new takedown's values (latest
+  wins, so a direct PUT clears `payloadHash` and `reportReasons`), and the
+  history grows. A takedown after a lift starts a new
+  `since`.
+- **Concurrent writes.** Every write is a read-modify-write guarded by the
+  item's `version` (a conditional put). A concurrent change is re-read and
+  retried up to 3 times, so no writer loses another's history entry.
+- **Size.** History is unbounded. A DynamoDB item holds at most 400 KB, which
+  is roughly 300 entries with 1,024-character reasons.
+
+### Routes
+
+These routes use the moderator session CWT, exactly as the report queue does
+(401 without a person's session, 403 without the `moderator` role).
+`:policyUuid` must be a lowercase canonical UUID; anything else is a 400.
+Reasons are normalised like notes, are required, and are at most 1,024
+characters.
+
+- `PUT /moderation/v1/takedowns/{policyUuid}` with `{"reason": "…", "reportId": "…"?}`.
+  The body accepts no other keys. Returns 200 with the item. The takedown
+  applies to this instance at once, and to other instances at their next
+  refresh. Direct takedowns and lifts publish no NATS
+  event.
+- `DELETE /moderation/v1/takedowns/{policyUuid}` with `{"reason": "…"}`.
+  Returns 200 with the lifted item. If the item is already lifted it is
+  returned unchanged. Returns 404 if the uuid was never taken down.
+- `GET /moderation/v1/takedowns?state=active|lifted` lists items, `active` by
+  default, oldest `since` first. Returns `{"takedowns": [...]}`. This route
+  scans the table, so it has no paging. A [takedown reader](#reader-the-catalog-node)
+  gets a narrower view of the active list.
+- `PATCH /moderation/v1/reports/{id}` with `takedown`, on a report that has a
+  `policyId`, also records a takedown of that uuid with the report's ID,
+  `payloadHash` (if any) and reason codes. The
+  takedown's reason is the moderator's note, cut to 1,024 characters, or
+  `report <id>` when there is no note. It is written after the action events
+  are delivered and before the report is stored as actioned. If the takedown
+  write fails, the PATCH returns 503 and the report is unchanged, so the
+  moderator can retry. If the takedown is written but the report write then
+  fails (503, or 409 when another moderator changed the report), the takedown
+  stays active and names a report that is still open. The moderator decided
+  it, and it can be lifted. The PATCH keeps its 503 or 409 and adds
+  `"takedown": "recorded"` and the `policyId`, so the moderator knows the
+  recording is down; arks logs a warning naming the report. A retry for the
+  same report finds the takedown active with that report as its latest entry
+  and leaves it unchanged, with no second history entry. A takedown from a
+  different report still appends its own entry. If takedowns are off, the `policyId` is
+  ignored and a warning is logged.
+
+A store failure on these routes returns 503. A concurrent change that is still
+racing after the retries also returns 503 ("takedown kept changing").
+
+### Reader: the catalog node
+
+`GET /moderation/v1/takedowns?state=active` (or with no `state`) also accepts
+a takedown reader. Production lists `catalog-node`.
+
+**Token.** A client-credentials service CWT for a client listed in
+`MODERATION_TAKEDOWN_READER_IDS`, whose `aud` contains
+`MEDIA_PLATFORM_AUDIENCE` (production `https://platform.arkavo.net`). This is
+the same token shape the catalog node already sends to the decision route. It
+is checked exactly as a suspension reader's: `sub` `client:<id>`, role
+`service-account`, `<id>` in `aud`, and `aud` also containing
+`MEDIA_PLATFORM_AUDIENCE`. Any other service client gets
+403 and a token minted for another server gets 401. A reader may only list
+active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
+
+```json
+{
+  "complete": true,
+  "takedowns": [
+    {
+      "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b",
+      "decidedAt": 1796515200,
+      "reportId": "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+      "payloadHash": "4f8a0c1e…64 lowercase hex…",
+      "reportReasons": ["copyright"]
+    }
+  ]
+}
+```
+
+- `policyId` is the lowercase canonical uuid. Each `policyId` appears at most
+  once, because it is the table's partition key, and the list is sorted by it.
+- `decidedAt` is the item's `since` in Unix seconds: when the current
+  takedown began.
+- `reportId`, `payloadHash` and `reportReasons` are omitted, not null, when
+  absent. A direct moderator takedown has no `payloadHash` or
+  `reportReasons`.
+- The view never carries `history`, the moderator (`by`), any account
+  subject, or the free-text `reason`. The node logs what it reads.
+- **The list is always complete.** It is served from a fresh scan of the
+  table, never from this instance's in-memory list, so a takedown or lift on
+  any instance shows at once. There is no paging: the body is the whole active
+  list, with `complete: true`.
+- **Bound: at most 20,000 items and 4 MiB** (4,194,304 bytes of serialised
+  JSON). The catalog node treats a larger answer as a failed read, so arks
+  never sends one. If the active list is over either limit, the answer is the
+  same 503 as a scan failure, never a truncated list. arks logs
+  `ERROR takedown reader list exceeds the reader bound (N items, M bytes)`.
+- **Never a partial list.** If the scan cannot finish (a store error, or more
+  than 30 seconds) the answer is 503, with no takedowns at all:
+  `{"error": "takedown store unavailable"}`. A reader must keep its previous
+  list on any non-200.
+- **Lifts are inferred from absence.** A lifted uuid is simply not in the
+  list. A reader that held it should treat it as lifted once a 200 with
+  `complete: true` no longer contains it.
+
+### Creator requests
+
+A creator who wants their own recording taken down files an ordinary report,
+for a moderator to review: `blockedPublicID` set to their own account, and
+`policyId` set to the recording's policy uuid (see
+[Report payload](#report-payload-frozen-contract)). arks marks such a report
+`fromCreator`, and moderators can list these with `?fromCreator=true`.
+`fromCreator` is **unverified**, because the reporter writes
+`blockedPublicID`. It is a sorting and filtering aid only and triggers
+nothing. A moderator decides with the usual `takedown` action.
+
+### Refresh
+
+Each arks instance keeps the active uuids in memory and swaps the whole map in
+place after each scan. Key release reads the map with no I/O.
+
+- **Startup.** arks scans the table once at startup. If that first load fails,
+  arks does not start.
+- **Background refresh.** The table is then scanned every
+  `TAKEDOWN_REFRESH_SECS` (default 30). A failed scan on any page fails the
+  whole refresh, and the last map is kept. A scan that takes longer than 30
+  seconds counts as failed, at startup too.
+- **Stale alarm.** Once the last successful load is older than
+  `TAKEDOWN_STALE_ALARM_SECS` (default 300), every failed refresh logs
+  `ERROR takedown list stale: last loaded <n>s ago, …`. This line is the
+  alarm. The next success logs `INFO takedown list recovered`. Failures before
+  the threshold log a WARN.
+- **Propagation.** A takedown or lift made on one instance applies to that
+  instance at once. Other instances pick it up within one refresh interval.
+- **Local changes during a scan.** A refresh never drops a local change. Each
+  local takedown or lift bumps a generation counter, and a refresh replaces
+  the map only if the generation is unchanged since its scan began; the check
+  and the swap happen under one lock. If a change raced the scan, the refresh
+  rescans once. If that rescan races too, the current map is kept until the
+  next refresh. Such a refresh still read the store, so it counts as a success
+  for the stale alarm.
+
+### Refusal
+
+At `POST /media/v1/key-request` the order is:
+
+1. The manifest is verified, as for any key request: the DEK is unwrapped and
+   every policy binding is checked (profile v1, v2 and the key envelope).
+2. The bound policy `uuid` is looked up in the map. It must be a hyphenated
+   UUID in either case, or the manifest is refused at step 1, and it is
+   lowercased there (see `docs/fairplay.md`).
+3. Only if it is not taken down does the request go on to the platform
+   decision.
+
+An active item refuses whatever its scope. The refusal is the usual 403
+`LicenseError::Forbidden`, with one added field:
+
+```json
+{"error": "forbidden", "message": "content removed", "reason": "content_removed"}
+```
+
+No other refusal has a `reason` field: the field is absent, not null. Shipped
+viewers therefore decode every response as before. arks logs
+`license <rid>: refused takedown policy=<uuid>` at INFO, and the NATS
+`key_request` event records `policy_denied` as for any 403.
+
+`POST /media/v1/session/start` gives the same 403 and `reason` when its
+`assetId` is a hyphenated uuid (either case, lowercased) in the active set. This is a **hint
+only**: `assetId` is the caller's own text there. Key release, on the verified
+policy uuid, is the check that enforces a takedown.
+
+### Table
+
+Production table (create once):
+
+```sh
+aws dynamodb create-table \
+    --region us-east-1 \
+    --table-name prod-moderation-takedowns \
+    --attribute-definitions AttributeName=policyUuid,AttributeType=S \
+    --key-schema AttributeName=policyUuid,KeyType=HASH \
+    --billing-mode PAY_PER_REQUEST \
+    --sse-specification Enabled=true \
+    --deletion-protection-enabled
+aws dynamodb update-continuous-backups --region us-east-1 \
+    --table-name prod-moderation-takedowns \
+    --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true
+```
+
+Each item has the attributes `policyUuid` (S), `state` (S, which the refresh
+filters on), `record` (S, the item as JSON) and `version` (N). There is no TTL.
+For DynamoDB Local, run the same `create-table` through the `ddb` alias
+above.
+
+Create the table and grant the permission (see [Credentials](#credentials))
+before you set `MODERATION_TAKEDOWNS_TABLE`. Otherwise the first load fails and
+arks does not start.
+
 ## NATS events
 
 | Subject | When | Body |
 |---|---|---|
-| `moderation.reports.received` | A new report is stored | `type`, `id`, `reasons`, `creatorSubject`, `contentId`, `payloadHash`, `receivedAt` |
-| `moderation.actions.takedown` | A report is actioned with `takedown` | `type`, `action`, `reportId`, `creatorSubject`, `account`, `contentId`, `payloadHash`, `moderator`, `reason`, `at` |
+| `moderation.reports.received` | A new report is stored | `type`, `id`, `reasons`, `creatorSubject`, `contentId`, `payloadHash`, `policyId`, `fromCreator`, `receivedAt` |
+| `moderation.actions.takedown` | A report is actioned with `takedown` | `type`, `action`, `reportId`, `creatorSubject`, `account`, `contentId`, `payloadHash`, `policyId`, `moderator`, `reason`, `at` |
 | `moderation.actions.suspend` | A report is actioned with `suspend` | same |
 | `moderation.actions.lift` | A moderator lifts a suspension | `type`, `action`, `creatorSubject`, `account`, `reportId` (the lifted suspension's, if one was stored), `moderator`, `reason`, `at` |
 
@@ -254,6 +516,9 @@ and the suspensions.
 | `expires_at` (N) | TTL (retention); written only when a report is resolved. Suspension items never expire |
 | `record` (S) | The full record as JSON: a report, or an account's current suspension and its history |
 | `version` (N) | Suspension items only: guards the read-modify-write of a suspend or lift |
+| `from_creator` (BOOL) | Reports since 0.19.0: the `fromCreator` filter. Older reports lack it and count as false |
+
+Takedowns are kept in a separate table: see [Takedowns](#table).
 
 ### Production: AWS DynamoDB
 
@@ -330,7 +595,8 @@ What DynamoDB Local does not give you:
 ### Credentials
 
 The arks host needs `dynamodb:PutItem`, `GetItem` and `Query` on the table and
-its index. A suspend writes the report and the suspension with
+its index, and `PutItem`, `GetItem` and `Scan` on the takedowns table when
+`MODERATION_TAKEDOWNS_TABLE` is set. A suspend writes the report and the suspension with
 `TransactWriteItems`, which IAM authorises as the `PutItem` of each item. arks
 never deletes anything:
 
@@ -344,6 +610,10 @@ never deletes anything:
       "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-reports",
       "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-reports/index/*"
     ]
+  }, {
+    "Effect": "Allow",
+    "Action": ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Scan"],
+    "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-takedowns"
   }]
 }
 ```
@@ -360,6 +630,7 @@ signer does: `production/start.sh` exports `AWS_PROFILE=arks-prod`,
 MODERATION_INTAKE=on                              # off (default) | on
 MODERATION_REPORTS_TABLE=prod-moderation-reports  # required when on
 MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may read suspensions; empty = none
+MODERATION_TAKEDOWN_READER_IDS=catalog-node       # service clients that may list active takedowns; empty = none
 MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also required in a suspension reader token's aud
 MODERATION_STATUS_INDEX=status-received_at-index  # default shown
 MODERATION_EXPECTED_AUD=arkavo                    # default shown
@@ -371,6 +642,9 @@ MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
 MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 # development only: DynamoDB Local instead of AWS; unset in production
+MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns # set: takedowns on (key release checks); unset: off
+TAKEDOWN_REFRESH_SECS=30                          # at least 1; scan interval
+TAKEDOWN_STALE_ALARM_SECS=300                     # at least 1; a failed refresh past this logs ERROR "takedown list stale"
 ```
 
 ## Privacy
@@ -380,6 +654,8 @@ Each stored report holds:
 - the reporter's account ID;
 - the reported creator and recording;
 - the reasons and the optional note;
+- the policy uuid the reporter gave, and whether the reporter named their own
+  account as the creator (`fromCreator`);
 - whether the reporter blocked the creator;
 - the app version and the two timestamps.
 

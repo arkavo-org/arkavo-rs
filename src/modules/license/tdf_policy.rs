@@ -341,14 +341,31 @@ pub(super) fn verify_policy_binding(
         .map_err(|_| LicenseError::Forbidden("policy binding mismatch"))
 }
 
-/// The policy uuid and its data attribute FQNs: at least one, all well formed.
+/// A hyphenated UUID in either case: exactly 36 bytes, hyphens at offsets 8,
+/// 13, 18 and 23, ASCII hex everywhere else. Its lowercase form, or `None`.
+/// Simple (32-hex), braced and `urn:uuid:` spellings, whitespace and the empty
+/// string are not one.
+pub fn hyphenated_uuid(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let ok = b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    ok.then(|| s.to_ascii_lowercase())
+}
+
+/// The policy uuid, lowercased, and its data attribute FQNs: at least one,
+/// all well formed. The uuid must be a hyphenated UUID (either case), so every
+/// later use (takedowns, session and SPC asset ids, the PDP, logs) sees one
+/// lowercase form.
 pub(super) fn policy_subject(policy: &Value) -> Result<(String, Vec<String>), LicenseError> {
-    let policy_uuid = policy
+    let raw = policy
         .get("uuid")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or(LicenseError::Forbidden("policy has no uuid"))?
-        .to_string();
+        .ok_or(LicenseError::Forbidden("policy has no uuid"))?;
+    let policy_uuid =
+        hyphenated_uuid(raw).ok_or(LicenseError::Forbidden("policy uuid is not a uuid"))?;
     let fqns: Vec<String> = policy
         .pointer("/body/dataAttributes")
         .and_then(Value::as_array)
@@ -539,6 +556,62 @@ mod tests {
         m["encryptionInformation"]["policy"] = json!(b64);
         set_binding(&mut m, &hash);
         m
+    }
+
+    const FQN: &str = "https://patreon.arkavo.com/attr/campaign/value/1";
+
+    fn with_uuid(uuid: &str) -> Value {
+        rebind(
+            &json!({"uuid": uuid, "body": {"dataAttributes": [{"attribute": FQN}], "dissem": []}})
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn the_policy_uuid_is_a_hyphenated_uuid_in_either_case() {
+        let lower = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+        for accepted in [
+            lower.to_string(),
+            lower.to_uppercase(),
+            "3F1c9E2a-7b4D-4e8f-9A21-5c6d7e8f9a0B".into(),
+        ] {
+            let p = check(&with_uuid(&accepted)).unwrap();
+            assert_eq!(p.policy_uuid, lower, "{accepted}");
+        }
+        for refused in [
+            lower.replace('-', ""),
+            format!("{{{lower}}}"),
+            format!("urn:uuid:{lower}"),
+            format!(" {lower}"),
+            format!("{lower} "),
+            format!("{}g", &lower[..35]),
+            // 36 bytes, hyphens one place off.
+            "3f1c9e2a7-b4d-4e8f-9a21-5c6d7e8f9a0b".into(),
+            "3f1c9e2a-7b4d-4e8f-9a215-c6d7e8f9a0b".into(),
+            // 36 bytes with a multi-byte character.
+            format!("{}é", &lower[..34]),
+            String::new(),
+        ] {
+            assert_eq!(
+                check(&with_uuid(&refused)).err(),
+                Some(LicenseError::Forbidden("policy uuid is not a uuid")),
+                "{refused:?}"
+            );
+        }
+        // A missing uuid keeps its own reason.
+        let no_uuid =
+            rebind(&json!({"body": {"dataAttributes": [{"attribute": FQN}]}}).to_string());
+        assert_eq!(
+            check(&no_uuid).err(),
+            Some(LicenseError::Forbidden("policy has no uuid"))
+        );
+        let not_a_string = rebind(
+            &json!({"uuid": 7, "body": {"dataAttributes": [{"attribute": FQN}]}}).to_string(),
+        );
+        assert!(matches!(
+            check(&not_a_string),
+            Err(LicenseError::Forbidden(_))
+        ));
     }
 
     #[test]

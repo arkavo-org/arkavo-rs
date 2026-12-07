@@ -248,6 +248,16 @@ is ignored.
 
 Both profiles: the policy needs a uuid and at least one `dataAttributes` entry, and neither the
 manifest nor the decoded policy may repeat a JSON key (refused before the profile is chosen).
+
+**The policy uuid** (every profile, including the key envelope) must be a hyphenated UUID in
+either case: exactly 36 bytes, hyphens at offsets 8, 13, 18 and 23, ASCII hex everywhere else.
+A 32-hex, braced or `urn:uuid:` uuid, whitespace or an empty value is refused with the generic
+403 (logged reason "policy uuid is not a uuid"). The service lowercases it at once, so the
+takedown lookup, the SDK `asset-id`, the PDP `ephemeralId`, logs and NATS all see the lowercase
+form. The uuid part of the comparisons with what the client sent ignores case: the session and
+request `assetId` (key envelope and v2), and the SPC asset id (`<policy uuid>` or
+`<policy uuid>/<id>`). A client that copies an uppercase uuid from its manifest still matches,
+and the `/<id>` part is still compared exactly. Producers should write lowercase.
 `encryptionInformation.method.iv` must be the recording's 16-byte content IV in base64. In
 profile v1 a missing or malformed IV is a broken package and gets 400 `invalid_request`, not 403;
 in profile v2 it is the generic 403 "manifest refused". The CKC carries it.

@@ -34,12 +34,15 @@ pub trait ReportStore: Send + Sync {
     async fn get(&self, id: &str) -> Result<Option<ReportRecord>, StoreError>;
     /// Replace the record only while its stored status is still `expected`.
     async fn update(&self, record: &ReportRecord, expected: Status) -> Result<(), StoreError>;
-    /// Reports with `status`, oldest first.
+    /// Reports with `status`, oldest first; with `from_creator`, only those
+    /// whose `fromCreator` matches. A filtered page may hold fewer than
+    /// `limit` reports, or none, and still have a next cursor.
     async fn list(
         &self,
         status: Status,
         limit: usize,
         after: Option<Cursor>,
+        from_creator: Option<bool>,
     ) -> Result<(Vec<ReportRecord>, Option<Cursor>), StoreError>;
 }
 
@@ -416,6 +419,10 @@ fn report_item(record: &ReportRecord) -> Result<HashMap<String, AttributeValue>,
             AttributeValue::N(record.received_at.to_string()),
         ),
         ("record".to_string(), AttributeValue::S(json)),
+        (
+            "from_creator".to_string(),
+            AttributeValue::Bool(record.from_creator),
+        ),
     ]);
     if let Some(t) = record.expires_at {
         item.insert("expires_at".to_string(), AttributeValue::N(t.to_string()));
@@ -506,6 +513,7 @@ impl ReportStore for DynamoReportStore {
         status: Status,
         limit: usize,
         after: Option<Cursor>,
+        from_creator: Option<bool>,
     ) -> Result<(Vec<ReportRecord>, Option<Cursor>), StoreError> {
         let start = after.map(|c| {
             HashMap::from([
@@ -520,7 +528,7 @@ impl ReportStore for DynamoReportStore {
                 ),
             ])
         });
-        let out = self
+        let mut query = self
             .client
             .query()
             .table_name(&self.table)
@@ -530,7 +538,18 @@ impl ReportStore for DynamoReportStore {
             .expression_attribute_values(":s", AttributeValue::S(status.as_str().into()))
             .scan_index_forward(true)
             .limit(i32::try_from(limit).unwrap_or(i32::MAX))
-            .set_exclusive_start_key(start)
+            .set_exclusive_start_key(start);
+        // Reports stored before 0.19.0 have no `from_creator`: they are not.
+        query = match from_creator {
+            None => query,
+            Some(true) => query
+                .filter_expression("from_creator = :fc")
+                .expression_attribute_values(":fc", AttributeValue::Bool(true)),
+            Some(false) => query
+                .filter_expression("attribute_not_exists(from_creator) OR from_creator = :fc")
+                .expression_attribute_values(":fc", AttributeValue::Bool(false)),
+        };
+        let out = query
             .send()
             .await
             .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
@@ -539,14 +558,14 @@ impl ReportStore for DynamoReportStore {
             .iter()
             .map(Self::record)
             .collect::<Result<Vec<_>, _>>()?;
-        let next = if out.last_evaluated_key().is_some() {
-            records.last().map(|r| Cursor {
-                id: r.id.clone(),
-                received_at: r.received_at,
+        // The position is DynamoDB's last evaluated key, not the last report
+        // returned: under a filter the page may end on a report it dropped.
+        let next = out.last_evaluated_key().and_then(|k| {
+            Some(Cursor {
+                id: k.get("report_id")?.as_s().ok()?.clone(),
+                received_at: k.get("received_at")?.as_n().ok()?.parse().ok()?,
             })
-        } else {
-            None
-        };
+        });
         Ok((records, next))
     }
 }
@@ -656,6 +675,11 @@ pub mod memory {
     pub struct MemoryReportStore {
         pub records: Mutex<HashMap<String, ReportRecord>>,
         pub fail: Mutex<bool>,
+        /// Fail only `update`, as a write that loses a race or an outage
+        /// after the report was read.
+        pub fail_update: Mutex<bool>,
+        /// Every update loses to a concurrent change (409).
+        pub conflict_update: Mutex<bool>,
     }
 
     impl MemoryReportStore {
@@ -687,6 +711,12 @@ pub mod memory {
 
         async fn update(&self, record: &ReportRecord, expected: Status) -> Result<(), StoreError> {
             self.check()?;
+            if *self.fail_update.lock().unwrap() {
+                return Err(StoreError::Unavailable("down".into()));
+            }
+            if *self.conflict_update.lock().unwrap() {
+                return Err(StoreError::StatusChanged);
+            }
             let mut m = self.records.lock().unwrap();
             match m.get(&record.id) {
                 Some(cur) if cur.status == expected => {
@@ -702,6 +732,7 @@ pub mod memory {
             status: Status,
             limit: usize,
             after: Option<Cursor>,
+            from_creator: Option<bool>,
         ) -> Result<(Vec<ReportRecord>, Option<Cursor>), StoreError> {
             self.check()?;
             let mut all: Vec<_> = self
@@ -710,6 +741,7 @@ pub mod memory {
                 .unwrap()
                 .values()
                 .filter(|r| r.status == status)
+                .filter(|r| from_creator.is_none_or(|f| r.from_creator == f))
                 .cloned()
                 .collect();
             all.sort_by(|a, b| (a.received_at, &a.id).cmp(&(b.received_at, &b.id)));
@@ -776,6 +808,7 @@ mod dynamodb_local {
                 creator_subject: Some("creator-a".into()),
                 app_version: None,
                 note: Some("look".into()),
+                policy_id: None,
             },
             "reporter".into(),
             received_at,
@@ -844,13 +877,33 @@ mod dynamodb_local {
             ids.push(r.id.clone());
             store.insert(&r).await.unwrap();
         }
-        let (page1, next) = store.list(Status::Received, 2, None).await.unwrap();
+        let (page1, next) = store.list(Status::Received, 2, None, None).await.unwrap();
         assert_eq!(
             page1.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
             ids[..2]
         );
-        let (page2, _) = store.list(Status::Received, 2, next).await.unwrap();
+        let (page2, _) = store.list(Status::Received, 2, next, None).await.unwrap();
         assert_eq!(page2[0].id, ids[2]);
+        // Filtered by fromCreator: none of these are; older items lack the
+        // attribute and count as not.
+        let (mine, _) = store
+            .list(Status::Received, 10, None, Some(true))
+            .await
+            .unwrap();
+        assert!(mine.is_empty());
+        let mut own = report(400);
+        own.from_creator = true;
+        store.insert(&own).await.unwrap();
+        let (mine, _) = store
+            .list(Status::Received, 10, None, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(mine, vec![own.clone()]);
+        let (others, _) = store
+            .list(Status::Received, 10, None, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(others.len(), 3);
 
         // Conditional update: only from the expected status. Resolution sets the TTL.
         let mut resolved = first.clone();
@@ -872,7 +925,7 @@ mod dynamodb_local {
             raw.item().unwrap()["expires_at"],
             AttributeValue::N("1000".into())
         );
-        let (dismissed, _) = store.list(Status::Dismissed, 10, None).await.unwrap();
+        let (dismissed, _) = store.list(Status::Dismissed, 10, None, None).await.unwrap();
         assert_eq!(dismissed.len(), 1);
 
         client
@@ -973,7 +1026,10 @@ mod dynamodb_local {
         );
         assert_eq!(store.get("creator-a").await.unwrap(), Some(first.clone()));
         // The suspension item stays out of the moderators' queues.
-        let (queue, _) = reports.list(Status::Actioned, 10, None).await.unwrap();
+        let (queue, _) = reports
+            .list(Status::Actioned, 10, None, None)
+            .await
+            .unwrap();
         assert_eq!(queue.len(), 2);
 
         let lift = Lift {
