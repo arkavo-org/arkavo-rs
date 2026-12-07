@@ -19,7 +19,7 @@
 //! the rule. The platform verifies the same `Authorization` header (issuer,
 //! signature, audience, expiry) and its role policy allows persons
 //! `GetDecision` only, so a forged token gets nothing a real one would not.
-//! That keeps this check to a CBOR decode and a JSON walk (about 0.02 ms),
+//! That keeps this check to a CBOR decode and a JSON walk (about 3 µs measured),
 //! with no network call and no second signature check. There is no rate
 //! limit: the caps bound what one request can cost.
 
