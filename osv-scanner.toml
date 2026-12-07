@@ -20,7 +20,8 @@
 #     most 7 days after detection. Past that, only a named exception approved by the
 #     owner for that advisory is accepted, written into the reason as
 #     "Exception <short-name> approved YYYY-MM-DD: <issue comment URL>" and ending at
-#     most 30 days after that approval. The gate checks each Unrated waiver against a
+#     most 30 days after that approval. The earliest approval date committed for a
+#     decision link governs; only a new decision, with its own link, extends it. The gate checks each Unrated waiver against a
 #     scan without waivers and fails once its advisory is rated; rewrite the waiver
 #     under that rating's rule.
 #

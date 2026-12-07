@@ -48,13 +48,13 @@ def days(n):
 
 
 class GateTest(unittest.TestCase):
-    def lint(self, config, history=None):
+    def lint(self, config, history=None, approvals=None):
         with tempfile.TemporaryDirectory() as d:
             cp = os.path.join(d, "osv-scanner.toml")
             with open(cp, "w") as fh:
                 fh.write(config)
             with contextlib.redirect_stdout(io.StringIO()):
-                return osv_gate.lint_waivers(cp, 30, history)
+                return osv_gate.lint_waivers(cp, 30, history, approvals)
 
     def run_gate(self, data, config="", unwaived=None):
         with tempfile.TemporaryDirectory() as d:
@@ -161,6 +161,21 @@ class GateTest(unittest.TestCase):
     def test_named_exception_past_7_days_passes(self):
         config = waiver("RUSTSEC-0000-0002", days(20), days(-10), exception=("dalek-avx512", days(-1)))
         self.assertEqual(self.lint(config), [])
+
+    def test_exception_cannot_be_renewed_by_a_later_approval_date(self):
+        old = waiver("RUSTSEC-0000-0002", days(1), days(-40), exception=("x", days(-29)))
+        new = waiver("RUSTSEC-0000-0002", days(20), days(-40), exception=("x", days(-1)))
+        approvals = osv_gate.earliest_approvals([old])
+        problems = self.lint(new, approvals=approvals)
+        self.assertTrue(any("recorded as approved" in p for p in problems), problems)
+        self.assertTrue(any("30 days after the exception's approval" in p for p in problems), problems)
+
+    def test_a_new_decision_link_may_extend_an_exception(self):
+        old = waiver("RUSTSEC-0000-0002", days(1), days(-40), exception=("x", days(-29)))
+        new = waiver("RUSTSEC-0000-0002", days(20), days(-40), exception=("x", days(-1)))
+        new = new.replace("issuecomment-123", "issuecomment-456")
+        approvals = osv_gate.earliest_approvals([old])
+        self.assertEqual(self.lint(new, approvals=approvals), [])
 
     def test_exception_ends_at_most_30_days_after_approval(self):
         config = waiver("RUSTSEC-0000-0002", days(30), days(-10), exception=("dalek-avx512", days(-1)))

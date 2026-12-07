@@ -18,8 +18,9 @@ Policy (C2PA Generator Product Security Requirements, O.3/O.4 Level 1):
     7 days after detection and cannot be renewed; past that only a named exception
     ("Exception <short-name> approved YYYY-MM-DD: <issue comment URL>", the owner's
     approval per advisory) is accepted, ending at most 30 days after its approval.
-    With --history the earliest detection date ever committed for an id governs, so
-    a later date does not renew a waiver.
+    With --history the earliest detection date ever committed for an id governs, and
+    the earliest approval date committed for each decision link, so a later date
+    renews nothing; an exception is extended only by a new decision (a new link).
 
 Exit status: 0 pass, 1 gate failed, 2 bad input (missing results, nothing scanned,
 or a waiver that breaks policy).
@@ -132,11 +133,13 @@ def load_waivers(config_path):
         return tomllib.load(fh)
 
 
-def detections_in_history(config_path):
-    """Earliest "Detected" date per advisory id in every committed version of the file.
+def history_texts(config_path):
+    """Every committed version of the waiver file. Needs the full history
+    (checkout fetch-depth 0).
 
-    A waiver cannot be renewed by writing a later detection date: the earliest date ever
-    committed for the id governs. Needs the full history (checkout fetch-depth 0).
+    A waiver cannot be renewed by writing a later date: the earliest detection date
+    ever committed for an id governs, and so does the earliest approval date ever
+    committed for an exception's decision link.
     """
     try:
         revs = subprocess.run(
@@ -152,7 +155,7 @@ def detections_in_history(config_path):
         )
         if shown.returncode == 0:
             texts.append(shown.stdout)
-    return earliest_detections(texts)
+    return texts
 
 
 def earliest_detections(texts):
@@ -175,13 +178,39 @@ def earliest_detections(texts):
     return earliest
 
 
-def lint_waivers(config_path, max_days, history=None):
+def earliest_approvals(texts):
+    """Earliest approval date per (advisory id, decision link) in committed versions."""
+    earliest = {}
+    for text in texts:
+        try:
+            config = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        for entry in config.get("IgnoredVulns", []):
+            reason = str(entry.get("reason", ""))
+            m = EXCEPTION_RE.search(reason) if reason.startswith("Unrated.") else None
+            vid = entry.get("id")
+            if not (vid and m):
+                continue
+            try:
+                d = dt.date.fromisoformat(m.group(2))
+            except ValueError:
+                continue
+            key = (vid, m.group(3))
+            earliest[key] = min(d, earliest.get(key, d))
+    return earliest
+
+
+def lint_waivers(config_path, max_days, history=None, approvals=None):
     """Return a list of policy violations in the waiver file.
 
-    `history` maps advisory id to the earliest detection date committed before.
+    `history` maps advisory id to the earliest detection date committed before;
+    `approvals` maps (id, decision link) to the earliest approval date committed before.
+    An exception is extended only by a new decision (a new link), never by a new date.
     """
     config = load_waivers(config_path)
     history = history or {}
+    approvals = approvals or {}
     problems = []
     today = dt.date.today()
     # A [[PackageOverrides]] entry that ignores a package or its vulnerabilities has no
@@ -233,6 +262,13 @@ def lint_waivers(config_path, max_days, history=None):
         if kind == "exception":
             m = EXCEPTION_RE.search(reason)
             approved = dt.date.fromisoformat(m.group(2))
+            earlier = approvals.get((vid, m.group(3)), approved)
+            if earlier < approved:
+                problems.append(
+                    f"{vid}: this decision was recorded as approved {earlier}; keep that date "
+                    "(an exception is extended only by a new decision with its own link)"
+                )
+                approved = earlier
             if approved > today:
                 problems.append(f"{vid}: exception approval date {approved} is in the future")
             if approved < first:
@@ -298,14 +334,16 @@ def main():
     )
     args = parser.parse_args()
 
-    history = {}
+    history, approvals = {}, {}
     if args.history:
         try:
-            history = detections_in_history(args.config)
+            texts = history_texts(args.config)
+            history = earliest_detections(texts)
+            approvals = earliest_approvals(texts)
         except RuntimeError as e:
             print(f"::error file={args.config}::{e}")
             return 2
-    problems = lint_waivers(args.config, args.max_waiver_days, history)
+    problems = lint_waivers(args.config, args.max_waiver_days, history, approvals)
     if args.unwaived and not problems:
         problems = check_unrated_waivers(args.config, args.unwaived)
     for problem in problems:
