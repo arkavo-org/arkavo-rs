@@ -561,15 +561,37 @@ pub fn check_collection(
         .and_then(Value::as_str)
         .unwrap_or("sha256")
         .to_ascii_lowercase();
-    let signed: std::collections::BTreeMap<String, Option<Vec<u8>>> = assertion
-        .get("uris")
-        .and_then(Value::as_object)
-        .map(|uris| {
-            uris.iter()
-                .map(|(uri, data)| (uri.clone(), data.get("hash").and_then(crjson_bytes)))
-                .collect()
-        })
-        .unwrap_or_default();
+    // `uris` as the manifest carries it: an array of {uri, hash, size, ...}
+    // (c2pa-rs 0.92 and the specification) or a map from uri to {hash, ...}
+    // (manifests signed with c2pa-rs 0.91 and earlier).
+    let mut signed: std::collections::BTreeMap<String, Option<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    let listed: Vec<(Option<&str>, &Value)> = match assertion.get("uris") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|d| (d.get("uri").and_then(Value::as_str), d))
+            .collect(),
+        Some(Value::Object(map)) => map.iter().map(|(uri, d)| (Some(uri.as_str()), d)).collect(),
+        _ => Vec::new(),
+    };
+    for (uri, data) in listed {
+        let Some(uri) = uri else {
+            failures.push(fail(
+                COLLECTION_HASH_MISMATCH,
+                "Collection hash: an entry has no uri".into(),
+            ));
+            continue;
+        };
+        if signed
+            .insert(uri.to_string(), data.get("hash").and_then(crjson_bytes))
+            .is_some()
+        {
+            failures.push(fail(
+                COLLECTION_HASH_MISMATCH,
+                format!("Collection hash: {} is listed more than once", uri),
+            ));
+        }
+    }
 
     for (uri, hash, req_alg) in entries {
         if *req_alg != alg {
