@@ -565,6 +565,7 @@ export MEDIA_METRICS_SUBJECT=media.metrics
 
 - Private keys (KAS, TLS) must never be committed to version control
 - `OAUTH_PUBLIC_KEY_PATH` only controls signature validation on the local `POST /kas/v2/rewrap` (mounted when `KAS_PROXY_MODE` is off or connect); when unset, that route skips signature validation. Set it in production.
+- `/ws` requires an identity session CWT in `X-Auth-Token` on the upgrade (both audiences, person subject; no passkey session needed); a missing, invalid, expired or wrong-audience token (registration, device or purpose) is 401; a verified token that is not a person's (service or agent) is 403.
 - The legacy `/ws` JWT path is controlled by `JWT_VALIDATION_DISABLED` (default true, i.e. validation off) and `JWT_PUBLIC_KEY_PATH`; set `JWT_VALIDATION_DISABLED=false` and a key path in production.
 - `/media/v1` is always verified: passkey CWTs are checked against the COSE keys at `{OIDC_ISSUER}/.well-known/cose-keys`.
 - Self-signed certificates are for development only
