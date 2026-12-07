@@ -3355,16 +3355,17 @@ mod ws_session_token_tests {
 
     /// A session CWT as identity mints one: a one-hour lifetime ending at `exp`.
     fn session(exp: i64, aud: &[&str], kid: &[u8]) -> String {
+        session_for("arkavo:9b1d3c5e-0000-4000-8000-000000000001", exp, aud, kid)
+    }
+
+    fn session_for(sub: &str, exp: i64, aud: &[&str], kid: &[u8]) -> String {
         let (sk, _) = keypair();
         mint_map(
             &sk,
             kid,
             vec![
                 (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
-                (
-                    Cbor::Integer(2.into()),
-                    Cbor::Text("arkavo:9b1d3c5e-0000-4000-8000-000000000001".into()),
-                ),
+                (Cbor::Integer(2.into()), Cbor::Text(sub.into())),
                 (
                     Cbor::Integer(3.into()),
                     Cbor::Array(aud.iter().map(|a| Cbor::Text((*a).into())).collect()),
@@ -3422,7 +3423,20 @@ mod ws_session_token_tests {
     async fn a_device_or_agent_token_is_refused() {
         let now = chrono::Utc::now().timestamp();
         let device = session(now + 1800, &["arkavo:devicecheck"], KID);
-        assert!(status(Some(&device)).await.is_some());
+        assert_eq!(status(Some(&device)).await, Some(StatusCode::UNAUTHORIZED));
+    }
+
+    /// A verified token for both audiences that is not a person's is 403.
+    #[tokio::test]
+    async fn a_valid_service_token_is_403() {
+        let now = chrono::Utc::now().timestamp();
+        let svc = session_for(
+            "client:catalog-node",
+            now + 1800,
+            &["arkavo", PLATFORM],
+            KID,
+        );
+        assert_eq!(status(Some(&svc)).await, Some(StatusCode::FORBIDDEN));
     }
 
     /// arkavo-rs#71: a token 4.65 days past `exp` was accepted
