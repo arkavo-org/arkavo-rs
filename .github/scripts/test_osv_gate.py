@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
 
@@ -176,6 +177,30 @@ class GateTest(unittest.TestCase):
         new = new.replace("issuecomment-123", "issuecomment-456")
         approvals = osv_gate.earliest_approvals([old])
         self.assertEqual(self.lint(new, approvals=approvals), [])
+
+    def test_history_refuses_a_shallow_clone(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            src = os.path.join(d, "src")
+            os.mkdir(src)
+            run("init", "-q", src)
+            for i in range(2):
+                with open(os.path.join(src, "osv-scanner.toml"), "w") as fh:
+                    fh.write(f"# {i}\n")
+                run("-C", src, "add", "osv-scanner.toml")
+                run("-C", src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", str(i))
+            clone = os.path.join(d, "clone")
+            run("clone", "-q", "--depth", "1", "file://" + src, clone)
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    osv_gate.history_texts("osv-scanner.toml")
+                self.assertIn("shallow", str(ctx.exception))
+                os.chdir(src)
+                self.assertEqual(len(osv_gate.history_texts("osv-scanner.toml")), 2)
+            finally:
+                os.chdir(cwd)
 
     def test_exception_ends_at_most_30_days_after_approval(self):
         config = waiver("RUSTSEC-0000-0002", days(30), days(-10), exception=("dalek-avx512", days(-1)))

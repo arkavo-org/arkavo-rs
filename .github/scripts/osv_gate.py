@@ -142,6 +142,19 @@ def history_texts(config_path):
     committed for an exception's decision link.
     """
     try:
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise RuntimeError(f"cannot read the history of {config_path}: {e}")
+    if shallow != "false":
+        # A truncated history would hide earlier dates and let a waiver be renewed.
+        raise RuntimeError(
+            f"cannot read the history of {config_path}: the clone is shallow "
+            "(check out with fetch-depth: 0)"
+        )
+    try:
         revs = subprocess.run(
             ["git", "log", "--format=%H", "--", config_path],
             capture_output=True, text=True, check=True,
