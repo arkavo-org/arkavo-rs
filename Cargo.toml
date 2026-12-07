@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 rust-version = "1.96"
 
@@ -43,7 +43,6 @@ crypto-profile-awslc4 = "0.10.2"
 aws-lc-rs = "1.19"
 env_logger = "0.11.5"
 log = "0.4.22"
-ink = "5.0.0"
 jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
 # Default features minus "nkeys" (arks does not use NKey auth; nkeys 0.4 pulls
 # curve25519-dalek 4).

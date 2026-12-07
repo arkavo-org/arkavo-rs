@@ -1,6 +1,3 @@
-// clippy 1.99 flags `clone_on_copy` inside the `#[ink::contract]` expansion
-// (`AccountId` became `Copy`); the code is macro-generated, not ours.
-#[allow(clippy::clone_on_copy)]
 mod contracts;
 mod schemas;
 
@@ -20,10 +17,8 @@ use modules::{
 };
 use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
-use crate::contracts::content_rating::content_rating::{
-    AgeLevel, ContentRating, Rating, RatingLevel,
-};
-use crate::contracts::geo_fence_contract::geo_fence_contract::Geofence3D;
+use crate::contracts::content_rating::{AgeLevel, ContentRating, Rating, RatingLevel};
+use crate::contracts::geo_fence_contract::Geofence3D;
 use crate::contracts::{contract_simple_abac, geo_fence_contract};
 use crate::schemas::event_generated::arkavo::{Event, EventData};
 use crate::schemas::metadata_generated::arkavo;
@@ -2115,7 +2110,7 @@ async fn handle_rewrap(
                 .contains("5H6sLwXKBv3cdm5VVRxrvA8p5cux2Rrni5CQ4GRyYKo4b9B4")
             {
                 info!("Processing geofence contract");
-                let _contract = geo_fence_contract::geo_fence_contract::GeoFenceContract::new();
+                let _contract = geo_fence_contract::GeoFenceContract::new();
 
                 // Parse geofence bounds from policy body
                 // Expected format: 6 f64 values (48 bytes total)
@@ -2171,7 +2166,7 @@ async fn handle_rewrap(
                 // Future implementation once Claims struct has location fields:
                 // let coordinate = match connection_state.claims_lock.read() {
                 //     Ok(read_lock) => match read_lock.clone() {
-                //         Some(claims) => geo_fence_contract::geo_fence_contract::Coordinate3D {
+                //         Some(claims) => geo_fence_contract::Coordinate3D {
                 //             latitude: claims.latitude,
                 //             longitude: claims.longitude,
                 //             altitude: claims.altitude,
