@@ -21,15 +21,15 @@ export RUSTFLAGS="-C target-cpu=native"
 cargo build --release --bin arks
 
 # Release build, staged with everything it needs to start (FairPlay, C2PA, HTTP/3 by default)
-scripts/stage-arks.sh                         # stages into production/
+scripts/stage-arks.sh --output production      # stages into production/ (live)
 scripts/stage-arks.sh --output /path/staging  # stages elsewhere; production/ untouched
-scripts/stage-arks.sh --no-fairplay
+scripts/stage-arks.sh --output /path/staging --no-fairplay
 
 # Release build with HTTP/3 (QUIC) support
 cargo build --release --bin arks --features http3
 ```
 
-**Staging script:** `scripts/stage-arks.sh` is the only place the post-build steps live (rpaths, the AWS-LC FIPS library beside the binary on macOS, a static load check). `target/release/arks` alone does not start on macOS. Validate, hash and deploy the staged file, never `target/release/arks`, and never validate with `DYLD_LIBRARY_PATH` set. Options: `--output DIR`, `--no-fairplay`, `--no-c2pa`, `--no-http3`, `--skip-build`. Deploy steps: `docs/deploy.md`.
+**Staging script:** `scripts/stage-arks.sh` is the only place the post-build steps live (rpaths, the AWS-LC FIPS library beside the binary on macOS, a static load check). `target/release/arks` alone does not start on macOS. Validate, hash and deploy the staged file, never `target/release/arks`, and never validate with `DYLD_LIBRARY_PATH` set. Options: `--output DIR` (required), `--no-fairplay`, `--no-c2pa`, `--no-http3`, `--skip-build`. Deploy steps: `docs/deploy.md`.
 
 ### Testing
 ```bash

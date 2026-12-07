@@ -1,19 +1,20 @@
 #!/bin/bash
 #
 # Build the arks release binary and stage it, with everything it needs to
-# start, in an output directory (default: production/).
+# start, in an output directory. --output is required: staging into a live
+# directory is a deliberate choice, never a default.
 #
 # This script is the only place the post-build steps live. A binary that has
 # not been through them does not start on macOS (the AWS-LC FIPS library is a
 # shared library found through an rpath). Validate and hash the staged file,
 # never target/release/arks. See docs/deploy.md.
 #
-# Usage: scripts/stage-arks.sh [--output DIR] [--no-fairplay] [--no-c2pa] [--no-http3] [--skip-build]
+# Usage: scripts/stage-arks.sh --output DIR [--no-fairplay] [--no-c2pa] [--no-http3] [--skip-build]
 
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUTPUT="$PROJECT_DIR/production"
+OUTPUT=""
 FAIRPLAY=true
 C2PA=true
 HTTP3=true
@@ -32,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+[[ -n "$OUTPUT" ]] || { echo "--output DIR is required" >&2; exit 2; }
 mkdir -p "$OUTPUT"
 OUTPUT="$(cd "$OUTPUT" && pwd)"
 OS="$(uname -s)"
@@ -67,6 +69,9 @@ BUILT="$PROJECT_DIR/target/release/arks"
 # Stage under a temporary name, fix it up, then rename into place. A running
 # arks keeps its old file until it restarts; nothing is overwritten in place.
 STAGED="$OUTPUT/.arks.new"
+STAGED_LIB=""
+# On any failure, remove the temporary files; the live ones are untouched.
+trap 'rm -f "$STAGED" ${STAGED_LIB:+"$STAGED_LIB"}' EXIT
 cp "$BUILT" "$STAGED"
 
 if [[ "$OS" == "Darwin" ]]; then
@@ -76,8 +81,10 @@ if [[ "$OS" == "Darwin" ]]; then
     FIPS_LIB="$(otool -L "$STAGED" | grep -o 'libaws_lc_fips_[0-9_]*_crypto\.dylib' | head -1 || true)"
     if [[ -n "$FIPS_LIB" ]]; then
         FIPS_SRC="$(ls -t "$PROJECT_DIR"/target/release/build/aws-lc-fips-sys-*/out/build/artifacts/"$FIPS_LIB" | head -1)"
-        cp "$FIPS_SRC" "$OUTPUT/.$FIPS_LIB.new"
-        mv -f "$OUTPUT/.$FIPS_LIB.new" "$OUTPUT/$FIPS_LIB"
+        # Staged beside the binary under a temporary name; both are renamed
+        # into place only after every check passes.
+        STAGED_LIB="$OUTPUT/.$FIPS_LIB.new"
+        cp "$FIPS_SRC" "$STAGED_LIB"
         install_name_tool -add_rpath @executable_path "$STAGED"
 
         # Check that the staged binary will load: the rpath is there, the
@@ -86,17 +93,21 @@ if [[ "$OS" == "Darwin" ]]; then
         # binary is not started.
         otool -l "$STAGED" | grep -A2 LC_RPATH | grep -q "path @executable_path " \
             || { echo "staged arks lacks the @executable_path rpath" >&2; exit 1; }
-        [[ "$(otool -D "$OUTPUT/$FIPS_LIB" | tail -1)" == "@rpath/$FIPS_LIB" ]] \
+        [[ "$(otool -D "$STAGED_LIB" | tail -1)" == "@rpath/$FIPS_LIB" ]] \
             || { echo "$FIPS_LIB has an unexpected install name" >&2; exit 1; }
         MISSING="$(comm -23 \
             <(nm -u "$STAGED" | grep -i aws_lc | sort -u) \
-            <(nm -gU "$OUTPUT/$FIPS_LIB" | awk '{print $3}' | sort -u) | wc -l | tr -d ' ')"
+            <(nm -gU "$STAGED_LIB" | awk '{print $3}' | sort -u) | wc -l | tr -d ' ')"
         [[ "$MISSING" == "0" ]] \
             || { echo "$MISSING aws-lc symbols are not exported by $FIPS_LIB" >&2; exit 1; }
     fi
     codesign -v "$STAGED" || { echo "staged arks fails signature verification" >&2; exit 1; }
 fi
 
+# Every check passed: rename the library first, then the binary that needs it.
+if [[ -n "${STAGED_LIB:-}" ]]; then
+    mv -f "$STAGED_LIB" "$OUTPUT/$FIPS_LIB"
+fi
 mv -f "$STAGED" "$OUTPUT/arks"
 
 echo ""
