@@ -10,7 +10,7 @@ use crate::modules::authzen::cwt_verify::{
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 
-const PASSKEY_AUD: &str = "arkavo";
+pub const PASSKEY_AUD: &str = "arkavo";
 
 #[derive(Debug, Clone)]
 pub struct Person {

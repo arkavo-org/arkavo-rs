@@ -15,8 +15,8 @@ mod modules;
 use modules::c2pa_signing;
 use modules::crypto::custom_ecdh;
 use modules::{
-    authzen, cbor_protocol, http_rewrap, media_api, moderation, ntdf_token, owner_kas,
-    platform_proxy,
+    authzen, cbor_protocol, decision_gate, http_rewrap, media_api, moderation, ntdf_token,
+    owner_kas, platform_proxy,
 };
 use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
@@ -1155,12 +1155,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let state = platform_proxy_state
             .clone()
             .expect("platform_proxy_state must exist when authz_proxy");
+        // Shape check per caller (devsecops#58): persons GetDecision about
+        // themselves, AUTHZ_PROXY_SERVICE_CLIENT_IDS GetDecisionMultiResource
+        // with an entity chain; everything else 404.
+        let gate = decision_gate::DecisionGate::from_env();
+        info!(
+            "Decision route: persons GetDecision; {} service client(s) GetDecisionMultiResource",
+            gate.service_clients.len()
+        );
         Router::new()
             .route(
-                "/authorization.v2.AuthorizationService/*method",
-                post(platform_proxy::proxy),
+                "/authorization.v2.AuthorizationService/:method",
+                post(decision_gate::decision),
             )
-            .with_state(state)
+            .with_state(Arc::new(decision_gate::DecisionRouteState {
+                proxy: state,
+                gate,
+            }))
     } else {
         Router::new()
     };

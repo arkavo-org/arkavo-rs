@@ -12,6 +12,7 @@ pub mod c2pa_signing;
 pub mod c2pa_validate;
 pub mod cbor_protocol;
 pub mod crypto;
+pub mod decision_gate;
 pub mod env_flag;
 pub mod fairplay;
 #[cfg(feature = "http3")]
