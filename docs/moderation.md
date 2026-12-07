@@ -441,7 +441,7 @@ viewers therefore decode every response as before. arks logs
 `key_request` event records `policy_denied` as for any 403.
 
 `POST /media/v1/session/start` gives the same 403 and `reason` when its
-`assetId` is a lowercase canonical uuid in the active set. This is a **hint
+`assetId` is a hyphenated uuid (either case, lowercased) in the active set. This is a **hint
 only**: `assetId` is the caller's own text there. Key release, on the verified
 policy uuid, is the check that enforces a takedown.
 

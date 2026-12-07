@@ -612,7 +612,7 @@ pub async fn session_start(
     // verified policy uuid, is the check that enforces a takedown.
     if let Some(t) = &state.takedowns
         && let Some(policy_uuid) =
-            crate::modules::moderation::takedown::strict_uuid(&payload.asset_id)
+            crate::modules::license::tdf_policy::hyphenated_uuid(&payload.asset_id)
                 .and_then(|u| t.taken_down(&u))
     {
         info!("session start refused: takedown policy={policy_uuid}");
@@ -2283,6 +2283,11 @@ mod session_auth_tests {
             v,
             json!({"error": "forbidden", "message": "content removed", "reason": "content_removed"})
         );
+        // Either case, as at key release.
+        let upper = json!({"assetId": POLICY.to_uppercase(), "protocol": "fairplay"});
+        let (status, v) = send(&app, "POST", "/start", Some(&token(&sub)), upper).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(v["reason"], "content_removed");
         // The token is still checked first.
         assert_eq!(
             send(&app, "POST", "/start", None, body).await.0,

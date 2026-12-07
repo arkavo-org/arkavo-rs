@@ -504,7 +504,7 @@ impl TakedownList {
 
     /// The uuid when it is taken down. O(1), no I/O. Exact match: callers pass
     /// the lowercase hyphenated form (key release's verified policy uuid, the
-    /// session-start hint's [`strict_uuid`]).
+    /// session-start hint's `assetId`, both via `hyphenated_uuid`).
     pub fn taken_down(&self, policy_uuid: &str) -> Option<String> {
         self.snapshot()
             .contains_key(policy_uuid)
