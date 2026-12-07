@@ -3075,7 +3075,10 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![earlier, later]);
         for t in items {
-            let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+            // Key order depends on serde_json's `preserve_order`, which
+            // another feature may switch on; compare as a set.
+            let mut keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+            keys.sort();
             assert_eq!(keys, vec!["decidedAt", "policyId"], "{t}");
             assert!(t["decidedAt"].is_i64());
         }
