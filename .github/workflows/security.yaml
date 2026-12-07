@@ -38,6 +38,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The gate reads every committed version of osv-scanner.toml (--history).
+          fetch-depth: 0
 
       - name: Resolve Cargo.lock
         run: |
@@ -83,7 +85,7 @@ jobs:
         run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Gate on CRITICAL, HIGH and unrated findings
-        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30 --unwaived osv-unwaived.json
+        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30 --history --unwaived osv-unwaived.json
 
       - name: Keep the scan results
         if: ${{ !cancelled() }}
