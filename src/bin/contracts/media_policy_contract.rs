@@ -1,17 +1,13 @@
-#![allow(unexpected_cfgs)]
-#![allow(dead_code)] // Ink contract generated functions
+#![allow(dead_code)] // policy types not all used by arks yet
 
 /// Media DRM Policy Contract
 ///
 /// Implements streaming-specific business rules for TDF3-protected media content.
 /// Inspired by FairPlay Streaming SDK's policy enforcement model.
-
-#[ink::contract]
 pub mod media_policy {
 
     /// Content security levels based on resolution/quality
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     #[allow(clippy::upper_case_acronyms)]
     pub enum ContentSecurityLevel {
         Audio, // Audio-only content
@@ -21,8 +17,7 @@ pub mod media_policy {
     }
 
     /// HDCP (High-bandwidth Digital Content Protection) requirements
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HDCPRequirement {
         NotRequired, // No HDCP needed
         Type0,       // HDCP 1.x or 2.0
@@ -30,8 +25,7 @@ pub mod media_policy {
     }
 
     /// License/rental type
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LicenseType {
         Streaming,    // Online streaming only
         Rental,       // Time-limited download
@@ -40,8 +34,7 @@ pub mod media_policy {
     }
 
     /// Subscription status
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum SubscriptionStatus {
         Active,
         Expired,
@@ -50,8 +43,7 @@ pub mod media_policy {
     }
 
     /// User entitlement information
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct UserEntitlement {
         pub user_id: [u8; 32],
         pub subscription_status: SubscriptionStatus,
@@ -62,8 +54,7 @@ pub mod media_policy {
     }
 
     /// Rental window constraints
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RentalWindow {
         pub purchase_timestamp: i64, // Unix timestamp
         pub first_play_timestamp: Option<i64>,
@@ -72,8 +63,7 @@ pub mod media_policy {
     }
 
     /// C2PA manifest metadata (optional for content authenticity)
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct C2paManifestInfo {
         pub is_valid: bool,
         pub creator: Option<[u8; 64]>,
@@ -82,8 +72,7 @@ pub mod media_policy {
     }
 
     /// Content metadata
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ContentMetadata {
         pub asset_id: [u8; 32],
         pub security_level: ContentSecurityLevel,
@@ -95,8 +84,7 @@ pub mod media_policy {
     }
 
     /// Device security capabilities
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct DeviceCapabilities {
         pub supports_hdcp_type_0: bool,
         pub supports_hdcp_type_1: bool,
@@ -104,8 +92,7 @@ pub mod media_policy {
         pub is_virtual_machine: bool,
     }
 
-    #[derive(Debug, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum Error {
         SubscriptionInactive,
         SubscriptionTierInsufficient,
@@ -120,21 +107,17 @@ pub mod media_policy {
         C2paRequired,
         C2paValidationFailed,
     }
-
-    #[ink(storage)]
     #[derive(Default)]
     pub struct MediaPolicy {
         // Contract storage (empty - stateless validation)
     }
 
     impl MediaPolicy {
-        #[ink(constructor)]
         pub fn new() -> Self {
             Self {}
         }
 
         /// Main policy validation entrypoint
-        #[ink(message)]
         pub fn validate_access(
             &self,
             entitlement: UserEntitlement,
@@ -312,7 +295,7 @@ pub mod media_policy {
     mod tests {
         use super::*;
 
-        #[ink::test]
+        #[test]
         fn test_subscription_required() {
             let contract = MediaPolicy::new();
 
@@ -364,7 +347,7 @@ pub mod media_policy {
             );
         }
 
-        #[ink::test]
+        #[test]
         fn test_concurrency_limit() {
             let contract = MediaPolicy::new();
 
@@ -415,7 +398,7 @@ pub mod media_policy {
             );
         }
 
-        #[ink::test]
+        #[test]
         fn test_rental_window() {
             let contract = MediaPolicy::new();
 
@@ -480,7 +463,7 @@ pub mod media_policy {
             );
         }
 
-        #[ink::test]
+        #[test]
         fn test_hdcp_requirements() {
             let contract = MediaPolicy::new();
 

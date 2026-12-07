@@ -1,18 +1,14 @@
-#![allow(unexpected_cfgs)]
-#![allow(dead_code)] // Ink contract generated functions
+#![allow(dead_code)] // policy types not all used by arks yet
 
 /// C2PA Policy Contract
 ///
 /// Implements C2PA provenance validation and policy enforcement for content authenticity.
 /// This contract validates C2PA manifests, verifies creator allowlists, and enforces
 /// AI-generated content policies.
-
-#[ink::contract]
 pub mod c2pa_policy {
 
     /// C2PA validation result
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ValidationResult {
         Valid,
         Invalid,
@@ -20,8 +16,7 @@ pub mod c2pa_policy {
     }
 
     /// Content authenticity level
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum AuthenticityLevel {
         Verified,   // Full C2PA validation passed
         Unverified, // No C2PA manifest
@@ -29,8 +24,7 @@ pub mod c2pa_policy {
     }
 
     /// AI content disclosure requirement
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum AiDisclosurePolicy {
         Required,   // AI-generated flag must be present if content is AI-generated
         Prohibited, // AI-generated content not allowed
@@ -38,8 +32,7 @@ pub mod c2pa_policy {
     }
 
     /// C2PA manifest metadata extracted from assertions
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct C2paManifest {
         pub validation_result: ValidationResult,
         pub creator: Option<[u8; 64]>, // Creator identifier (truncated/hashed)
@@ -50,8 +43,7 @@ pub mod c2pa_policy {
     }
 
     /// Content policy requirements
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ContentPolicy {
         pub require_c2pa: bool,              // C2PA manifest required
         pub allowed_creators: Vec<[u8; 64]>, // Whitelist of trusted creators (empty = all allowed)
@@ -61,16 +53,14 @@ pub mod c2pa_policy {
     }
 
     /// Access decision
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AccessDecision {
         pub granted: bool,
         pub reason: AccessDenialReason,
         pub authenticity_level: AuthenticityLevel,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum AccessDenialReason {
         Granted,
         C2paRequired,
@@ -83,8 +73,7 @@ pub mod c2pa_policy {
         InvalidManifest,
     }
 
-    #[derive(Debug, PartialEq, Eq, scale::Encode, scale::Decode)]
-    #[cfg_attr(feature = "std", derive(scale_info::TypeInfo))]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum Error {
         C2paRequired,
         C2paValidationFailed,
@@ -95,21 +84,17 @@ pub mod c2pa_policy {
         TimestampMissing,
         InvalidManifest,
     }
-
-    #[ink(storage)]
     #[derive(Default)]
     pub struct C2paPolicy {
         // Contract storage (empty - stateless validation)
     }
 
     impl C2paPolicy {
-        #[ink(constructor)]
         pub fn new() -> Self {
             Self {}
         }
 
         /// Main policy validation entrypoint
-        #[ink(message)]
         pub fn validate_access(
             &self,
             manifest: Option<C2paManifest>,
@@ -286,7 +271,6 @@ pub mod c2pa_policy {
         }
 
         /// Helper: Check if content is verified authentic
-        #[ink(message)]
         pub fn is_authentic(&self, manifest: Option<C2paManifest>) -> bool {
             if let Some(ref m) = manifest {
                 m.validation_result == ValidationResult::Valid
@@ -296,7 +280,6 @@ pub mod c2pa_policy {
         }
 
         /// Helper: Get authenticity level
-        #[ink(message)]
         pub fn get_authenticity_level(&self, manifest: Option<C2paManifest>) -> AuthenticityLevel {
             match manifest {
                 Some(m) => match m.validation_result {
@@ -313,7 +296,7 @@ pub mod c2pa_policy {
     mod tests {
         use super::*;
 
-        #[ink::test]
+        #[test]
         fn test_no_manifest_no_requirement() {
             let contract = C2paPolicy::new();
             let policy = ContentPolicy {
@@ -330,7 +313,7 @@ pub mod c2pa_policy {
             assert_eq!(decision.authenticity_level, AuthenticityLevel::Unverified);
         }
 
-        #[ink::test]
+        #[test]
         fn test_no_manifest_required() {
             let contract = C2paPolicy::new();
             let policy = ContentPolicy {
@@ -346,7 +329,7 @@ pub mod c2pa_policy {
             assert_eq!(decision.reason, AccessDenialReason::C2paRequired);
         }
 
-        #[ink::test]
+        #[test]
         fn test_valid_manifest() {
             let contract = C2paPolicy::new();
             let manifest = C2paManifest {
@@ -370,7 +353,7 @@ pub mod c2pa_policy {
             assert_eq!(decision.authenticity_level, AuthenticityLevel::Verified);
         }
 
-        #[ink::test]
+        #[test]
         fn test_creator_not_in_allowlist() {
             let contract = C2paPolicy::new();
             let manifest = C2paManifest {
@@ -394,7 +377,7 @@ pub mod c2pa_policy {
             assert_eq!(decision.reason, AccessDenialReason::CreatorNotAllowed);
         }
 
-        #[ink::test]
+        #[test]
         fn test_ai_content_prohibited() {
             let contract = C2paPolicy::new();
             let manifest = C2paManifest {
@@ -418,7 +401,7 @@ pub mod c2pa_policy {
             assert_eq!(decision.reason, AccessDenialReason::AiContentProhibited);
         }
 
-        #[ink::test]
+        #[test]
         fn test_too_many_edits() {
             let contract = C2paPolicy::new();
             let manifest = C2paManifest {
