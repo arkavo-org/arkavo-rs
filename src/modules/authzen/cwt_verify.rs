@@ -25,6 +25,11 @@ pub enum VerifyError {
     /// The token carries a COSE content type: it is a typed token for another
     /// verifier (e.g. `application/owner-kas+cwt`), never a general CWT.
     ContentType,
+    /// The token's COSE `typ` (header label 16, RFC 9596) is present when the
+    /// caller asked for none, or is not the one the caller asked for: a typed
+    /// token (e.g. `arkavo:assessment-record`) never verifies as a session
+    /// token, and a session token never verifies as a typed one.
+    Typ,
     MissingProtectedKid,
     UnknownKid,
     Signature,
@@ -77,6 +82,42 @@ pub fn verify_tagged_bytes(
     key: &VerifyingKey,
     opts: VerifyOpts<'_>,
 ) -> Result<DecodedClaims, VerifyError> {
+    verify_tagged(bytes, key, opts, None).map(|(claims, _)| claims)
+}
+
+/// COSE header parameter `typ` (RFC 9596).
+pub const COSE_TYP_LABEL: i64 = 16;
+
+/// Verify a typed CWT: the same checks as [`verify_header_token`], and the
+/// protected header must carry `typ` (label 16) as exactly the text `typ`,
+/// with none in the unprotected header. Returns the claims and the verified
+/// payload map, for the caller's own claims.
+pub fn verify_typed_header_token(
+    token_b64: &str,
+    key: &VerifyingKey,
+    opts: VerifyOpts<'_>,
+    typ: &str,
+) -> Result<(DecodedClaims, Vec<(Value, Value)>), VerifyError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(token_b64.trim())
+        .map_err(|_| VerifyError::Malformed)?;
+    verify_tagged(&bytes, key, opts, Some(typ))
+}
+
+fn header_typ(header: &coset::Header) -> Option<&Value> {
+    header
+        .rest
+        .iter()
+        .find(|(label, _)| *label == coset::Label::Int(COSE_TYP_LABEL))
+        .map(|(_, v)| v)
+}
+
+fn verify_tagged(
+    bytes: &[u8],
+    key: &VerifyingKey,
+    opts: VerifyOpts<'_>,
+    want_typ: Option<&str>,
+) -> Result<(DecodedClaims, Vec<(Value, Value)>), VerifyError> {
     let inner = bytes
         .strip_prefix(&CWT_TAG_PREFIX)
         .ok_or(VerifyError::Malformed)?;
@@ -95,6 +136,19 @@ pub fn verify_tagged_bytes(
     // this one, so audience is never the only thing keeping a typed token out.
     if sign1.protected.header.content_type.is_some() || sign1.unprotected.content_type.is_some() {
         return Err(VerifyError::ContentType);
+    }
+    // `typ` mirrors the content type: a token typed for one verifier never
+    // passes another. Only the protected header can carry the wanted type; the
+    // unprotected one is unsigned, so any `typ` there is refused.
+    let protected_typ = header_typ(&sign1.protected.header);
+    let typ_ok = header_typ(&sign1.unprotected).is_none()
+        && match (want_typ, protected_typ) {
+            (None, None) => true,
+            (Some(want), Some(Value::Text(got))) => got == want,
+            _ => false,
+        };
+    if !typ_ok {
+        return Err(VerifyError::Typ);
     }
     if sign1.protected.header.key_id.is_empty() {
         return Err(VerifyError::MissingProtectedKid);
@@ -119,6 +173,9 @@ pub fn verify_tagged_bytes(
         .map_err(|_| VerifyError::Signature)?;
     let payload = sign1.payload.as_deref().ok_or(VerifyError::Malformed)?;
     let claims = parse_claims(payload)?;
+    let Ok(Value::Map(entries)) = ciborium::de::from_reader::<Value, _>(payload) else {
+        return Err(VerifyError::Malformed);
+    };
     if let Some(want) = opts.expected_iss
         && claims.iss != want
     {
@@ -143,7 +200,7 @@ pub fn verify_tagged_bytes(
     {
         return Err(VerifyError::NotYetValid);
     }
-    Ok(claims)
+    Ok((claims, entries))
 }
 
 fn parse_claims(payload: &[u8]) -> Result<DecodedClaims, VerifyError> {
@@ -787,6 +844,114 @@ mod tests {
         assert!(matches!(
             verify_header_token(&URL_SAFE_NO_PAD.encode(out), &vk, opts()),
             Err(VerifyError::ContentType)
+        ));
+    }
+
+    fn typed_header(typ: Value) -> coset::Header {
+        coset::HeaderBuilder::new()
+            .algorithm(coset::iana::Algorithm::ES256)
+            .key_id(KID.to_vec())
+            .value(COSE_TYP_LABEL, typ)
+            .build()
+    }
+
+    /// A token with a COSE `typ` (label 16) is minted for one verifier: the
+    /// general path refuses it whatever the type, as it does a content type.
+    #[test]
+    fn general_path_refuses_any_typ() {
+        let (sk, vk) = keypair();
+        for typ in [
+            Value::Text("arkavo:assessment-record".into()),
+            Value::Text("application/cwt".into()),
+            Value::Integer(61.into()),
+        ] {
+            let t =
+                super::test_support::mint_with_protected(&sk, typed_header(typ), base_entries());
+            assert!(matches!(
+                verify_header_token(&t, &vk, opts()),
+                Err(VerifyError::Typ)
+            ));
+        }
+    }
+
+    /// The typed path accepts only its own `typ`, in the protected header, and
+    /// refuses an untyped (session) token.
+    #[test]
+    fn typed_path_requires_its_typ() {
+        const TYP: &str = "arkavo:assessment-record";
+        let (sk, vk) = keypair();
+        let typed = super::test_support::mint_with_protected(
+            &sk,
+            typed_header(Value::Text(TYP.into())),
+            base_entries(),
+        );
+        let (claims, entries) = verify_typed_header_token(&typed, &vk, opts(), TYP).unwrap();
+        assert_eq!(claims.sub, "arkavo:u1");
+        assert!(!entries.is_empty());
+        // A session token (no typ) is not a typed token.
+        assert!(matches!(
+            verify_typed_header_token(&token(&sk), &vk, opts(), TYP),
+            Err(VerifyError::Typ)
+        ));
+        // Another type, or the right text as a non-text value, is refused.
+        for other in [
+            Value::Text("arkavo:session".into()),
+            Value::Bytes(TYP.as_bytes().to_vec()),
+        ] {
+            let t =
+                super::test_support::mint_with_protected(&sk, typed_header(other), base_entries());
+            assert!(matches!(
+                verify_typed_header_token(&t, &vk, opts(), TYP),
+                Err(VerifyError::Typ)
+            ));
+        }
+    }
+
+    /// `typ` in the unsigned header is refused on both paths, even when it
+    /// matches the wanted type.
+    #[test]
+    fn unprotected_typ_is_refused() {
+        use p256::ecdsa::{Signature, signature::Signer};
+        const TYP: &str = "arkavo:assessment-record";
+        let (sk, vk) = keypair();
+        let mut payload = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(base_entries()), &mut payload).unwrap();
+        let mint = |protected: coset::Header| {
+            let sign1 = coset::CoseSign1Builder::new()
+                .protected(protected)
+                .unprotected(
+                    coset::HeaderBuilder::new()
+                        .value(COSE_TYP_LABEL, Value::Text(TYP.into()))
+                        .build(),
+                )
+                .payload(payload.clone())
+                .create_signature(b"", |to_sign| {
+                    let sig: Signature = sk.sign(to_sign);
+                    sig.to_bytes().to_vec()
+                })
+                .build();
+            let mut out = CWT_TAG_PREFIX.to_vec();
+            out.extend_from_slice(&sign1.to_vec().unwrap());
+            URL_SAFE_NO_PAD.encode(out)
+        };
+        let untyped = mint(
+            coset::HeaderBuilder::new()
+                .algorithm(coset::iana::Algorithm::ES256)
+                .key_id(KID.to_vec())
+                .build(),
+        );
+        assert!(matches!(
+            verify_header_token(&untyped, &vk, opts()),
+            Err(VerifyError::Typ)
+        ));
+        assert!(matches!(
+            verify_typed_header_token(&untyped, &vk, opts(), TYP),
+            Err(VerifyError::Typ)
+        ));
+        let both = mint(typed_header(Value::Text(TYP.into())));
+        assert!(matches!(
+            verify_typed_header_token(&both, &vk, opts(), TYP),
+            Err(VerifyError::Typ)
         ));
     }
 

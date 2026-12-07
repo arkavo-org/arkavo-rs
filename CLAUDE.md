@@ -286,6 +286,14 @@ export MODERATION_REPORTS_TABLE=prod-moderation-reports  # DynamoDB table (repor
 export MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may GET suspensions (platform publishing_status); their token aud must also contain MEDIA_PLATFORM_AUDIENCE
 export MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local; production uses AWS DynamoDB via arks-prod (docs/moderation.md)
 
+# Assessment-record intake (arkavo-rs#94) — see docs/assessment-records.md
+export ASSESSMENT_INTAKE=on                            # off (default) | on; off -> POST /moderation/v1/assessment-records 503
+export ASSESSMENT_RECORDS_TABLE=prod-assessment-records  # DynamoDB table (pk policyUuid, sk assessmentId), required when on
+export ASSESSMENT_CONFIGS_PATH=/path/to/assessment-configs  # required when on; lines `<configDigest> accepted|retired`, read at startup; missing/malformed stops startup
+export ASSESSMENT_TOKEN_AUDIENCE=arks                  # required in the record attestation token's aud (default shown)
+export ASSESSMENT_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local
+# The intake also requires OPENTDF_PLATFORM_URL and ARKS_MEDIA_CLIENT_SECRET (publish decision); startup refuses otherwise
+
 # Owner KAS address (arkavo-rs#163) — see docs/owner-kas.md
 export OWNER_KAS=on                                    # off (default) | on; off -> /owner-kas/* 503
 export OWNER_KAS_RELAY_CLIENT_SECRET=...               # required when on: the owner-kas-relay client at identity (not arks-media); reads route owner + push token, deletes unregistered tokens
@@ -368,6 +376,7 @@ Generated files are in `src/bin/schemas/`.
 - `src/modules/fairplay.rs` - FairPlay Streaming integration (optional feature)
 - `src/modules/crypto.rs` - Cryptographic primitives
 - `src/modules/moderation/` - Report intake, moderator queue and actions (DynamoDB + NATS); see `docs/moderation.md`
+- `src/modules/assessment/` - Assessment-record intake: record parsing/canonical check, attestation token (trait), publish decision, DynamoDB store; see `docs/assessment-records.md`
 - `src/modules/owner_kas/` - Owner KAS relay: Rewrap queue (Redis), route owner and push token read from identity, APNs hint; see `docs/owner-kas.md`
 - `vendor/fpssdk/` - Apple FairPlay SDK Rust module (optional)
 - `crates/fairplay-wrapper/` - Safe Rust wrapper for FairPlay SDK (optional)
@@ -397,6 +406,7 @@ The server implements a TDF3-based DRM system for HLS/DASH streaming media. Each
 - `GET /moderation/v1/reports` / `GET|PATCH /moderation/v1/reports/:id` - Moderator queue and response (session CWT with `moderator` in `arkavo_roles`, granted at identity; `MODERATION_MODERATORS` was removed and stops startup if set)
 - `GET /moderation/v1/suspensions/:subject` - Platform reads an account's publishing suspension (service CWT; 200 `suspended` true/false, never 404; 503 when the intake is off)
 - `DELETE /moderation/v1/suspensions/:subject` - Moderator lifts a suspension (`{"reason"}` required; recorded, never deleted; never their own account)
+- `POST /moderation/v1/assessment-records` - Creator registers an on-device assessment record (`ASSESSMENT_INTAKE=on`, else 503; session CWT bearer, body `{record: base64url canonical JSON, token: record attestation CWT}`); 201 receipt, 200 identical replay, 409 conflict; see `docs/assessment-records.md`. Key release does not check records yet (later PR, `MEDIA_REQUIRE_ASSESSMENT`)
 
 **Owner KAS Endpoints** (`OWNER_KAS=on`, see `docs/owner-kas.md`): a relay, never an access decision
 - `POST /owner-kas/v1/routes/:route_id/kas.AccessService/Rewrap` - Receiver's OpenTDF Rewrap (owner-KAS token + signed request under its `cnf`); 202 + `Location`

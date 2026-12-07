@@ -1,3 +1,4 @@
+pub mod assessment;
 pub mod authzen;
 pub mod aws;
 #[cfg(feature = "c2pa_signing")]

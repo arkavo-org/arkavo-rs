@@ -19,10 +19,22 @@ pub struct PlatformPdp {
     service_token: Mutex<Option<(String, Instant)>>,
 }
 
+#[cfg(test)]
 pub fn decision_request(user_token: &str, resource_id: &str, fqns: &[String]) -> Value {
+    decision_request_for("read", user_token, resource_id, fqns)
+}
+
+/// `decision_request` for another action, e.g. `publish` for the assessment
+/// intake (the entity is still the caller's own token).
+pub fn decision_request_for(
+    action: &str,
+    user_token: &str,
+    resource_id: &str,
+    fqns: &[String],
+) -> Value {
     json!({
         "entityIdentifier": {"token": {"ephemeralId": "viewer", "jwt": user_token}},
-        "action": {"name": "read"},
+        "action": {"name": action},
         "resource": {"ephemeralId": resource_id, "attributeValues": {"fqns": fqns}},
     })
 }
@@ -114,7 +126,20 @@ impl PlatformPdp {
         fqns: &[String],
         rid: &str,
     ) -> Result<(), LicenseError> {
-        let body = decision_request(user_token, resource_id, fqns);
+        self.decide_action("read", user_token, resource_id, fqns, rid)
+            .await
+    }
+
+    /// [`Self::decide`] for `action`.
+    pub async fn decide_action(
+        &self,
+        action: &str,
+        user_token: &str,
+        resource_id: &str,
+        fqns: &[String],
+        rid: &str,
+    ) -> Result<(), LicenseError> {
+        let body = decision_request_for(action, user_token, resource_id, fqns);
         let url = format!(
             "{}/authorization.v2.AuthorizationService/GetDecision",
             self.platform_url
@@ -211,6 +236,41 @@ mod tests {
         assert_eq!(
             v["resource"]["attributeValues"]["fqns"][0],
             "https://a/attr/x/value/y"
+        );
+    }
+
+    #[test]
+    fn publish_request_names_its_action() {
+        let fqns = ["https://arkavo.net/attr/creator/value/c1".to_string()];
+        let v = decision_request_for("publish", "creator-cwt", "policy-1", &fqns);
+        assert_eq!(v["action"]["name"], "publish");
+        assert_eq!(v["entityIdentifier"]["token"]["jwt"], "creator-cwt");
+        // `read` requests are unchanged.
+        assert_eq!(
+            decision_request("t", "r", &fqns),
+            decision_request_for("read", "t", "r", &fqns)
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_sends_the_publish_action() {
+        let server = MockServer::start().await;
+        token_mock(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path(GD))
+            .and(body_partial_json(json!({"action":{"name":"publish"}})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"decision":{"decision":"DECISION_PERMIT"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            pdp(&server)
+                .decide_action("publish", "u", "x", &["f".into()], "r")
+                .await,
+            Ok(())
         );
     }
 
