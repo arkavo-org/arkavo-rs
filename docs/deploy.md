@@ -84,12 +84,17 @@ restarts it with no gap in listening. What arks provides for that:
   removed from the environment once read.
 - **`arks --preflight`.** Runs the startup checks and loads (keys, certificates,
   FairPlay credentials, KMS, the first takedown scan) and exits 0 without
-  binding anything, or non-zero with the reason. Every `*_PATH` setting, and
-  each entry of a `*_PATHS` list, must be absolute; the files that otherwise
-  default to the working directory must be set.
+  binding anything, or non-zero with the reason. Every arks file setting
+  (`*_PATH`, and each entry of a `*_PATHS` list) must be absolute; the files
+  that otherwise default to the working directory must be set. Other
+  variables in the environment are not checked.
+- **Arguments.** arks takes no arguments other than `--preflight` (and the
+  `c2pa-csr` tool); anything else stops startup, so a mistyped `--preflight`
+  never starts a serving process.
 - **SIGTERM.** arks stops accepting, lets open HTTP connections finish (HTTP/1.1
-  closes after the response in flight, HTTP/2 gets GOAWAY) for up to 10
-  seconds, and exits 0.
+  closes after the response in flight, HTTP/2 gets GOAWAY, idle connections
+  close at once) for up to 10 seconds, then closes what is left and exits 0.
+  The same bound applies with and without TLS.
 - **`arks-probe <bind-ip> <https-url>`.** One HTTP/3 GET of the URL, sent to
   `<bind-ip>` with SNI and certificate verification for the URL's host against
   the public web roots compiled into the binary (there is no option to skip

@@ -1648,12 +1648,29 @@ async fn run(
         // TLS disabled - plain HTTP
         info!("TLS disabled - using plain HTTP");
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(
+        // Graceful shutdown on the signal, then at most DRAIN for open
+        // connections, as on the TLS path.
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        });
+        let mut serving = tokio::spawn(async move { server.await });
+        tokio::select! {
+            r = &mut serving => return Ok(r??),
+            _ = shutdown_signal() => {}
+        }
+        let _ = stop_tx.send(());
+        match tokio::time::timeout(DRAIN, &mut serving).await {
+            Ok(r) => r??,
+            Err(_) => {
+                warn!("Shutdown: drain time over; closing the remaining connections");
+                serving.abort();
+            }
+        }
     }
 
     Ok(())
@@ -1791,6 +1808,10 @@ async fn serve_tls_connection(
     };
     let conn = builder.serve_connection_with_upgrades(io, hyper_service);
     tokio::pin!(conn);
+    // The stop may have been sent while the TLS handshake ran.
+    if *stop.borrow() {
+        conn.as_mut().graceful_shutdown();
+    }
     let result = loop {
         tokio::select! {
             r = conn.as_mut() => break r,
@@ -3847,6 +3868,76 @@ mod h2_header_limit_tests {
                 .await
                 .is_err(),
             "no new connections after shutdown"
+        );
+    }
+
+    /// A connection accepted before the shutdown whose TLS handshake finishes
+    /// after it is closed at once (it has no request in flight; graceful
+    /// shutdown closes idle connections), and the listener returns well before
+    /// the drain time instead of waiting for it.
+    #[tokio::test]
+    async fn a_handshake_finishing_after_shutdown_is_closed_too() {
+        use tokio::io::AsyncReadExt;
+        modules::tls_profile::install_default_provider().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = ck.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
+        );
+        let server = rustls_server_config(vec![cert.clone()], key, false).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_tls_listener(
+            listener,
+            acceptor,
+            app,
+            async {
+                let _ = stopped.await;
+            },
+            Duration::from_secs(5),
+        ));
+
+        // Connected and accepted, but no ClientHello yet.
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = std::time::Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await
+            .expect("the handshake completes after the shutdown");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+            .await
+            .expect("the server closes the connection without waiting out the drain")
+            .ok();
+        assert!(
+            response.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the listener returns without waiting out the drain")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
         );
     }
 

@@ -12,9 +12,31 @@ const REQUIRED_PATHS: &[&str] = &[
     "FAIRPLAY_CREDENTIALS_PATH",
 ];
 
+/// Every file setting arks reads. Only these are checked: other `*_PATH`
+/// variables in the environment are not arks's. A test keeps the list complete.
+const PATH_SETTINGS: &[&str] = &[
+    "APNS_KEY_PATH",
+    "APPLE_APP_SITE_ASSOCIATION_PATH",
+    "ASSESSMENT_CONFIGS_PATH",
+    "C2PA_SIGNING_CERT_PATH",
+    "C2PA_SIGNING_KEY_PATH",
+    "C2PA_TRUST_ANCHORS_PATH",
+    "C2PA_TSA_TRUST_ANCHORS_PATH",
+    "FAIRPLAY_CREDENTIALS_PATH",
+    "JWT_PUBLIC_KEY_PATH",
+    "KAS_KEY_PATH",
+    "KAS_RSA_KEY_PATH",
+    "MEDIA_ENVELOPE_RSA_KEY_PATH",
+    "MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS",
+    "OAUTH_PUBLIC_KEY_PATH",
+    "TAKEDOWN_SAVED_LIST_PATH",
+    "TLS_CERT_PATH",
+    "TLS_KEY_PATH",
+];
+
 /// Refuses a configuration that would read a file relative to the working
-/// directory: each required path must be set, and every `*_PATH` (or comma list
-/// in `*_PATHS`) that is set must be absolute.
+/// directory: each required path must be set, and every arks file setting (a
+/// comma list for `*_PATHS`) that is set must be absolute.
 pub fn check_paths(vars: impl Iterator<Item = (String, String)>) -> Result<(), String> {
     let vars: std::collections::BTreeMap<String, String> = vars.collect();
     let mut problems = Vec::new();
@@ -26,6 +48,9 @@ pub fn check_paths(vars: impl Iterator<Item = (String, String)>) -> Result<(), S
         }
     }
     for (name, value) in &vars {
+        if !PATH_SETTINGS.contains(&name.as_str()) {
+            continue;
+        }
         let paths: Vec<&str> = if name.ends_with("_PATH") {
             vec![value.as_str()]
         } else if name.ends_with("_PATHS") {
@@ -53,6 +78,51 @@ pub fn check_paths(vars: impl Iterator<Item = (String, String)>) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `"…_PATH"` / `"…_PATHS"` string literal in the sources is listed.
+    #[test]
+    fn every_path_setting_in_the_sources_is_checked() {
+        fn walk(dir: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for piece in text.split('"').skip(1).step_by(2) {
+                        let name_like = !piece.is_empty()
+                            && piece.starts_with(|c: char| c.is_ascii_uppercase())
+                            && piece
+                                .chars()
+                                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                        if name_like && (piece.ends_with("_PATH") || piece.ends_with("_PATHS")) {
+                            found.insert(piece.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = std::collections::BTreeSet::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        let missing: Vec<_> = found
+            .iter()
+            .filter(|n| !PATH_SETTINGS.contains(&n.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "add to PATH_SETTINGS: {missing:?}");
+    }
+
+    #[test]
+    fn other_path_variables_are_not_arks_settings() {
+        let mut pairs: Vec<(&str, &str)> = REQUIRED_PATHS
+            .iter()
+            .map(|n| (*n, "/srv/arks-test/x"))
+            .collect();
+        pairs.push(("NODE_PATH", "node_modules"));
+        assert_eq!(check_paths(vars(&pairs)), Ok(()));
+    }
 
     fn vars(pairs: &[(&str, &str)]) -> impl Iterator<Item = (String, String)> {
         pairs
