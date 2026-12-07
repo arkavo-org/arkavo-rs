@@ -7,11 +7,13 @@
 //!   1–[`MAX_FQNS`] value FQNs.
 //! - A service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node):
 //!   `GetDecisionMultiResource` only, an `entityChain` of at most
-//!   [`MAX_CHAIN_ENTITIES`] entities, action `read` or `publish`,
+//!   [`MAX_CHAIN_ENTITIES`] entities (person, up to six devices, environment), action `read` or `publish`,
 //!   1–[`MAX_RESOURCES`] resources of 1–[`MAX_FQNS`] FQNs each.
 //! - Every other method or caller: 404 `unimplemented`.
 //!
-//! Connect JSON only, at most [`MAX_BODY`] bytes, no obligations.
+//! Connect JSON only (no `Connect-Protocol-Version` header needed), at most
+//! [`MAX_BODY`] bytes, no obligations (`fulfillableObligationFqns` absent or
+//! `[]`).
 //!
 //! The token is read here **without** verifying its signature: it only picks
 //! the rule. The platform verifies the same `Authorization` header (issuer,
@@ -43,7 +45,7 @@ pub const MAX_FQNS: usize = 32;
 /// Resources per `GetDecisionMultiResource` (the node's catalog page).
 pub const MAX_RESOURCES: usize = 8;
 /// Entities in a service caller's entity chain.
-pub const MAX_CHAIN_ENTITIES: usize = 4;
+pub const MAX_CHAIN_ENTITIES: usize = 8;
 /// Length of one value FQN.
 const MAX_FQN_LEN: usize = 1024;
 
@@ -189,7 +191,12 @@ impl DecisionGate {
 /// `{entityIdentifier: {withRequestToken: true}, action: {name: "read"},
 /// resource: <one resource>}`, nothing else.
 fn person_request(req: &Map<String, Value>) -> Result<(), Refusal> {
-    exact_keys(req, &["entityIdentifier", "action", "resource"], &[])?;
+    exact_keys(
+        req,
+        &["entityIdentifier", "action", "resource"],
+        &["fulfillableObligationFqns"],
+    )?;
+    no_obligations(req)?;
     let entity = object(req.get("entityIdentifier"), "entityIdentifier")?;
     exact_keys(entity, &["withRequestToken"], &[])?;
     if entity.get("withRequestToken") != Some(&Value::Bool(true)) {
@@ -204,7 +211,12 @@ fn person_request(req: &Map<String, Value>) -> Result<(), Refusal> {
 /// `{entityIdentifier: {entityChain: {...}}, action: {name: read|publish},
 /// resources: [1..=MAX_RESOURCES]}`, nothing else.
 fn service_request(req: &Map<String, Value>) -> Result<(), Refusal> {
-    exact_keys(req, &["entityIdentifier", "action", "resources"], &[])?;
+    exact_keys(
+        req,
+        &["entityIdentifier", "action", "resources"],
+        &["fulfillableObligationFqns"],
+    )?;
+    no_obligations(req)?;
     let entity = object(req.get("entityIdentifier"), "entityIdentifier")?;
     exact_keys(entity, &["entityChain"], &[])?;
     let chain = object(entity.get("entityChain"), "entityChain")?;
@@ -215,7 +227,7 @@ fn service_request(req: &Map<String, Value>) -> Result<(), Refusal> {
         }
         _ => {
             return Err(Refusal::InvalidArgument(
-                "entityChain.entities must hold 1 to 4 entities",
+                "entityChain.entities must hold 1 to 8 entities",
             ));
         }
     }
@@ -227,6 +239,15 @@ fn service_request(req: &Map<String, Value>) -> Result<(), Refusal> {
         _ => Err(Refusal::InvalidArgument(
             "resources must hold 1 to 8 resources",
         )),
+    }
+}
+
+/// `fulfillableObligationFqns` may be present only as an empty array.
+fn no_obligations(req: &Map<String, Value>) -> Result<(), Refusal> {
+    match req.get("fulfillableObligationFqns") {
+        None => Ok(()),
+        Some(Value::Array(a)) if a.is_empty() => Ok(()),
+        _ => Err(Refusal::InvalidArgument("obligations are not accepted")),
     }
 }
 
@@ -387,6 +408,7 @@ mod tests {
             ]}},
             "action": {"name": "publish"},
             "resources": [{"ephemeralId": "r0", "attributeValues": {"fqns": [FQN]}}],
+            "fulfillableObligationFqns": [],
         })
     }
 
@@ -456,6 +478,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_obligations_are_accepted() {
+        let mut b = viewer_body();
+        b["fulfillableObligationFqns"] = json!([]);
+        assert_eq!(check(&viewer(), GET_DECISION, b), Ok(()));
+        let mut b = node_body();
+        b.as_object_mut()
+            .unwrap()
+            .remove("fulfillableObligationFqns");
+        assert_eq!(check(&node(), GET_DECISION_MULTI, b), Ok(()));
+    }
+
+    /// The catalog node's publish call: person, one device, environment.
+    #[test]
+    fn node_publish_with_a_device() {
+        let mut b = node_body();
+        b["entityIdentifier"]["entityChain"]["entities"] = json!([
+            {"ephemeralId": "e0", "category": "CATEGORY_SUBJECT", "claims": {}},
+            {"ephemeralId": "e1", "category": "CATEGORY_ENVIRONMENT", "claims": {}},
+            {"ephemeralId": "e2", "category": "CATEGORY_ENVIRONMENT", "clientId": "catalog-node"},
+        ]);
+        assert_eq!(check(&node(), GET_DECISION_MULTI, b), Ok(()));
+    }
+
+    #[test]
     fn no_obligations_or_extra_fields() {
         let mut b = viewer_body();
         b["fulfillableObligationFqns"] = json!(["https://x/obl/a/value/b"]);
@@ -496,6 +542,9 @@ mod tests {
         b["resources"] = json!(vec![r; MAX_RESOURCES + 1]);
         assert!(check(&node(), GET_DECISION_MULTI, b).is_err());
         let mut b = node_body();
+        b["entityIdentifier"]["entityChain"]["entities"] =
+            json!(vec![json!({}); MAX_CHAIN_ENTITIES]);
+        assert_eq!(check(&node(), GET_DECISION_MULTI, b.clone()), Ok(()));
         b["entityIdentifier"]["entityChain"]["entities"] =
             json!(vec![json!({}); MAX_CHAIN_ENTITIES + 1]);
         assert!(check(&node(), GET_DECISION_MULTI, b).is_err());

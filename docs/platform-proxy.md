@@ -66,12 +66,13 @@ policy evaluation stays in the platform, which also authenticates the caller
 | Caller | Method | Request shape |
 |---|---|---|
 | Person (passkey token: `aud` holds `arkavo`, person `sub`, no agent marker) | `GetDecision` only | `entityIdentifier` exactly `{"withRequestToken": true}` (the caller's own access), `action.name` `read`, one `resource` with 1–32 `attributeValues.fqns` (each `https://`, ≤ 1024 bytes), optional `ephemeralId` |
-| Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–4 entities, `action.name` `read` or `publish`, 1–8 `resources` as above |
+| Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–8 entities (person, up to six devices, environment), `action.name` `read` or `publish`, 1–8 `resources` as above |
 | Anyone else, any other method | — | 404 `unimplemented` |
 
 Every request must be Connect JSON (`Content-Type: application/json`, camelCase
-field names) of at most 64 KiB, with no other fields (no obligations, no
-registered resources). Refusals use Connect's error body: 401
+field names) of at most 64 KiB, with no other fields: `fulfillableObligationFqns` may only be
+absent or `[]`, and no registered resources. No `Connect-Protocol-Version`
+header is needed. Refusals use Connect's error body: 401
 `unauthenticated` (no or undecodable bearer), 400 `invalid_argument`, 404
 `unimplemented`, 413 `resource_exhausted`. A refused request never reaches the
 platform.
