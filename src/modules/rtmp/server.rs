@@ -95,6 +95,15 @@ impl RtmpServer {
         let listener = TcpListener::bind(&addr)
             .await
             .map_err(ServerError::BindError)?;
+        self.serve(listener).await
+    }
+
+    /// Accept connections on a listener the caller bound (see `RTMP_BIND_HOST`).
+    pub async fn serve(self, listener: TcpListener) -> Result<(), ServerError> {
+        let addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| "?".into());
 
         nanotdf::info!("NTDF-RTMP server listening on {}", addr);
         nanotdf::info!("Protocol: NTDF-RTMP (NanoTDF over RTMP)");

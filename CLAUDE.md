@@ -274,6 +274,12 @@ export NTDF_EXPECTED_AUDIENCE=https://platform.arkavo.net  # Exact-match `aud` o
 
 # HTTP/3 (requires --features http3)
 export H3_BIND_HOST=0.0.0.0                            # QUIC bind address; pin to the public interface on a multi-homed host
+export RTMP_BIND_HOST=0.0.0.0                          # RTMP bind address (IP literal; bad value or failed bind stops startup)
+export APPLE_APP_SITE_ASSOCIATION_PATH=/path/to/apple-app-site-association.json  # default: ./apple-app-site-association.json
+
+# Supervised start (docs/deploy.md "Supervised start"): LISTEN_FDS=2 serves on inherited fds 3 (TCP) and 4 (UDP, HTTP/3);
+# `arks --preflight` checks and loads, then exits without binding; SIGTERM drains open connections up to 10 s.
+# `arks-probe <bind-ip> <https-url>` (http3 feature) is the HTTP/3 health check: exit 0 only on 200 within 8 s.
 
 # Moderation intake (arkavo-rs#77) — see docs/moderation.md for the rest
 export MODERATION_INTAKE=on                            # off (default) | on

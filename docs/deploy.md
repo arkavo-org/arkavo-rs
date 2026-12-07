@@ -14,8 +14,10 @@ scripts/stage-arks.sh --output /path/to/staging
 
 The script builds the release, copies it to a temporary name, adds the rpaths,
 puts the AWS-LC FIPS library beside it, checks statically that the binary will
-load it, and renames the result to `staging/arks`. It prints the SHA-256 of the
-binary and of the library.
+load it, and renames the result to `staging/arks`. With HTTP/3 (the default) it
+stages `arks-probe` the same way. `--env FILE` copies a settings file in as
+`staging/arks.env` after checking its form (below). It prints the SHA-256 of
+every staged file.
 
 `target/release/arks` is not a deployable file: on macOS it does not find the
 FIPS library and aborts at start (`dyld: Library not loaded:
@@ -68,3 +70,36 @@ done
 ```
 
 Then start `production/start.sh` again.
+
+## Supervised start
+
+arks can also run under a supervisor (launchd) that owns its sockets and
+restarts it with no gap in listening. What arks provides for that:
+
+- **Inherited sockets.** With `LISTEN_FDS=2`, arks serves on a listening TCP
+  socket at fd 3 and a UDP socket at fd 4 (HTTP/3) instead of binding `PORT`
+  itself. It needs TLS and the `http3` feature, checks the socket types, that
+  the TCP socket is not connected and that both are bound to `PORT`, and
+  refuses to start otherwise. `LISTEN_PID` is not used. The variables are
+  removed from the environment once read.
+- **`arks --preflight`.** Runs the startup checks and loads (keys, certificates,
+  FairPlay credentials, KMS, the first takedown scan) and exits 0 without
+  binding anything, or non-zero with the reason. Every `*_PATH` setting, and
+  each entry of a `*_PATHS` list, must be absolute; the files that otherwise
+  default to the working directory must be set.
+- **SIGTERM.** arks stops accepting, lets open HTTP connections finish (HTTP/1.1
+  closes after the response in flight, HTTP/2 gets GOAWAY) for up to 10
+  seconds, and exits 0.
+- **`arks-probe <bind-ip> <https-url>`.** One HTTP/3 GET of the URL, sent to
+  `<bind-ip>` with SNI and certificate verification for the URL's host against
+  the public web roots compiled into the binary (there is no option to skip
+  verification). Exits 0 only on 200 within 8 seconds.
+- **`RTMP_BIND_HOST`** binds RTMP to one address (default all interfaces); a
+  value that is not an IP address, or a failed bind, stops startup.
+- **`APPLE_APP_SITE_ASSOCIATION_PATH`** names the file served at
+  `/.well-known/apple-app-site-association` (default: the working directory's
+  `apple-app-site-association.json`).
+
+`arks.env` is read as data, not sourced: one `KEY=value` per line, the value
+literal to the end of the line, `#` comments and blank lines allowed. The stage
+script refuses quotes, `$`, backticks, `export` and a key set twice.
