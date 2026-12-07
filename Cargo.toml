@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -15,6 +15,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "arks"
 path = "src/bin/main.rs"
+
+[[bin]]
+name = "arks-probe"
+path = "src/bin/arks_probe.rs"
+required-features = ["http3"]
 
 [profile.release]
 opt-level = 3
@@ -65,7 +70,7 @@ unicode-segmentation = "1"
 uuid = { version = "1.11", features = ["v4"] }
 fairplay-wrapper = { path = "crates/fairplay-wrapper", optional = true }
 # stderr scrubbing for the FairPlay SDK's log lines (#83)
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 c2pa = { version = "0.92", default-features = false, features = ["file_io", "rust_native_crypto", "http_ureq"], optional = true }
 x509-parser = { version = "0.18", optional = true }
 # CSR for the C2PA claim signing certificate (c2pa-csr); remote KMS key, so no crypto backend
@@ -103,13 +108,14 @@ url = "2"
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn = { version = "0.11", optional = true, default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs-fips", "bloom"] }
+webpki-roots = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 http = { version = "1", optional = true }
 
 [features]
 default = []
-http3 = ["h3", "h3-quinn", "quinn", "http-body", "http"]
-fairplay = ["fairplay-wrapper", "libc"]
+http3 = ["h3", "h3-quinn", "quinn", "http-body", "http", "webpki-roots"]
+fairplay = ["fairplay-wrapper"]
 c2pa_signing = ["c2pa", "x509-parser", "rcgen"]
 
 [dev-dependencies]

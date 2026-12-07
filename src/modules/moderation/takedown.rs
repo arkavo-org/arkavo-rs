@@ -735,6 +735,18 @@ pub async fn start(
     Ok(list)
 }
 
+/// One live scan of the table, as at startup, with no background refresh and
+/// no saved copy: `arks --preflight` uses it so a deploy needs a table that
+/// answers now.
+pub async fn load_once(store: &dyn TakedownStore) -> Result<Arc<TakedownList>, String> {
+    let items = scan_active(store)
+        .await
+        .map_err(|e| format!("takedown list: first load failed: {e:?}"))?;
+    let list = Arc::new(TakedownList::from_items(&items));
+    info!("takedown list loaded: {} active", list.active_count());
+    Ok(list)
+}
+
 async fn first_load(
     store: Arc<dyn TakedownStore>,
     stale_after: Duration,
@@ -779,6 +791,21 @@ async fn first_load(
                 .started_from_saved();
             Ok((list, refresher))
         }
+    }
+}
+
+#[cfg(test)]
+mod load_once_tests {
+    use super::memory::MemoryTakedownStore;
+    use super::*;
+
+    #[tokio::test]
+    async fn load_once_reads_the_table_and_fails_when_it_cannot() {
+        let store = MemoryTakedownStore::default();
+        assert_eq!(load_once(&store).await.unwrap().active_count(), 0);
+        *store.fail.lock().unwrap() = true;
+        let err = load_once(&store).await.err().unwrap();
+        assert!(err.starts_with("takedown list: first load failed"), "{err}");
     }
 }
 

@@ -660,7 +660,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "stderr scrubbing unavailable ({e}); FairPlay SDK errors may log request material"
         );
     }
-    let result = run();
+    // Sockets from the launchd launcher (LISTEN_FDS), adopted while single-threaded.
+    #[cfg(unix)]
+    let inherited = {
+        let port = env::var("PORT")
+            .unwrap_or_else(|_| "8080".to_string())
+            .parse::<u16>()
+            .map_err(|e| format!("PORT: {e}"))?;
+        // SAFETY: no other thread exists yet, and this is the only call.
+        unsafe { modules::listen_fds::take_from_env(port) }?
+    };
+    #[cfg(not(unix))]
+    let inherited = None;
+    let result = run(inherited);
     #[cfg(all(feature = "fairplay", unix))]
     {
         // Print the error ourselves, then drain the pipe before exiting
@@ -676,10 +688,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run(
+    inherited: Option<modules::listen_fds::Inherited>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging with default level if RUST_LOG not set
     // Force unbuffered output to stderr for immediate log visibility
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    // The AWS SDK logs credential details (the access key id) at INFO: its
+    // targets default to WARN. RUST_LOG still overrides any of them by name.
+    let mut logger = env_logger::Builder::new();
+    logger.filter_level(log::LevelFilter::Info);
+    for target in AWS_LOG_TARGETS {
+        logger.filter_module(target, log::LevelFilter::Warn);
+    }
+    logger
+        .parse_env(env_logger::Env::default())
         .format_timestamp_millis()
         .init();
 
@@ -692,6 +714,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return modules::c2pa_csr::run_cli(std::env::args().skip(2).collect())
             .await
             .map_err(Into::into);
+    }
+
+    // `arks --preflight`: load the configuration, every key and credential and the
+    // takedown list exactly as startup does, then exit 0 before binding anything.
+    // No listener, no NATS connection, no takedown refresh or saved copy. The
+    // deploy helper runs it against a new release before switching to it.
+    let preflight = match std::env::args().nth(1).as_deref() {
+        Some("--preflight") => true,
+        None => false,
+        Some(other) => return Err(format!("unknown argument {other:?}").into()),
+    };
+    if preflight && inherited.is_some() {
+        return Err("--preflight must not be given LISTEN_FDS sockets".into());
+    }
+    if let Some(i) = &inherited {
+        info!(
+            "Using sockets from the launcher: TCP {:?}, UDP {:?}",
+            i.tcp.local_addr(),
+            i.udp.local_addr()
+        );
+        if !cfg!(feature = "http3") {
+            return Err(
+                "LISTEN_FDS gives a UDP socket for HTTP/3, but arks is built without http3".into(),
+            );
+        }
+    }
+    if preflight {
+        modules::preflight::check_paths(std::env::vars())?;
+        info!("preflight: loading the configuration as startup does");
     }
 
     // Load configuration
@@ -738,7 +789,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let server_state =
         Arc::new(ServerState::new(settings.clone(), redis_client, chain_validator.clone()).await?);
     // Load and cache the apple-app-site-association.json file
-    let apple_app_site_association = load_apple_app_site_association().await;
+    let apple_app_site_association = load_apple_app_site_association().await?;
     // Initialize KAS keys
     init_kas_keys(&settings.kas_key_path)?;
 
@@ -768,26 +819,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let nats_connection = Arc::new(NatsConnection::new(settings.nats_url.clone()));
     // Spawn a task to handle NATS connection and reconnection
     let nats_connection_clone = nats_connection.clone();
-    tokio::spawn(async move {
-        loop {
-            let client = nats_connection_clone.get_client().await;
-            if client.is_none() {
-                info!("NATS client not connected. Attempting to connect...");
-                match nats_connection_clone.connect().await {
-                    Ok(_) => info!("Successfully connected to NATS server"),
-                    Err(e) => {
-                        error!(
-                            "Failed to connect to NATS server: {}. Retrying in {:?}...",
-                            e, NATS_RETRY_INTERVAL
-                        );
-                        tokio::time::sleep(NATS_RETRY_INTERVAL).await;
-                        continue;
+    if !preflight {
+        tokio::spawn(async move {
+            loop {
+                let client = nats_connection_clone.get_client().await;
+                if client.is_none() {
+                    info!("NATS client not connected. Attempting to connect...");
+                    match nats_connection_clone.connect().await {
+                        Ok(_) => info!("Successfully connected to NATS server"),
+                        Err(e) => {
+                            error!(
+                                "Failed to connect to NATS server: {}. Retrying in {:?}...",
+                                e, NATS_RETRY_INTERVAL
+                            );
+                            tokio::time::sleep(NATS_RETRY_INTERVAL).await;
+                            continue;
+                        }
                     }
                 }
+                tokio::time::sleep(NATS_RETRY_INTERVAL).await;
             }
-            tokio::time::sleep(NATS_RETRY_INTERVAL).await;
-        }
-    });
+        });
+    }
 
     // Load OAuth public key from environment if provided
     let oauth_public_key_pem = env::var("OAUTH_PUBLIC_KEY_PATH")
@@ -1002,19 +1055,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         dynamodb.clone(),
                         t.table.clone(),
                     ));
-                let saved = t.saved_list_path.clone().map(|path| {
-                    Arc::new(moderation::takedown_saved::SavedList::new(
-                        path,
-                        std::time::Duration::from_secs(t.saved_list_max_age_secs),
-                    ))
-                });
-                let list = moderation::takedown::start(
-                    store.clone(),
-                    std::time::Duration::from_secs(t.refresh_secs),
-                    std::time::Duration::from_secs(t.stale_alarm_secs),
-                    saved,
-                )
-                .await
+                let list = if preflight {
+                    moderation::takedown::load_once(store.as_ref()).await
+                } else {
+                    let saved = t.saved_list_path.clone().map(|path| {
+                        Arc::new(moderation::takedown_saved::SavedList::new(
+                            path,
+                            std::time::Duration::from_secs(t.saved_list_max_age_secs),
+                        ))
+                    });
+                    moderation::takedown::start(
+                        store.clone(),
+                        std::time::Duration::from_secs(t.refresh_secs),
+                        std::time::Duration::from_secs(t.stale_alarm_secs),
+                        saved,
+                    )
+                    .await
+                }
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                 info!(
                     "Takedowns enabled, table={}, refresh={}s, stale alarm after {}s: key release refuses taken-down policy uuids",
@@ -1434,6 +1491,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // (Alt-Svc is only meaningful to a TCP client). QUIC mandates TLS 1.3, so
     // H3 only runs when TLS is enabled; the cert/key are already validated by
     // the TCP path, so a successful UDP bind reliably implies a working listener.
+    if preflight {
+        info!("preflight: ok");
+        return Ok(());
+    }
+
+    if inherited.is_some() && !settings.tls_enabled {
+        return Err("LISTEN_FDS needs TLS (TLS_CERT_PATH and TLS_KEY_PATH)".into());
+    }
+    let (inherited_tcp, inherited_udp) = match inherited {
+        Some(i) => (Some(i.tcp), Some(i.udp)),
+        None => (None, None),
+    };
+    #[cfg(not(feature = "http3"))]
+    drop(inherited_udp);
     #[cfg(feature = "http3")]
     let (app, h3_listener) = {
         let h3_app_base = app.clone();
@@ -1450,9 +1521,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             // Parse as an IP first so IPv6 literals bind correctly: `format!("{}:{}")`
             // would turn a bare "::1" into the invalid "::1:443". Values that aren't
             // an IP literal (hostnames) fall back to (host, port) resolution.
-            let h3_bind = match h3_host.parse::<std::net::IpAddr>() {
-                Ok(ip) => std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, settings.port)),
-                Err(_) => std::net::UdpSocket::bind((h3_host.as_str(), settings.port)),
+            let h3_bind = match (inherited_udp, h3_host.parse::<std::net::IpAddr>()) {
+                (Some(socket), _) => Ok(socket),
+                (None, Ok(ip)) => {
+                    std::net::UdpSocket::bind(std::net::SocketAddr::new(ip, settings.port))
+                }
+                (None, Err(_)) => std::net::UdpSocket::bind((h3_host.as_str(), settings.port)),
             };
             match h3_bind {
                 Ok(socket) => {
@@ -1488,6 +1562,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Start RTMP server if RTMP_PORT is configured
     if let Ok(rtmp_port_str) = env::var("RTMP_PORT") {
         let rtmp_port: u16 = rtmp_port_str.parse().unwrap_or(1935);
+        // RTMP_BIND_HOST pins RTMP to one address (an IP literal); unset keeps all
+        // addresses. A daemon must not run with RTMP silently off, so with the host
+        // set a bad value or a failed bind stops startup.
+        let rtmp_listener = match env::var("RTMP_BIND_HOST") {
+            Ok(host) => {
+                let ip: std::net::IpAddr = host
+                    .parse()
+                    .map_err(|_| format!("RTMP_BIND_HOST must be an IP address, got {:?}", host))?;
+                let addr = std::net::SocketAddr::new(ip, rtmp_port);
+                Some(
+                    tokio::net::TcpListener::bind(addr)
+                        .await
+                        .map_err(|e| format!("RTMP: cannot bind {}: {}", addr, e))?,
+                )
+            }
+            Err(_) => None,
+        };
         let rtmp_redis_client = Arc::new(server_state.redis_client.clone());
         let rtmp_kas_key = kas_private_key_array;
 
@@ -1510,7 +1601,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 rtmp_kas_key,
                 event_broadcaster,
             );
-            if let Err(e) = rtmp_server.run().await {
+            let result = match rtmp_listener {
+                Some(listener) => rtmp_server.serve(listener).await,
+                None => rtmp_server.run().await,
+            };
+            if let Err(e) = result {
                 error!("RTMP server error: {}", e);
             }
         });
@@ -1543,45 +1638,126 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        let listener = match inherited_tcp {
+            Some(tcp) => tokio::net::TcpListener::from_std(tcp)?,
+            None => tokio::net::TcpListener::bind(&addr).await?,
+        };
 
-        serve_tls_listener(listener, tls_acceptor, app).await;
+        serve_tls_listener(listener, tls_acceptor, app, shutdown_signal(), DRAIN).await;
     } else {
         // TLS disabled - plain HTTP
         info!("TLS disabled - using plain HTTP");
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(
+        // Graceful shutdown on the signal, then at most DRAIN for open
+        // connections, as on the TLS path.
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
-        .await?;
+        .with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        });
+        let mut serving = tokio::spawn(async move { server.await });
+        tokio::select! {
+            r = &mut serving => return Ok(r??),
+            _ = shutdown_signal() => {}
+        }
+        let _ = stop_tx.send(());
+        match tokio::time::timeout(DRAIN, &mut serving).await {
+            Ok(r) => r??,
+            Err(_) => {
+                warn!("Shutdown: drain time over; closing the remaining connections");
+                serving.abort();
+            }
+        }
     }
 
     Ok(())
 }
 
-/// Accepts TLS connections forever and serves each on its own task.
+/// Log targets of the AWS SDK, kept at WARN unless RUST_LOG names them.
+const AWS_LOG_TARGETS: &[&str] = &[
+    "aws_config",
+    "aws_runtime",
+    "aws_sdk_dynamodb",
+    "aws_sdk_kms",
+    "aws_sdk_sso",
+    "aws_sdk_ssooidc",
+    "aws_sdk_sts",
+    "aws_smithy_runtime",
+    "aws_smithy_runtime_api",
+    "aws_credential_types",
+];
+
+/// How long arks lets open HTTP connections finish after SIGTERM. launchd's
+/// ExitTimeOut for the daemon is longer (15 s).
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// Resolves on SIGTERM or SIGINT.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(e) => {
+                error!("cannot listen for SIGTERM ({e}); only SIGINT drains");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Accepts TLS connections and serves each on its own task until `shutdown`
+/// resolves; then stops accepting, asks open HTTP connections to finish (HTTP/1.1
+/// closes after the current response, HTTP/2 sends GOAWAY) and waits up to
+/// `DRAIN` for them. WebSocket upgrades are not waited for.
 async fn serve_tls_listener(
     listener: tokio::net::TcpListener,
     tls_acceptor: TlsAcceptor,
     app: axum::Router,
+    shutdown: impl std::future::Future<Output = ()>,
+    drain: Duration,
 ) {
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    // Each connection task holds a sender; recv() returns None once all are gone.
+    let (open_tx, mut open_rx) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::pin!(shutdown);
     loop {
-        let (tcp_stream, remote_addr) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                error!("TCP accept error: {}", e);
-                continue;
-            }
+        let (tcp_stream, remote_addr) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(e) => {
+                    error!("TCP accept error: {}", e);
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
         };
         let tls_acceptor = tls_acceptor.clone();
         let app = app.clone();
-        tokio::spawn(serve_tls_connection(
-            tls_acceptor,
-            tcp_stream,
-            remote_addr,
-            app,
-        ));
+        let stop = stop_rx.clone();
+        let open = open_tx.clone();
+        tokio::spawn(async move {
+            serve_tls_connection(tls_acceptor, tcp_stream, remote_addr, app, stop).await;
+            drop(open);
+        });
+    }
+    drop(listener);
+    drop(open_tx);
+    let _ = stop_tx.send(true);
+    info!("Shutting down: no new connections; draining open ones for up to {drain:?}");
+    match tokio::time::timeout(drain, open_rx.recv()).await {
+        Ok(_) => info!("Shutdown: all connections closed"),
+        Err(_) => warn!("Shutdown: drain time over; closing the remaining connections"),
     }
 }
 
@@ -1592,6 +1768,7 @@ async fn serve_tls_connection(
     tcp_stream: tokio::net::TcpStream,
     remote_addr: std::net::SocketAddr,
     app: axum::Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     // TLS handshake with 10-second timeout - never blocks the accept loop
     let tls_stream = match tokio::time::timeout(
@@ -1623,13 +1800,29 @@ async fn serve_tls_connection(
             async move { tower_service.oneshot(request).await }
         });
 
-    if let Err(e) =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .http2()
-            .max_header_list_size(MAX_HEADER_LIST_BYTES)
-            .serve_connection_with_upgrades(io, hyper_service)
-            .await
-    {
+    let builder = {
+        let mut b =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        b.http2().max_header_list_size(MAX_HEADER_LIST_BYTES);
+        b
+    };
+    let conn = builder.serve_connection_with_upgrades(io, hyper_service);
+    tokio::pin!(conn);
+    // The stop may have been sent while the TLS handshake ran.
+    if *stop.borrow() {
+        conn.as_mut().graceful_shutdown();
+    }
+    let result = loop {
+        tokio::select! {
+            r = conn.as_mut() => break r,
+            changed = stop.changed(), if !*stop.borrow() => {
+                if changed.is_err() || *stop.borrow() {
+                    conn.as_mut().graceful_shutdown();
+                }
+            }
+        }
+    };
+    if let Err(e) = result {
         let err_str = e.to_string();
         if !err_str.contains("reset")
             && !err_str.contains("closed")
@@ -3420,11 +3613,15 @@ fn validate_media_config(
     Ok(())
 }
 
-async fn load_apple_app_site_association() -> Arc<RwLock<String>> {
-    let content = fs::read_to_string("apple-app-site-association.json")
+/// `APPLE_APP_SITE_ASSOCIATION_PATH`, or `apple-app-site-association.json` in the
+/// working directory when unset (the launchd daemon runs in `/`, so it sets it).
+async fn load_apple_app_site_association() -> Result<Arc<RwLock<String>>, String> {
+    let path = env::var("APPLE_APP_SITE_ASSOCIATION_PATH")
+        .unwrap_or_else(|_| "apple-app-site-association.json".to_string());
+    let content = fs::read_to_string(&path)
         .await
-        .expect("Failed to read apple-app-site-association.json");
-    Arc::new(RwLock::new(content))
+        .map_err(|e| format!("cannot read the Apple app site association file {path}: {e}"))?;
+    Ok(Arc::new(RwLock::new(content)))
 }
 
 // RewindableStream removed - no longer needed with Axum routing
@@ -3594,8 +3791,154 @@ mod h2_header_limit_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
-        tokio::spawn(serve_tls_listener(listener, acceptor, app));
+        tokio::spawn(serve_tls_listener(
+            listener,
+            acceptor,
+            app,
+            std::future::pending(),
+            DRAIN,
+        ));
         (port, cert.to_vec())
+    }
+
+    /// After the shutdown signal the listener stops accepting, lets a request in
+    /// flight finish, and returns; a request that outlives the drain time is cut.
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_requests_then_returns() {
+        modules::tls_profile::install_default_provider().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = ck.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
+        );
+        let server = rustls_server_config(vec![cert.clone()], key, false).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    "done"
+                }),
+            )
+            .route(
+                "/stuck",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    "never"
+                }),
+            );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_tls_listener(
+            listener,
+            acceptor,
+            app,
+            async {
+                let _ = stopped.await;
+            },
+            Duration::from_secs(2),
+        ));
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
+            .build()
+            .unwrap();
+        let slow = tokio::spawn(client.get(format!("https://localhost:{port}/slow")).send());
+        let stuck = tokio::spawn(client.get(format!("https://localhost:{port}/stuck")).send());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = std::time::Instant::now();
+        stop.send(()).unwrap();
+
+        let r = slow.await.unwrap().expect("the in-flight request finishes");
+        assert_eq!(r.text().await.unwrap(), "done");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the listener returns after the drain time")
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2) && waited < Duration::from_secs(4),
+            "{waited:?}"
+        );
+        drop(stuck);
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "no new connections after shutdown"
+        );
+    }
+
+    /// A connection accepted before the shutdown whose TLS handshake finishes
+    /// after it is closed at once (it has no request in flight; graceful
+    /// shutdown closes idle connections), and the listener returns well before
+    /// the drain time instead of waiting for it.
+    #[tokio::test]
+    async fn a_handshake_finishing_after_shutdown_is_closed_too() {
+        use tokio::io::AsyncReadExt;
+        modules::tls_profile::install_default_provider().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = ck.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()),
+        );
+        let server = rustls_server_config(vec![cert.clone()], key, false).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_tls_listener(
+            listener,
+            acceptor,
+            app,
+            async {
+                let _ = stopped.await;
+            },
+            Duration::from_secs(5),
+        ));
+
+        // Connected and accepted, but no ClientHello yet.
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let started = std::time::Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await
+            .expect("the handshake completes after the shutdown");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), tls.read_to_end(&mut response))
+            .await
+            .expect("the server closes the connection without waiting out the drain")
+            .ok();
+        assert!(
+            response.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&response)
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the listener returns without waiting out the drain")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// An HTTP/2 request carries a bearer far past hyper's default 16 KiB

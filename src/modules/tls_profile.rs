@@ -18,11 +18,11 @@
 
 pub use crypto_profile_awslc4 as crypto;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "http3"))]
 use std::sync::Arc;
 
 use crypto::rustls::ServerConfig;
-#[cfg(test)]
+#[cfg(any(test, feature = "http3"))]
 use crypto::rustls::crypto::CryptoProvider;
 use crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use crypto::{CryptoError, Options, Profile, Resolved, TlsError, fips, resolve, tls};
@@ -104,9 +104,10 @@ pub fn h3_server_config(
     Ok(config)
 }
 
-/// Build a [`CryptoProvider`] for the resolved policy (used by tests and QUIC
-/// client harnesses).
-#[cfg(test)]
+/// Build a [`CryptoProvider`] for the resolved policy (used by tests, QUIC
+/// client harnesses and `arks-probe`).
+#[cfg(any(test, feature = "http3"))]
+#[cfg_attr(not(test), allow(dead_code))] // arks itself uses it only in tests
 pub fn crypto_provider(allow_tls12: bool) -> Result<Arc<CryptoProvider>, CryptoError> {
     let resolved = resolve_policy(allow_tls12)?;
     tls::crypto_provider(&resolved.tls).map(Arc::new)
