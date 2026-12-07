@@ -7,7 +7,9 @@
 use super::ConfigAllowlist;
 use super::attestation::{AttestError, RecordAttestation};
 use super::record::{self, Record, RecordError};
-use super::store::{AssessmentStore, Inserted, State as RecordState, StoreError, StoredRecord};
+use super::store::{
+    AssessmentStore, Inserted, State as RecordState, StoreError, StoredRecord, Supersede,
+};
 use crate::modules::authzen::cwt_subject::subject_id_bind;
 use crate::modules::license::LicenseError;
 use crate::modules::license::pdp::PlatformPdp;
@@ -33,6 +35,8 @@ pub const PATH: &str = "/moderation/v1/assessment-records";
 /// with the node's own publish decision.
 pub const CREATOR_GATE_FQN: &str = "https://patreon.arkavo.com/attr/arkavo-creator/value/publish";
 const MAX_BODY_BYTES: usize = 64 * 1024;
+/// How far ahead of the server clock a record's `createdAt` may be.
+const MAX_CLOCK_AHEAD_SECS: i64 = 300;
 /// Re-reads of a record to supersede that changed state under us.
 const SUPERSEDE_ATTEMPTS: usize = 3;
 
@@ -169,6 +173,15 @@ pub async fn submit(
 
 impl AssessmentState {
     pub async fn submit(&self, headers: &HeaderMap, body: &[u8]) -> Response {
+        // The router's `DefaultBodyLimit` bounds the body too; this keeps the
+        // bound next to the parse, whatever transport delivered it.
+        if body.len() > MAX_BODY_BYTES {
+            return fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "body is over 64 KiB",
+            );
+        }
         let now = (self.clock)();
         let person = match self.people.verify(headers, now).await {
             Ok(p) => p,
@@ -194,6 +207,10 @@ impl AssessmentState {
                 return fail(StatusCode::BAD_REQUEST, "categories_invalid", m);
             }
         };
+        // Old dates are left alone; a date ahead of the clock is refused.
+        if rec.created_at > now.saturating_add(MAX_CLOCK_AHEAD_SECS) {
+            return bad_request("createdAt is in the future");
+        }
         if !same_account(&rec.sub, &person.sub) {
             return fail(
                 StatusCode::FORBIDDEN,
@@ -297,21 +314,40 @@ impl AssessmentState {
                 Ok(None) => {}
                 Err(e) => return store_fail(e),
             }
-            let supersede = match &stored.supersedes {
+            // A policy uuid's records belong to the account that filed the
+            // first one.
+            match self.store.owner_of(&stored.policy_uuid).await {
+                Ok(Some(owner)) if !same_account(&owner, &stored.sub) => return other_owner(),
+                Ok(_) => {}
+                Err(e) => return store_fail(e),
+            }
+            let prior = match &stored.supersedes {
                 None => None,
-                Some(prior) => match self.store.get(&stored.policy_uuid, prior).await {
-                    // Only an active record moves to superseded.
-                    Ok(Some(p)) if p.state.can_move_to(RecordState::Superseded) => {
-                        Some(prior.as_str())
-                    }
-                    // Already superseded or retired: it stays as it is.
-                    Ok(Some(_)) => None,
+                Some(id) => match self.store.get(&stored.policy_uuid, id).await {
+                    Ok(Some(p)) => Some(p),
                     Ok(None) => {
                         return bad_request("supersedes names no record of this policy");
                     }
                     Err(e) => return store_fail(e),
                 },
             };
+            // Implied by the owner check, and checked again here: only the
+            // caller's own record is superseded.
+            if let Some(p) = &prior
+                && !same_account(&p.sub, &stored.sub)
+            {
+                return other_owner();
+            }
+            // Only an active record moves to superseded; one already superseded
+            // or retired stays as it is. The write is conditioned on the sub
+            // just checked, as stored.
+            let supersede = prior
+                .as_ref()
+                .filter(|p| p.state.can_move_to(RecordState::Superseded))
+                .map(|p| Supersede {
+                    assessment_id: &p.assessment_id,
+                    owner: &p.sub,
+                });
             match self.store.insert(&stored, supersede).await {
                 Ok(Inserted::Created) => {
                     info!(
@@ -337,6 +373,14 @@ impl AssessmentState {
 
 /// Same key: identical bytes are the same registration (200, the stored
 /// receipt); anything else is a conflict.
+fn other_owner() -> Response {
+    fail(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "policy belongs to another account",
+    )
+}
+
 fn replay(new: &StoredRecord, existing: &StoredRecord) -> Response {
     if existing.record_digest == new.record_digest {
         receipt(StatusCode::OK, existing)
@@ -405,10 +449,13 @@ mod tests {
         async fn get(&self, p: &str, a: &str) -> Result<Option<StoredRecord>, StoreError> {
             self.inner.get(p, a).await
         }
+        async fn owner_of(&self, p: &str) -> Result<Option<String>, StoreError> {
+            self.inner.owner_of(p).await
+        }
         async fn insert(
             &self,
             r: &StoredRecord,
-            supersede: Option<&str>,
+            supersede: Option<Supersede<'_>>,
         ) -> Result<Inserted, StoreError> {
             {
                 let mut n = self.n.lock().unwrap();
@@ -929,6 +976,194 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(v["error"], "service_unavailable");
         assert!(h.pdp.calls.lock().unwrap().is_empty());
+    }
+
+    const OTHER: &str = "11111111-2222-4333-8444-555555555555";
+
+    /// Submits `record` signed in as `sub`, with a record token for `sub`.
+    async fn register_as(h: &Harness, sub: &str, record: &[u8]) -> (StatusCode, Value) {
+        let t = record_token(
+            h,
+            record,
+            vec![(Cbor::Integer(2.into()), Cbor::Text(sub.into()))],
+        );
+        post(h, &session(h, sub), body(record, &t)).await
+    }
+
+    fn state_of(h: &Harness, id: &str) -> Option<RecordState> {
+        h.store
+            .records
+            .lock()
+            .unwrap()
+            .get(&(POLICY_UUID.to_string(), id.to_string()))
+            .map(|r| r.state)
+    }
+
+    #[tokio::test]
+    async fn a_policys_records_belong_to_the_account_that_filed_the_first() {
+        let h = harness();
+        assert_eq!(
+            register(&h, &canonical(&record_value())).await.0,
+            StatusCode::CREATED
+        );
+        // Another account, a new record under the same policy uuid.
+        let other = with(|m| {
+            m.insert("sub".into(), json!(OTHER));
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+        });
+        let (status, v) = register_as(&h, OTHER, &other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            v,
+            json!({"error": "forbidden", "message": "policy belongs to another account"})
+        );
+        // The same, naming the first record in `supersedes`: refused, and
+        // the first record stays active.
+        let superseding = with(|m| {
+            m.insert("sub".into(), json!(OTHER));
+            m.insert(
+                "assessmentId".into(),
+                json!("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+            m.insert("supersedes".into(), json!(ASSESSMENT_ID));
+        });
+        let (status, v) = register_as(&h, OTHER, &superseding).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(v["message"], "policy belongs to another account");
+        assert_eq!(state_of(&h, ASSESSMENT_ID), Some(RecordState::Active));
+        assert_eq!(h.store.records.lock().unwrap().len(), 1);
+        // The first account still files under its policy.
+        let own = with(|m| {
+            m.insert(
+                "assessmentId".into(),
+                json!("cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+            m.insert("supersedes".into(), json!(ASSESSMENT_ID));
+        });
+        assert_eq!(register(&h, &own).await.0, StatusCode::CREATED);
+        assert_eq!(state_of(&h, ASSESSMENT_ID), Some(RecordState::Superseded));
+    }
+
+    /// The supersede check holds on its own, even where the stored owner
+    /// (the lowest assessmentId) is the caller.
+    #[tokio::test]
+    async fn only_the_callers_own_record_is_superseded() {
+        let h = harness();
+        let seed = |id: &str, sub: &str| {
+            let mut r = h
+                .store
+                .records
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .cloned()
+                .unwrap();
+            r.assessment_id = id.into();
+            r.sub = sub.into();
+            r.record_digest = format!("seeded-{id}");
+            h.store
+                .records
+                .lock()
+                .unwrap()
+                .insert((POLICY_UUID.to_string(), id.to_string()), r);
+        };
+        // One real record, then a lower-id one of the caller and a record of
+        // another account in the same policy, placed directly in the store.
+        register(&h, &canonical(&record_value())).await;
+        let mine = "00000000-0000-4000-8000-000000000000";
+        let theirs = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        seed(mine, SUB);
+        seed(theirs, OTHER);
+        let rec = with(|m| {
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+            m.insert("supersedes".into(), json!(theirs));
+        });
+        let (status, v) = register(&h, &rec).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(v["message"], "policy belongs to another account");
+        assert_eq!(state_of(&h, theirs), Some(RecordState::Active));
+        // Superseding the caller's own record still works.
+        let rec = with(|m| {
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+            m.insert("supersedes".into(), json!(mine));
+        });
+        assert_eq!(register(&h, &rec).await.0, StatusCode::CREATED);
+        assert_eq!(state_of(&h, mine), Some(RecordState::Superseded));
+    }
+
+    #[tokio::test]
+    async fn a_future_created_at_is_refused_and_old_dates_are_not() {
+        let h = harness();
+        let ahead = with(|m| {
+            m.insert("createdAt".into(), json!(NOW + MAX_CLOCK_AHEAD_SECS + 1));
+        });
+        let (status, v) = register(&h, &ahead).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"], "invalid_request");
+        assert_eq!(v["message"], "createdAt is in the future");
+        let at_bound = with(|m| {
+            m.insert("createdAt".into(), json!(NOW + MAX_CLOCK_AHEAD_SECS));
+        });
+        assert_eq!(register(&h, &at_bound).await.0, StatusCode::CREATED);
+        let old = with(|m| {
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+            m.insert("createdAt".into(), json!(1));
+        });
+        assert_eq!(register(&h, &old).await.0, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn submit_refuses_a_body_over_64_kib_before_parsing() {
+        let h = harness();
+        let res =
+            h.st.submit(
+                &headers("not-even-checked"),
+                &vec![b'{'; MAX_BODY_BYTES + 1],
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // At the bound the body is parsed (and here refused as a bad bearer).
+        let res =
+            h.st.submit(&headers("not-even-checked"), &vec![b'{'; MAX_BODY_BYTES])
+                .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// HTTP/3 (`h3.rs`) buffers the whole body (up to 2 MiB) and hands the
+    /// router `Body::from(Bytes)`. The router's limit still refuses it, with
+    /// or without a Content-Length.
+    #[tokio::test]
+    async fn a_fully_buffered_body_over_64_kib_is_refused_by_the_router() {
+        let h = harness();
+        let s = session(&h, SUB);
+        for with_length in [false, true] {
+            let big = axum::body::Bytes::from(vec![b' '; MAX_BODY_BYTES + 1]);
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(PATH)
+                .header("authorization", format!("Bearer {s}"));
+            if with_length {
+                req = req.header("content-length", big.len());
+            }
+            let res = router(h.st.clone())
+                .oneshot(req.body(Body::from(big)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "{with_length}");
+        }
     }
 
     #[tokio::test]

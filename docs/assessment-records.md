@@ -52,7 +52,7 @@ A JSON object with exactly these 13 keys:
 | `categories` | array of `{"basis", "name"}`, sorted by `name`. `name` is `nudity` or `violence`; `basis` is `machine`, `declared`, `both` or `uncertain-confirmed`. An empty array means a clean recording. |
 | `configDigest` | base64url (no padding) SHA-256 of the pinned assessment configuration |
 | `coverage` | the string `complete` (an incomplete assessment produces no record) |
-| `createdAt` | integer, UTC seconds |
+| `createdAt` | integer, UTC seconds; at most 300 s after the server's clock (older dates are accepted) |
 | `creatorPolicy` | non-negative integer: the assessment configuration's creator-policy version (CRE-404), stored as is |
 | `declinedUncertain` | sorted array of distinct category names: uncertain categories the creator answered No, so none of them is in `categories` |
 | `keyId` | the App Attest key id (non-empty, at most 256 bytes) |
@@ -95,25 +95,34 @@ takes `{record: base64url(canonical), token}`.
 
 ## Checks, in order
 
-1. The bearer verifies as a person's session token (401 / 403 / 503).
-2. The body is `{"record", "token"}` and `record` is base64url (400).
-3. The record parses as one JSON object with no repeated key. Then `schema` is checked
+1. The body is at most 64 KiB (413). The router enforces this, and so does the handler
+   before it parses anything.
+2. The bearer verifies as a person's session token (401 / 403 / 503).
+3. The body is `{"record", "token"}` and `record` is base64url (400).
+4. The record parses as one JSON object with no repeated key. Then `schema` is checked
    (`schema_unsupported`), then the key set, then each field (`categories_invalid` for
    an unknown or repeated category or basis, `invalid_request` otherwise), then the
-   canonical form (400).
-4. The record's `sub` is the bearer's `sub`. The comparison drops any `arkavo:` prefix
+   canonical form, then `createdAt` is at most 300 s ahead of the clock (400).
+5. The record's `sub` is the bearer's `sub`. The comparison drops any `arkavo:` prefix
    and ignores case in a hyphenated UUID (403).
-5. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
-6. The attestation token verifies and names this record. Its `sub` is the record's
+6. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
+7. The attestation token verifies and names this record. Its `sub` is the record's
    and its `arkavo_device.app_env` is `production` (401). The record's `keyId` is not
    compared: the token carries no key id claim.
-7. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
+8. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
    token as the entity, action `publish`, and one resource: `ephemeralId` is the
    `policyUuid` and the only attribute value is
    `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`. Only
    `DECISION_PERMIT` passes (403 / 503). Which audiences a recording may reach is not
    checked here; that stays with the node's own publish decision.
-8. The store write (201 / 200 / 409 / 400 / 503).
+9. The store write. An identical record already stored is a replay (200) and a different
+   one under the same key a conflict (409). Otherwise the policy uuid's owner is checked
+   (403), then `supersedes` (400 if it names no record of this policy, 403 if the record it
+   names is another account's), then the insert (201 / 503).
+
+`keyId` and `policyDigest` are stored as the creator states them. The intake checks
+their form only; they are checked against the key and the package at key release, in a
+later change.
 
 ### Errors
 
@@ -121,15 +130,15 @@ Every error body is `{"error": "<code>", "message": "<text>"}`.
 
 | Status | `error` | When |
 |---|---|---|
-| 400 | `invalid_request` | Body not `{record, token}`, record not base64url, not JSON, wrong key set, a field of the wrong type or shape, bytes not canonical, a record that supersedes itself, or `supersedes` naming no record of this policy |
+| 400 | `invalid_request` | Body not `{record, token}`, record not base64url, not JSON, wrong key set, a field of the wrong type or shape, bytes not canonical, `createdAt` more than 300 s in the future, a record that supersedes itself, or `supersedes` naming no record of this policy |
 | 400 | `schema_unsupported` | `schema` is not `arkavo.creator.assessment-record/1`; Creator keeps the record queued for an app update |
 | 400 | `categories_invalid` | An unknown or repeated category, an unknown basis, or a declined category that is also in `categories` |
 | 401 | `authentication_failed` | Missing, invalid or expired bearer, or no platform audience |
 | 401 | `invalid_token` | The attestation token does not verify, has the wrong content type or claims, is for other bytes or another account, or is not from a production app |
-| 403 | `forbidden` | The bearer is not a person, or the record's `sub` is another account |
+| 403 | `forbidden` | The bearer is not a person, the record's `sub` is another account, or the policy uuid's records belong to another account (`"policy belongs to another account"`, also for a `supersedes` naming another account's record) |
 | 403 | `not_publisher` | The platform did not permit `publish` on the paid creator gate (a deny or a refused request) |
 | 409 | `conflict` | A different record is already stored under this `(policyUuid, assessmentId)` |
-| 413 | | Body over 64 KiB |
+| 413 | `payload_too_large` from the handler; the router's own limit answers 413 with axum's plain-text body | Body over 64 KiB |
 | 422 | `config_retired` | `configDigest` is unknown or retired. This is deliberately one code, so Creator reassesses. |
 | 503 | `service_unavailable` | Intake off, identity keys, the platform decision, or the store unavailable |
 
@@ -190,9 +199,19 @@ DynamoDB table `ASSESSMENT_RECORDS_TABLE`: partition key `policyUuid` (S), sort 
 
 Records are inserted with a conditional put and never replaced.
 
+**One account per policy uuid.** A policy uuid's records belong to the account that
+filed the first one. Before inserting, the intake reads the owner of the policy's
+records: a Query on the partition key with `Limit=1`, reading `sub`. A record from any
+other account under that policy uuid gets 403 `forbidden`, "policy belongs to another
+account". The subjects are compared as the bearer check compares them. Since every
+record of a policy has the same owner, the first item the Query returns names it.
+
 States only move forward: `active` → `superseded` → `retired`. A new record starts
 `active`. When `supersedes` names an `active` record of the same `policyUuid`, that
-record becomes `superseded` in the same transaction as the insert. If it is already
+record becomes `superseded` in the same transaction as the insert. The intake first
+checks that the named record is the caller's own (403 otherwise). The update is
+conditioned on both `state = active` and the record's stored `sub` being the one just
+checked, so a concurrent change leaves it untouched. If it is already
 `superseded` or `retired`, it stays as it is and the new record is still stored.
 `supersedes` is looked up only under the same `policyUuid`. A record of another policy,
 or none at all, is refused with 400. Nothing in this PR retires a record.
@@ -206,8 +225,8 @@ aws dynamodb create-table --table-name prod-assessment-records \
   --billing-mode PAY_PER_REQUEST
 ```
 
-The `arks-prod` user needs `dynamodb:GetItem`, `PutItem` and `UpdateItem` on the
-table. The superseding write is a `TransactWriteItems`, which IAM authorizes as the
+The `arks-prod` user needs `dynamodb:GetItem`, `Query`, `PutItem` and `UpdateItem`
+on the table. The superseding write is a `TransactWriteItems`, which IAM authorizes as the
 `PutItem` and `UpdateItem` of its items.
 
 ## Configuration

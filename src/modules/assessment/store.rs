@@ -86,14 +86,27 @@ pub trait AssessmentStore: Send + Sync {
         assessment_id: &str,
     ) -> Result<Option<StoredRecord>, StoreError>;
 
+    /// The `sub` of a stored record of `policy_uuid`, or `None` when the
+    /// policy has none. A policy's records all belong to one account (the
+    /// intake refuses any other), so any one of them names it.
+    async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError>;
+
     /// Stores `record` unless its key exists. With `supersede`, in the same
     /// write, moves that record of the same policy from `active` to
-    /// `superseded`; if it is not `active` then, nothing is written.
+    /// `superseded`, and only while its stored `sub` is still `owner`; if
+    /// either condition fails, nothing is written (`PriorChanged`).
     async fn insert(
         &self,
         record: &StoredRecord,
-        supersede: Option<&str>,
+        supersede: Option<Supersede<'_>>,
     ) -> Result<Inserted, StoreError>;
+}
+
+/// The record a new record supersedes, and the `sub` it must still carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Supersede<'a> {
+    pub assessment_id: &'a str,
+    pub owner: &'a str,
 }
 
 fn unavailable<E: std::fmt::Display>(e: E) -> StoreError {
@@ -243,10 +256,36 @@ impl AssessmentStore for DynamoAssessmentStore {
         out.item().map(record).transpose()
     }
 
+    async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError> {
+        let out = self
+            .client
+            .query()
+            .table_name(&self.table)
+            .key_condition_expression("#pk = :pk")
+            .expression_attribute_names("#pk", PK)
+            .expression_attribute_names("#sub", "sub")
+            .expression_attribute_values(":pk", s(policy_uuid))
+            .projection_expression("#sub")
+            .limit(1)
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+        match out.items().first() {
+            None => Ok(None),
+            Some(item) => item
+                .get("sub")
+                .and_then(|v| v.as_s().ok())
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| StoreError::Unavailable("item has no valid sub".into())),
+        }
+    }
+
     async fn insert(
         &self,
         r: &StoredRecord,
-        supersede: Option<&str>,
+        supersede: Option<Supersede<'_>>,
     ) -> Result<Inserted, StoreError> {
         use aws_sdk_dynamodb::types::{Put, TransactWriteItem, Update};
         let Some(prior) = supersede else {
@@ -280,12 +319,14 @@ impl AssessmentStore for DynamoAssessmentStore {
         let update = Update::builder()
             .table_name(&self.table)
             .key(PK, s(&r.policy_uuid))
-            .key(SK, s(prior))
+            .key(SK, s(prior.assessment_id))
             .update_expression("SET #s = :next")
-            .condition_expression("#s = :active")
+            .condition_expression("#s = :active AND #sub = :sub")
             .expression_attribute_names("#s", "state")
+            .expression_attribute_names("#sub", "sub")
             .expression_attribute_values(":next", s(State::Superseded.as_str()))
             .expression_attribute_values(":active", s(State::Active.as_str()))
+            .expression_attribute_values(":sub", s(prior.owner))
             .build()
             .map_err(unavailable)?;
         let out = self
@@ -357,10 +398,23 @@ pub mod memory {
                 .cloned())
         }
 
+        async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError> {
+            self.check()?;
+            // DynamoDB's Query returns the lowest sort key first.
+            Ok(self
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((p, _), _)| p == policy_uuid)
+                .min_by(|a, b| a.0.1.cmp(&b.0.1))
+                .map(|(_, r)| r.sub.clone()))
+        }
+
         async fn insert(
             &self,
             r: &StoredRecord,
-            supersede: Option<&str>,
+            supersede: Option<Supersede<'_>>,
         ) -> Result<Inserted, StoreError> {
             self.check()?;
             let mut records = self.records.lock().unwrap();
@@ -369,9 +423,11 @@ pub mod memory {
                 return Ok(Inserted::Existing(Box::new(existing.clone())));
             }
             if let Some(prior) = supersede {
-                let prior_key = (r.policy_uuid.clone(), prior.to_string());
+                let prior_key = (r.policy_uuid.clone(), prior.assessment_id.to_string());
                 match records.get_mut(&prior_key) {
-                    Some(p) if p.state == State::Active => p.state = State::Superseded,
+                    Some(p) if p.state == State::Active && p.sub == prior.owner => {
+                        p.state = State::Superseded
+                    }
                     _ => return Ok(Inserted::PriorChanged),
                 }
             }
@@ -385,6 +441,13 @@ pub mod memory {
 mod tests {
     use super::memory::MemoryAssessmentStore;
     use super::*;
+
+    pub fn prior<'a>(id: &'a str, owner: &'a str) -> Option<Supersede<'a>> {
+        Some(Supersede {
+            assessment_id: id,
+            owner,
+        })
+    }
 
     pub fn stored(policy: &str, id: &str, supersedes: Option<&str>) -> StoredRecord {
         StoredRecord {
@@ -448,21 +511,38 @@ mod tests {
             store.insert(&stored("p", "a", None), None).await,
             Ok(Inserted::Existing(_))
         ));
+        assert_eq!(store.owner_of("p").await, Ok(Some("s".into())));
+        assert_eq!(store.owner_of("q").await, Ok(None));
         // Superseding a missing record writes nothing.
         let next = stored("p", "b", Some("a"));
         assert_eq!(
-            store.insert(&next, Some("zzz")).await,
+            store.insert(&next, prior("zzz", "s")).await,
             Ok(Inserted::PriorChanged)
         );
         assert_eq!(store.get("p", "b").await, Ok(None));
-        assert_eq!(store.insert(&next, Some("a")).await, Ok(Inserted::Created));
+        // Nor does one whose stored sub is not the expected owner.
+        assert_eq!(
+            store.insert(&next, prior("a", "other")).await,
+            Ok(Inserted::PriorChanged)
+        );
+        assert_eq!(store.get("p", "b").await, Ok(None));
+        assert_eq!(
+            store.get("p", "a").await.unwrap().unwrap().state,
+            State::Active
+        );
+        assert_eq!(
+            store.insert(&next, prior("a", "s")).await,
+            Ok(Inserted::Created)
+        );
         assert_eq!(
             store.get("p", "a").await.unwrap().unwrap().state,
             State::Superseded
         );
         // A superseded record is not superseded again.
         assert_eq!(
-            store.insert(&stored("p", "c", Some("a")), Some("a")).await,
+            store
+                .insert(&stored("p", "c", Some("a")), prior("a", "s"))
+                .await,
             Ok(Inserted::PriorChanged)
         );
         // Another policy's record of the same id is a different record.
@@ -472,6 +552,7 @@ mod tests {
 
 #[cfg(test)]
 mod dynamodb_local {
+    use super::tests::prior;
     use super::*;
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
@@ -523,19 +604,34 @@ mod dynamodb_local {
             store.insert(&first, None).await,
             Ok(Inserted::Existing(_))
         ));
+        assert_eq!(store.owner_of("p").await, Ok(Some("s".into())));
+        assert_eq!(store.owner_of("q").await, Ok(None));
         let next = super::tests::stored("p", "b", Some("a"));
         assert_eq!(
-            store.insert(&next, Some("missing")).await,
+            store.insert(&next, prior("missing", "s")).await,
             Ok(Inserted::PriorChanged)
         );
         assert_eq!(store.get("p", "b").await.unwrap(), None);
-        assert_eq!(store.insert(&next, Some("a")).await, Ok(Inserted::Created));
+        // The Update's sub condition refuses another owner; nothing is written.
+        assert_eq!(
+            store.insert(&next, prior("a", "other")).await,
+            Ok(Inserted::PriorChanged)
+        );
+        assert_eq!(store.get("p", "b").await.unwrap(), None);
+        assert_eq!(
+            store.get("p", "a").await.unwrap().unwrap().state,
+            State::Active
+        );
+        assert_eq!(
+            store.insert(&next, prior("a", "s")).await,
+            Ok(Inserted::Created)
+        );
         assert_eq!(
             store.get("p", "a").await.unwrap().unwrap().state,
             State::Superseded
         );
         assert!(matches!(
-            store.insert(&next, Some("a")).await,
+            store.insert(&next, prior("a", "s")).await,
             Ok(Inserted::Existing(_))
         ));
         client
