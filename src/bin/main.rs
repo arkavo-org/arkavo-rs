@@ -15,8 +15,8 @@ mod modules;
 use modules::c2pa_signing;
 use modules::crypto::custom_ecdh;
 use modules::{
-    authzen, cbor_protocol, decision_gate, http_rewrap, media_api, moderation, ntdf_token,
-    owner_kas, platform_proxy,
+    assessment, authzen, cbor_protocol, decision_gate, http_rewrap, media_api, moderation,
+    ntdf_token, owner_kas, platform_proxy,
 };
 use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
@@ -605,6 +605,32 @@ async fn apple_app_site_association_handler(
 
 /// The FairPlay credentials directory: `FAIRPLAY_CREDENTIALS_PATH`, or the
 /// SDK's bundled sample credentials.
+/// A DynamoDB client: the AWS default chain, or `endpoint` (DynamoDB Local,
+/// development only). DynamoDB Local ignores credentials but the SDK signs
+/// every request, so it gets fixed placeholders here rather than in the
+/// process environment, where the KMS signer would pick them up.
+async fn dynamodb_client(endpoint: Option<&str>, what: &str) -> aws_sdk_dynamodb::Client {
+    match endpoint {
+        Some(endpoint) => {
+            info!("{what} store: DynamoDB at {endpoint}");
+            let conf = aws_sdk_dynamodb::config::Builder::new()
+                .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+                .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+                .endpoint_url(endpoint)
+                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                    "local",
+                    "local",
+                    None,
+                    None,
+                    "dynamodb-local",
+                ))
+                .build();
+            aws_sdk_dynamodb::Client::from_conf(conf)
+        }
+        None => aws_sdk_dynamodb::Client::new(modules::aws::shared_config().await),
+    }
+}
+
 #[cfg(feature = "fairplay")]
 fn fairplay_credentials_path() -> std::path::PathBuf {
     std::env::var_os("FAIRPLAY_CREDENTIALS_PATH")
@@ -1128,29 +1154,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
     {
         Some(s) => {
-            let dynamodb = match &s.dynamodb_endpoint {
-                // DynamoDB Local ignores credentials but the SDK signs
-                // every request, so give it fixed placeholders here rather
-                // than in the process environment, where the KMS signer
-                // would pick them up.
-                Some(endpoint) => {
-                    info!("Moderation store: DynamoDB at {endpoint}");
-                    let conf = aws_sdk_dynamodb::config::Builder::new()
-                        .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-                        .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
-                        .endpoint_url(endpoint)
-                        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
-                            "local",
-                            "local",
-                            None,
-                            None,
-                            "moderation-local",
-                        ))
-                        .build();
-                    aws_sdk_dynamodb::Client::from_conf(conf)
-                }
-                None => aws_sdk_dynamodb::Client::new(modules::aws::shared_config().await),
-            };
+            let dynamodb = dynamodb_client(s.dynamodb_endpoint.as_deref(), "Moderation").await;
             let store = moderation::store::DynamoReportStore::new(
                 dynamodb.clone(),
                 s.table.clone(),
@@ -1186,6 +1190,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }))
         }
         None => moderation::api::unconfigured_router(),
+    };
+
+    // Assessment-record intake (arkavo-rs#94) — off unless ASSESSMENT_INTAKE=on.
+    let assessment_router = match assessment::settings_from_env()
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+    {
+        Some(s) => {
+            let dynamodb = dynamodb_client(s.dynamodb_endpoint.as_deref(), "Assessment").await;
+            let pdp = modules::license::pdp::PlatformPdp::new(
+                &s.platform_url,
+                s.token_url.clone(),
+                s.client_id.clone(),
+                s.client_secret.clone(),
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            info!(
+                "Assessment intake enabled, table={}, {} configuration(s) ({} accepted), token aud={}",
+                s.table,
+                s.configs.len(),
+                s.configs.accepted(),
+                s.token_audience
+            );
+            assessment::api::router(Arc::new(assessment::api::AssessmentState {
+                people: modules::license::config::person_verifier_from_env(),
+                attestation: Arc::new(assessment::attestation::IdentityRecordToken {
+                    keys: authzen::cose_keys::CoseKeyCache::new(s.cose_keys_url.clone()),
+                    issuer: s.issuer.clone(),
+                    audience: s.token_audience.clone(),
+                }),
+                publish: Arc::new(pdp),
+                store: Arc::new(assessment::store::DynamoAssessmentStore::new(
+                    dynamodb,
+                    s.table.clone(),
+                )),
+                configs: s.configs,
+                clock: assessment::api::now,
+            }))
+        }
+        None => assessment::api::unconfigured_router(),
     };
 
     // Owner KAS relay (arkavo-rs#163) — off unless OWNER_KAS=on.
@@ -1306,6 +1349,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .merge(authz_router)
         .merge(authzen_router)
         .merge(moderation_router)
+        .merge(assessment_router)
         .merge(owner_kas_router)
         .merge(media_router)
         .merge(c2pa_router)
