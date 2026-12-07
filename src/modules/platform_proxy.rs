@@ -96,13 +96,6 @@ pub async fn proxy(
     State(state): State<Arc<PlatformProxyState>>,
     req: Request,
 ) -> Result<Response, StatusCode> {
-    let path_query = req
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-    let url = format!("{}{}", state.upstream_base, path_query);
-
     let (parts, body) = req.into_parts();
 
     let body_bytes: Bytes = axum::body::to_bytes(body, MAX_PROXY_BODY)
@@ -111,7 +104,22 @@ pub async fn proxy(
             nanotdf::warn!("proxy request body read error: {e}");
             StatusCode::PAYLOAD_TOO_LARGE
         })?;
+    forward(&state, &parts, body_bytes).await
+}
 
+/// Forwards a request already read into `body_bytes` to the upstream, at the
+/// request's own path and query, and relays the answer.
+pub async fn forward(
+    state: &PlatformProxyState,
+    parts: &axum::http::request::Parts,
+    body_bytes: Bytes,
+) -> Result<Response, StatusCode> {
+    let path_query = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let url = format!("{}{}", state.upstream_base, path_query);
     let mut headers = parts.headers.clone();
     strip_proxy_headers(&mut headers);
 

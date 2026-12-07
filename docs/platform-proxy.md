@@ -59,11 +59,34 @@ published production name.
 ## Authorization service forwarding
 
 `AUTHZ_PROXY=on` exposes the platform's authorization.v2 decision endpoints
-through this host. PDP delegators — the entitled-catalog endpoint on
-iroh.arkavo.net (tdf-iroh-s3#5) — call
-`POST /authorization.v2.AuthorizationService/GetDecisionMultiResource` here
-with their service credentials; arks only relays, the platform's own authn
-governs access and all policy evaluation stays in the platform.
+through this host, behind a shape check per caller (devsecops#58). All
+policy evaluation stays in the platform, which also authenticates the caller
+(issuer, signature, audience, expiry) and applies its role policy.
+
+| Caller | Method | Request shape |
+|---|---|---|
+| Person (passkey token: `aud` holds `arkavo`, person `sub`, no agent marker) | `GetDecision` only | `entityIdentifier` exactly `{"withRequestToken": true}` (the caller's own access), `action.name` `read`, one `resource` with 1–32 `attributeValues.fqns` (each `https://`, ≤ 1024 bytes), optional `ephemeralId` |
+| Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–4 entities, `action.name` `read` or `publish`, 1–8 `resources` as above |
+| Anyone else, any other method | — | 404 `unimplemented` |
+
+Every request must be Connect JSON (`Content-Type: application/json`, camelCase
+field names) of at most 64 KiB, with no other fields (no obligations, no
+registered resources). Refusals use Connect's error body: 401
+`unauthenticated` (no or undecodable bearer), 400 `invalid_argument`, 404
+`unimplemented`, 413 `resource_exhausted`. A refused request never reaches the
+platform.
+
+The bearer is decoded but **not verified** here: it only chooses the row. The
+platform verifies the same `Authorization` header and its role policy allows
+persons `GetDecision` alone (an `extension` line,
+`p, role:unknown, authorization.v2.AuthorizationService/GetDecision, read, allow`),
+so a forged token gains nothing. The check is a CBOR decode and a JSON walk,
+about 3 µs, with no network call and no rate limit: the caps bound what one
+request can cost.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTHZ_PROXY_SERVICE_CLIENT_IDS` | empty | Comma list of service client ids (token `sub` `client:<id>`, role `service-account`) allowed `GetDecisionMultiResource`. Empty allows no service caller. |
 
 ## AuthZEN facade (`AUTHZEN_FACADE`)
 
