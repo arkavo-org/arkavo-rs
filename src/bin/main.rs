@@ -284,14 +284,20 @@ async fn log_request_middleware(
 /// `X-Auth-Token`: the session CWT ArkavoKit sends on the `/ws` handshake.
 const WS_SESSION_TOKEN_HEADER: &str = "x-auth-token";
 
-/// A session CWT on the `/ws` handshake must verify, `exp` included (arkavo-rs#71):
-/// accepting an expired one keeps a stale session alive, and the client never re-mints.
-/// Returns the refusal; a request without the header is left to the other checks.
+/// The `/ws` handshake requires an identity session CWT in `X-Auth-Token`, and it
+/// must verify, `exp` included (arkavo-rs#71): issuer, signature, both audiences
+/// (`arkavo` and the platform), a person subject, no agent marker. A registration
+/// token (no platform audience), a device or purpose token (another audience or a
+/// content type) and a missing header are refused. No passkey session is
+/// required. Returns the refusal, or `None` when the handshake may proceed.
 async fn refuse_bad_session_token(
     headers: &HeaderMap,
     verifier: &modules::license::person_token::PersonTokenVerifier,
 ) -> Option<axum::response::Response> {
-    let token = headers.get(WS_SESSION_TOKEN_HEADER)?;
+    let Some(token) = headers.get(WS_SESSION_TOKEN_HEADER) else {
+        warn!("/ws handshake refused: no session token");
+        return Some((StatusCode::UNAUTHORIZED, "session token required").into_response());
+    };
     let token = match token.to_str().map(str::trim) {
         Ok(t) if !t.is_empty() => t,
         _ => return Some((StatusCode::UNAUTHORIZED, "invalid session token").into_response()),
@@ -377,7 +383,7 @@ async fn ws_handler(
         }
     }
 
-    // No NTDF token - allow for backward compatibility
+    // Session token verified above; no NTDF token.
     ws.on_upgrade(move |socket| handle_websocket_axum(socket, state))
         .into_response()
 }
@@ -1904,7 +1910,7 @@ async fn handle_rewrap(
                 && (loc.protocol_enum == ProtocolEnum::Http
                     || loc.protocol_enum == ProtocolEnum::Https)
             {
-                info!("Fetching remote policy from: {}", loc.body);
+                info!("Remote policy locator received");
                 // TODO: Implement actual HTTP fetch of remote policy
                 // For now, return error indicating feature not complete
                 error!("Remote policy fetching not yet implemented");
@@ -1976,7 +1982,6 @@ async fn handle_rewrap(
                         );
                     }
                 };
-                info!("Parsed metadata: {:#?}", metadata);
 
                 // For embedded policies with rating metadata, infer content rating contract
                 // TODO: Add contract_id field to metadata schema or use policy binding
@@ -3445,16 +3450,17 @@ mod ws_session_token_tests {
 
     /// A session CWT as identity mints one: a one-hour lifetime ending at `exp`.
     fn session(exp: i64, aud: &[&str], kid: &[u8]) -> String {
+        session_for("arkavo:9b1d3c5e-0000-4000-8000-000000000001", exp, aud, kid)
+    }
+
+    fn session_for(sub: &str, exp: i64, aud: &[&str], kid: &[u8]) -> String {
         let (sk, _) = keypair();
         mint_map(
             &sk,
             kid,
             vec![
                 (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
-                (
-                    Cbor::Integer(2.into()),
-                    Cbor::Text("arkavo:9b1d3c5e-0000-4000-8000-000000000001".into()),
-                ),
+                (Cbor::Integer(2.into()), Cbor::Text(sub.into())),
                 (
                     Cbor::Integer(3.into()),
                     Cbor::Array(aud.iter().map(|a| Cbor::Text((*a).into())).collect()),
@@ -3481,11 +3487,51 @@ mod ws_session_token_tests {
     }
 
     #[tokio::test]
-    async fn a_valid_session_token_or_none_is_left_to_the_other_checks() {
+    async fn a_valid_session_token_opens_the_socket() {
         let now = chrono::Utc::now().timestamp();
         let live = session(now + 1800, &["arkavo", PLATFORM], KID);
         assert_eq!(status(Some(&live)).await, None);
-        assert_eq!(status(None).await, None);
+    }
+
+    /// A handshake with no session token used to open the socket.
+    #[tokio::test]
+    async fn no_session_token_is_401() {
+        assert_eq!(status(None).await, Some(StatusCode::UNAUTHORIZED));
+    }
+
+    /// An NTDF `Authorization` alone no longer opens the socket: the session
+    /// token is required first.
+    #[tokio::test]
+    async fn an_ntdf_header_without_a_session_token_is_401() {
+        let mut h = headers(None);
+        h.insert(AUTHORIZATION, "NTDF abc".parse().unwrap());
+        assert_eq!(
+            refuse_bad_session_token(&h, &verifier())
+                .await
+                .map(|r| r.status()),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    /// A device-check or agent-style token (wrong audience or subject) is refused.
+    #[tokio::test]
+    async fn a_device_or_agent_token_is_refused() {
+        let now = chrono::Utc::now().timestamp();
+        let device = session(now + 1800, &["arkavo:devicecheck"], KID);
+        assert_eq!(status(Some(&device)).await, Some(StatusCode::UNAUTHORIZED));
+    }
+
+    /// A verified token for both audiences that is not a person's is 403.
+    #[tokio::test]
+    async fn a_valid_service_token_is_403() {
+        let now = chrono::Utc::now().timestamp();
+        let svc = session_for(
+            "client:catalog-node",
+            now + 1800,
+            &["arkavo", PLATFORM],
+            KID,
+        );
+        assert_eq!(status(Some(&svc)).await, Some(StatusCode::FORBIDDEN));
     }
 
     /// arkavo-rs#71: a token 4.65 days past `exp` was accepted
