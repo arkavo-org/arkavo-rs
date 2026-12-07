@@ -27,7 +27,17 @@ pub enum LicenseError {
     BadRequest(&'static str),
 }
 
+/// Key release (and the session-start hint) for a policy uuid a moderator
+/// took down. The usual 403, with `reason: "content_removed"` added to the body.
+pub const CONTENT_REMOVED: LicenseError = LicenseError::Forbidden("content removed");
+
 impl LicenseError {
+    /// A machine-readable reason added to the error body, for the one refusal
+    /// a viewer acts on differently. Every other refusal has none.
+    pub fn machine_reason(&self) -> Option<&'static str> {
+        (*self == CONTENT_REMOVED).then_some("content_removed")
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             LicenseError::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
@@ -77,5 +87,21 @@ mod tests {
         );
         assert_eq!(LicenseError::Forbidden("x").error_code(), "forbidden");
         assert_eq!(LicenseError::Unavailable("why").reason(), "why");
+    }
+
+    #[test]
+    fn only_a_takedown_has_a_machine_reason() {
+        assert_eq!(CONTENT_REMOVED.machine_reason(), Some("content_removed"));
+        assert_eq!(CONTENT_REMOVED.status(), StatusCode::FORBIDDEN);
+        assert_eq!(CONTENT_REMOVED.error_code(), "forbidden");
+        for e in [
+            LicenseError::Forbidden("manifest refused"),
+            LicenseError::Forbidden("platform refused"),
+            LicenseError::Unauthenticated("x"),
+            LicenseError::Unavailable("x"),
+            LicenseError::BadRequest("x"),
+        ] {
+            assert_eq!(e.machine_reason(), None, "{e:?}");
+        }
     }
 }

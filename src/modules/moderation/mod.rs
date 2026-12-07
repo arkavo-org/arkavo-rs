@@ -6,6 +6,7 @@ pub mod api;
 pub mod auth;
 pub mod report;
 pub mod store;
+pub mod takedown;
 
 use std::collections::HashSet;
 
@@ -33,7 +34,22 @@ pub struct Settings {
     /// set, the moderation client uses it with static placeholder
     /// credentials, leaving the process's AWS credentials (KMS) untouched.
     pub dynamodb_endpoint: Option<String>,
+    /// Takedowns keyed on the TDF policy uuid, enforced at key release; on
+    /// only when `MODERATION_TAKEDOWNS_TABLE` is set.
+    pub takedowns: Option<TakedownSettings>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakedownSettings {
+    /// Its own table: the refresh scans the whole of it.
+    pub table: String,
+    pub refresh_secs: u64,
+    /// A failed refresh logs the ERROR alarm once the last success is older.
+    pub stale_alarm_secs: u64,
+}
+
+pub const DEFAULT_TAKEDOWN_REFRESH_SECS: u64 = 30;
+pub const DEFAULT_TAKEDOWN_STALE_ALARM_SECS: u64 = 300;
 
 pub const DEFAULT_STATUS_INDEX: &str = "status-received_at-index";
 
@@ -75,6 +91,26 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
     if retention_days == 0 {
         return Err("MODERATION_RETENTION_DAYS must be at least 1".into());
     }
+    let takedowns = match get("MODERATION_TAKEDOWNS_TABLE") {
+        None => None,
+        Some(table) => {
+            let positive = |k: &str, default: u64| -> Result<u64, String> {
+                let n = number(k, default as i64)?;
+                if n == 0 {
+                    return Err(format!("{k} must be at least 1"));
+                }
+                Ok(n as u64)
+            };
+            Some(TakedownSettings {
+                table,
+                refresh_secs: positive("TAKEDOWN_REFRESH_SECS", DEFAULT_TAKEDOWN_REFRESH_SECS)?,
+                stale_alarm_secs: positive(
+                    "TAKEDOWN_STALE_ALARM_SECS",
+                    DEFAULT_TAKEDOWN_STALE_ALARM_SECS,
+                )?,
+            })
+        }
+    };
     Ok(Some(Settings {
         table,
         suspension_readers: get("MODERATION_SUSPENSION_READER_IDS")
@@ -91,6 +127,7 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         daily_limit: number("MODERATION_RATE_LIMIT_DAILY", 50)? as u64,
         subject_prefix: get("MODERATION_NATS_PREFIX").unwrap_or_else(|| "moderation".into()),
         dynamodb_endpoint: get("MODERATION_DYNAMODB_ENDPOINT"),
+        takedowns,
     }))
 }
 
@@ -161,6 +198,42 @@ mod tests {
         assert_eq!((s.hourly_limit, s.daily_limit), (10, 50));
         assert_eq!(s.subject_prefix, "moderation");
         assert_eq!(s.dynamodb_endpoint, None);
+        assert_eq!(s.takedowns, None);
+    }
+
+    #[test]
+    fn takedowns_are_on_with_their_table() {
+        let base = [
+            ("MODERATION_INTAKE", "on"),
+            ("MODERATION_REPORTS_TABLE", "t"),
+        ];
+        let mut p = base.to_vec();
+        p.push(("MODERATION_TAKEDOWNS_TABLE", "prod-moderation-takedowns"));
+        let t = settings(&p).unwrap().unwrap().takedowns.unwrap();
+        assert_eq!(t.table, "prod-moderation-takedowns");
+        assert_eq!(
+            (t.refresh_secs, t.stale_alarm_secs),
+            (
+                DEFAULT_TAKEDOWN_REFRESH_SECS,
+                DEFAULT_TAKEDOWN_STALE_ALARM_SECS
+            )
+        );
+        let mut q = p.clone();
+        q.push(("TAKEDOWN_REFRESH_SECS", "5"));
+        q.push(("TAKEDOWN_STALE_ALARM_SECS", "60"));
+        let t = settings(&q).unwrap().unwrap().takedowns.unwrap();
+        assert_eq!((t.refresh_secs, t.stale_alarm_secs), (5, 60));
+        for (k, v) in [
+            ("TAKEDOWN_REFRESH_SECS", "0"),
+            ("TAKEDOWN_STALE_ALARM_SECS", "0"),
+            ("TAKEDOWN_REFRESH_SECS", "soon"),
+        ] {
+            let mut q = p.clone();
+            q.push((k, v));
+            assert!(settings(&q).is_err(), "{k}={v}");
+        }
+        // Without the intake there are no takedowns, whatever the table says.
+        assert_eq!(settings(&[("MODERATION_TAKEDOWNS_TABLE", "x")]), Ok(None));
     }
 
     #[test]

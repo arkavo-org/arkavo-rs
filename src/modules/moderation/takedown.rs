@@ -1,0 +1,826 @@
+//! Takedowns of recordings keyed on the TDF policy uuid, enforced at FairPlay
+//! key release. One item per policy uuid in its own DynamoDB table
+//! (`MODERATION_TAKEDOWNS_TABLE`), never deleted: a lift sets `state=lifted`
+//! and appends to `history`. Every arks instance keeps the active uuids in
+//! memory, refreshed by a full scan every `TAKEDOWN_REFRESH_SECS`, so key
+//! release checks a takedown with no I/O. See `docs/moderation.md`.
+
+use super::store::StoreError;
+use async_trait::async_trait;
+use aws_sdk_dynamodb::types::AttributeValue;
+use nanotdf::{error, info, warn};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+/// A moderator's takedown: every package bound to the uuid is refused. The
+/// only scope written today; the field is kept so an owner scope can be
+/// added without a migration.
+pub const SCOPE_ALL: &str = "all";
+/// Longest takedown or lift reason, as for suspensions.
+pub const MAX_REASON_LEN: usize = 1_024;
+/// Attempts at a read-modify-write before a concurrent change is reported.
+const WRITE_ATTEMPTS: usize = 3;
+/// A scan slower than this counts as failed, so a hung store raises the stale
+/// alarm (and fails startup) instead of waiting forever.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The active items, within [`SCAN_TIMEOUT`].
+async fn scan_active(store: &dyn TakedownStore) -> Result<Vec<Takedown>, StoreError> {
+    tokio::time::timeout(SCAN_TIMEOUT, store.scan(Some(State::Active)))
+        .await
+        .unwrap_or_else(|_| Err(StoreError::Unavailable("scan timed out".into())))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Active,
+    Lifted,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Active => "active",
+            State::Lifted => "lifted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "active" => Some(State::Active),
+            "lifted" => Some(State::Lifted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryAction {
+    Takedown,
+    Lift,
+}
+
+/// One takedown or lift, appended and never changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub action: HistoryAction,
+    /// The moderator's account (token `sub` without the `arkavo:` prefix).
+    pub by: String,
+    pub at: i64,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    pub scope: String,
+}
+
+/// The stored item for one policy uuid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Takedown {
+    /// Lowercase canonical (hyphenated) UUID; the table's partition key.
+    pub policy_uuid: String,
+    pub state: State,
+    /// `all`. Kept as a string so an item a later version writes with another
+    /// scope still decodes; key release refuses every active item.
+    pub scope: String,
+    /// When the current (or last) takedown began, Unix seconds.
+    pub since: i64,
+    /// The latest takedown's reason.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<String>,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Takedown {
+    pub fn is_active(&self) -> bool {
+        self.state == State::Active
+    }
+
+    /// The item after a moderator takes the uuid down. Taking down an active
+    /// item again is idempotent: it stays active from its first `since` and
+    /// the new takedown is appended to its history.
+    pub fn taken_down(
+        existing: Option<Takedown>,
+        policy_uuid: &str,
+        by: &str,
+        at: i64,
+        reason: &str,
+        report_id: Option<&str>,
+    ) -> Takedown {
+        let entry = HistoryEntry {
+            action: HistoryAction::Takedown,
+            by: by.to_string(),
+            at,
+            reason: reason.to_string(),
+            report_id: report_id.map(str::to_string),
+            scope: SCOPE_ALL.to_string(),
+        };
+        let mut t = existing.unwrap_or_else(|| Takedown {
+            policy_uuid: policy_uuid.to_string(),
+            state: State::Lifted,
+            scope: SCOPE_ALL.to_string(),
+            since: at,
+            reason: String::new(),
+            report_id: None,
+            history: Vec::new(),
+        });
+        if !t.is_active() {
+            t.since = at;
+        }
+        t.state = State::Active;
+        // A moderator's takedown overrides any narrower scope.
+        t.scope = SCOPE_ALL.to_string();
+        t.reason = reason.to_string();
+        t.report_id = report_id.map(str::to_string);
+        t.history.push(entry);
+        t
+    }
+
+    /// The item after a lift, or `None` when it is not active.
+    pub fn lifted(mut self, by: &str, at: i64, reason: &str) -> Option<Takedown> {
+        if !self.is_active() {
+            return None;
+        }
+        self.state = State::Lifted;
+        self.history.push(HistoryEntry {
+            action: HistoryAction::Lift,
+            by: by.to_string(),
+            at,
+            reason: reason.to_string(),
+            report_id: None,
+            scope: self.scope.clone(),
+        });
+        Some(self)
+    }
+}
+
+/// The lowercase canonical (hyphenated) form of a UUID in any spelling.
+pub fn canonical_uuid(s: &str) -> Option<String> {
+    uuid::Uuid::parse_str(s.trim())
+        .ok()
+        .map(|u| u.hyphenated().to_string())
+}
+
+/// `s` itself when it is already a lowercase canonical UUID, the only form
+/// the routes accept.
+pub fn strict_uuid(s: &str) -> Option<String> {
+    canonical_uuid(s).filter(|c| c == s)
+}
+
+#[async_trait]
+pub trait TakedownStore: Send + Sync {
+    /// The item and its version.
+    async fn get(&self, policy_uuid: &str) -> Result<Option<(Takedown, i64)>, StoreError>;
+    /// Write `item` only while the stored one is still at `expected` (absent
+    /// when `None`); `StatusChanged` otherwise, so concurrent writers never
+    /// lose each other's history.
+    async fn put(&self, item: &Takedown, expected: Option<i64>) -> Result<(), StoreError>;
+    /// Every item (with `state`, only those), reading the whole table. A
+    /// failure on any page fails the call.
+    async fn scan(&self, state: Option<State>) -> Result<Vec<Takedown>, StoreError>;
+}
+
+/// Record a moderator's takedown, retrying on a concurrent change.
+pub async fn take_down(
+    store: &dyn TakedownStore,
+    policy_uuid: &str,
+    by: &str,
+    at: i64,
+    reason: &str,
+    report_id: Option<&str>,
+) -> Result<Takedown, StoreError> {
+    for _ in 0..WRITE_ATTEMPTS {
+        let loaded = store.get(policy_uuid).await?;
+        let version = loaded.as_ref().map(|(_, v)| *v);
+        let next = Takedown::taken_down(
+            loaded.map(|(t, _)| t),
+            policy_uuid,
+            by,
+            at,
+            reason,
+            report_id,
+        );
+        match store.put(&next, version).await {
+            Ok(()) => return Ok(next),
+            Err(StoreError::StatusChanged) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StoreError::Unavailable(
+        "takedown kept changing; try again".into(),
+    ))
+}
+
+/// What a lift found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiftOutcome {
+    /// No item for this uuid.
+    NotFound,
+    /// The item was already lifted; it is unchanged.
+    AlreadyLifted(Takedown),
+    Lifted(Takedown),
+}
+
+/// Lift a takedown, retrying on a concurrent change.
+pub async fn lift(
+    store: &dyn TakedownStore,
+    policy_uuid: &str,
+    by: &str,
+    at: i64,
+    reason: &str,
+) -> Result<LiftOutcome, StoreError> {
+    for _ in 0..WRITE_ATTEMPTS {
+        let Some((current, version)) = store.get(policy_uuid).await? else {
+            return Ok(LiftOutcome::NotFound);
+        };
+        let Some(next) = current.clone().lifted(by, at, reason) else {
+            return Ok(LiftOutcome::AlreadyLifted(current));
+        };
+        match store.put(&next, Some(version)).await {
+            Ok(()) => return Ok(LiftOutcome::Lifted(next)),
+            Err(StoreError::StatusChanged) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StoreError::Unavailable(
+        "takedown kept changing; try again".into(),
+    ))
+}
+
+/// DynamoDB table: hash key `policyUuid` (S). Each item carries `state` (S),
+/// the record JSON in `record` (S) and `version` (N), which guards every
+/// read-modify-write. No TTL: takedowns are never deleted.
+pub struct DynamoTakedownStore {
+    client: aws_sdk_dynamodb::Client,
+    table: String,
+}
+
+impl DynamoTakedownStore {
+    pub fn new(client: aws_sdk_dynamodb::Client, table: String) -> Self {
+        Self { client, table }
+    }
+
+    fn decode(item: &HashMap<String, AttributeValue>) -> Result<(Takedown, i64), StoreError> {
+        let json = item
+            .get("record")
+            .and_then(|v| v.as_s().ok())
+            .ok_or_else(|| StoreError::Unavailable("item has no record".into()))?;
+        let record: Takedown = serde_json::from_str(json)
+            .map_err(|e| StoreError::Unavailable(format!("decode: {e}")))?;
+        let version = item
+            .get("version")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<i64>().ok())
+            .ok_or_else(|| StoreError::Unavailable("item has no version".into()))?;
+        Ok((record, version))
+    }
+}
+
+fn unavailable<E: std::fmt::Display>(e: E) -> StoreError {
+    StoreError::Unavailable(e.to_string())
+}
+
+#[async_trait]
+impl TakedownStore for DynamoTakedownStore {
+    async fn get(&self, policy_uuid: &str) -> Result<Option<(Takedown, i64)>, StoreError> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table)
+            .key("policyUuid", AttributeValue::S(policy_uuid.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+        out.item().map(Self::decode).transpose()
+    }
+
+    async fn put(&self, item: &Takedown, expected: Option<i64>) -> Result<(), StoreError> {
+        let json = serde_json::to_string(item)
+            .map_err(|e| StoreError::Unavailable(format!("encode: {e}")))?;
+        let next = expected.map_or(1, |v| v + 1);
+        let mut put = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .item("policyUuid", AttributeValue::S(item.policy_uuid.clone()))
+            .item("state", AttributeValue::S(item.state.as_str().into()))
+            .item("record", AttributeValue::S(json))
+            .item("version", AttributeValue::N(next.to_string()));
+        put = match expected {
+            None => put.condition_expression("attribute_not_exists(policyUuid)"),
+            Some(v) => put
+                .condition_expression("version = :v")
+                .expression_attribute_values(":v", AttributeValue::N(v.to_string())),
+        };
+        match put.send().await {
+            Ok(_) => Ok(()),
+            Err(e)
+                if e.as_service_error().is_some_and(|s| {
+                    s.is_conditional_check_failed_exception()
+                        || s.is_transaction_conflict_exception()
+                }) =>
+            {
+                Err(StoreError::StatusChanged)
+            }
+            Err(e) => Err(unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e))),
+        }
+    }
+
+    async fn scan(&self, state: Option<State>) -> Result<Vec<Takedown>, StoreError> {
+        let mut out = Vec::new();
+        let mut start: Option<HashMap<String, AttributeValue>> = None;
+        loop {
+            let mut scan = self
+                .client
+                .scan()
+                .table_name(&self.table)
+                .consistent_read(true)
+                .set_exclusive_start_key(start.take());
+            if let Some(s) = state {
+                // `state` is a DynamoDB reserved word.
+                scan = scan
+                    .filter_expression("#st = :st")
+                    .expression_attribute_names("#st", "state")
+                    .expression_attribute_values(":st", AttributeValue::S(s.as_str().into()));
+            }
+            let page = scan
+                .send()
+                .await
+                .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+            for item in page.items() {
+                let (t, _) = Self::decode(item)?;
+                // The record is authoritative; the attribute is for the filter.
+                if state.is_none_or(|s| s == t.state) {
+                    out.push(t);
+                }
+            }
+            match page.last_evaluated_key() {
+                Some(k) if !k.is_empty() => start = Some(k.clone()),
+                _ => break,
+            }
+        }
+        out.sort_by(|a, b| (a.since, &a.policy_uuid).cmp(&(b.since, &b.policy_uuid)));
+        Ok(out)
+    }
+}
+
+/// The active takedowns, `policy uuid -> scope`, swapped whole on each
+/// refresh so a reader never sees a half-built map.
+#[derive(Default)]
+pub struct TakedownList {
+    map: RwLock<Arc<HashMap<String, String>>>,
+}
+
+impl TakedownList {
+    pub fn from_items(items: &[Takedown]) -> Self {
+        let list = Self::default();
+        list.replace(items);
+        list
+    }
+
+    fn snapshot(&self) -> Arc<HashMap<String, String>> {
+        self.map.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Replace the whole map with the active items in `items`.
+    pub fn replace(&self, items: &[Takedown]) {
+        let next: HashMap<String, String> = items
+            .iter()
+            .filter(|t| t.is_active())
+            .map(|t| (t.policy_uuid.clone(), t.scope.clone()))
+            .collect();
+        *self.map.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+    }
+
+    /// Apply one item just written by this instance, so it enforces at once
+    /// instead of at the next refresh.
+    pub fn apply(&self, item: &Takedown) {
+        let mut guard = self.map.write().unwrap_or_else(|p| p.into_inner());
+        let mut next = (**guard).clone();
+        if item.is_active() {
+            next.insert(item.policy_uuid.clone(), item.scope.clone());
+        } else {
+            next.remove(&item.policy_uuid);
+        }
+        *guard = Arc::new(next);
+    }
+
+    /// The canonical uuid when the policy uuid (in any UUID spelling) is
+    /// taken down. O(1), no I/O. A policy uuid that is not a UUID is never
+    /// taken down.
+    pub fn taken_down(&self, policy_uuid: &str) -> Option<String> {
+        let key = canonical_uuid(policy_uuid)?;
+        self.snapshot().contains_key(&key).then_some(key)
+    }
+
+    /// How many takedowns are active.
+    pub fn active_count(&self) -> usize {
+        self.snapshot().len()
+    }
+}
+
+/// What one refresh did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refreshed {
+    /// Loaded; the number of active takedowns.
+    Loaded(usize),
+    /// Loaded after the stale alarm had fired.
+    Recovered(usize),
+    /// Failed; the last map is kept. `stale` when the last success is older
+    /// than the alarm threshold, and the ERROR alarm was logged.
+    Failed { stale: bool },
+}
+
+pub struct Refresher {
+    pub list: Arc<TakedownList>,
+    pub store: Arc<dyn TakedownStore>,
+    pub stale_after: Duration,
+    last_success: Instant,
+    alarmed: bool,
+}
+
+impl Refresher {
+    /// A refresher whose last successful load was at `loaded_at`.
+    pub fn new(
+        list: Arc<TakedownList>,
+        store: Arc<dyn TakedownStore>,
+        stale_after: Duration,
+        loaded_at: Instant,
+    ) -> Self {
+        Self {
+            list,
+            store,
+            stale_after,
+            last_success: loaded_at,
+            alarmed: false,
+        }
+    }
+
+    /// Scan once and swap the map in; on failure keep the last map. `now` is
+    /// injected so tests can move the clock.
+    pub async fn refresh_once(&mut self, now: Instant) -> Refreshed {
+        match scan_active(self.store.as_ref()).await {
+            Ok(items) => {
+                self.list.replace(&items);
+                self.last_success = now;
+                let n = self.list.active_count();
+                if std::mem::take(&mut self.alarmed) {
+                    info!("takedown list recovered: {n} active");
+                    Refreshed::Recovered(n)
+                } else {
+                    Refreshed::Loaded(n)
+                }
+            }
+            Err(e) => {
+                let detail = match e {
+                    StoreError::Unavailable(d) => d,
+                    StoreError::StatusChanged => "changed".into(),
+                };
+                let age = now.saturating_duration_since(self.last_success);
+                if age > self.stale_after {
+                    self.alarmed = true;
+                    error!(
+                        "takedown list stale: last loaded {}s ago, keeping {} active: {detail}",
+                        age.as_secs(),
+                        self.list.active_count()
+                    );
+                    Refreshed::Failed { stale: true }
+                } else {
+                    warn!("takedown refresh failed, keeping the last list: {detail}");
+                    Refreshed::Failed { stale: false }
+                }
+            }
+        }
+    }
+
+    /// Refresh every `every`, starting one period from now (the first load
+    /// already happened).
+    pub fn spawn(mut self, every: Duration) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                self.refresh_once(Instant::now()).await;
+            }
+        })
+    }
+}
+
+/// Load the list once, which must succeed (arks does not start without it),
+/// then refresh it in the background.
+pub async fn start(
+    store: Arc<dyn TakedownStore>,
+    refresh: Duration,
+    stale_after: Duration,
+) -> Result<Arc<TakedownList>, String> {
+    let items = scan_active(store.as_ref())
+        .await
+        .map_err(|e| format!("takedown list: first load failed: {e:?}"))?;
+    let list = Arc::new(TakedownList::from_items(&items));
+    info!("takedown list loaded: {} active", list.active_count());
+    Refresher::new(list.clone(), store, stale_after, Instant::now()).spawn(refresh);
+    Ok(list)
+}
+
+#[cfg(test)]
+pub mod memory {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct MemoryTakedownStore {
+        pub items: Mutex<HashMap<String, (Takedown, i64)>>,
+        pub fail: Mutex<bool>,
+    }
+
+    impl MemoryTakedownStore {
+        fn check(&self) -> Result<(), StoreError> {
+            if *self.fail.lock().unwrap() {
+                Err(StoreError::Unavailable("down".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl TakedownStore for MemoryTakedownStore {
+        async fn get(&self, policy_uuid: &str) -> Result<Option<(Takedown, i64)>, StoreError> {
+            self.check()?;
+            Ok(self.items.lock().unwrap().get(policy_uuid).cloned())
+        }
+
+        async fn put(&self, item: &Takedown, expected: Option<i64>) -> Result<(), StoreError> {
+            self.check()?;
+            let mut m = self.items.lock().unwrap();
+            if m.get(&item.policy_uuid).map(|(_, v)| *v) != expected {
+                return Err(StoreError::StatusChanged);
+            }
+            let next = expected.map_or(1, |v| v + 1);
+            m.insert(item.policy_uuid.clone(), (item.clone(), next));
+            Ok(())
+        }
+
+        async fn scan(&self, state: Option<State>) -> Result<Vec<Takedown>, StoreError> {
+            self.check()?;
+            let mut out: Vec<Takedown> = self
+                .items
+                .lock()
+                .unwrap()
+                .values()
+                .map(|(t, _)| t.clone())
+                .filter(|t| state.is_none_or(|s| s == t.state))
+                .collect();
+            out.sort_by(|a, b| (a.since, &a.policy_uuid).cmp(&(b.since, &b.policy_uuid)));
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::memory::MemoryTakedownStore;
+    use super::*;
+
+    const U: &str = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+
+    #[test]
+    fn uuids_are_checked_and_canonicalised() {
+        assert_eq!(strict_uuid(U).as_deref(), Some(U));
+        assert_eq!(strict_uuid(&U.to_uppercase()), None);
+        assert_eq!(strict_uuid("not-a-uuid"), None);
+        assert_eq!(canonical_uuid(&U.to_uppercase()).as_deref(), Some(U));
+    }
+
+    #[tokio::test]
+    async fn takedown_lift_and_history() {
+        let store = MemoryTakedownStore::default();
+        let t = take_down(&store, U, "m1", 10, "first", Some("r1"))
+            .await
+            .unwrap();
+        assert!(t.is_active());
+        assert_eq!(t.scope, SCOPE_ALL);
+        assert_eq!((t.since, t.history.len()), (10, 1));
+        // Idempotent: stays active from its first `since`, history grows.
+        let t = take_down(&store, U, "m2", 20, "again", None).await.unwrap();
+        assert!(t.is_active());
+        assert_eq!(t.since, 10);
+        assert_eq!(t.reason, "again");
+        assert_eq!(t.history.len(), 2);
+        assert_eq!(t.history[0].report_id.as_deref(), Some("r1"));
+
+        let LiftOutcome::Lifted(l) = lift(&store, U, "m3", 30, "appeal").await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(l.state, State::Lifted);
+        assert_eq!(l.history.len(), 3);
+        assert_eq!(l.history[2].action, HistoryAction::Lift);
+        assert!(matches!(
+            lift(&store, U, "m3", 31, "again").await.unwrap(),
+            LiftOutcome::AlreadyLifted(_)
+        ));
+        assert_eq!(
+            lift(&store, "00000000-0000-0000-0000-000000000000", "m", 1, "x")
+                .await
+                .unwrap(),
+            LiftOutcome::NotFound
+        );
+        // Taken down again after a lift: a new `since`, all history kept.
+        let t = take_down(&store, U, "m1", 40, "back", None).await.unwrap();
+        assert_eq!((t.since, t.history.len()), (40, 4));
+        assert_eq!(store.items.lock().unwrap()[U].1, 4);
+    }
+
+    #[tokio::test]
+    async fn a_stale_version_is_refused_by_the_store() {
+        let store = MemoryTakedownStore::default();
+        let t = Takedown::taken_down(None, U, "m", 1, "r", None);
+        store.put(&t, None).await.unwrap();
+        assert_eq!(store.put(&t, None).await, Err(StoreError::StatusChanged));
+        assert_eq!(store.put(&t, Some(7)).await, Err(StoreError::StatusChanged));
+        store.put(&t, Some(1)).await.unwrap();
+    }
+
+    #[test]
+    fn the_list_holds_active_uuids_in_any_spelling() {
+        let active = Takedown::taken_down(None, U, "m", 1, "r", None);
+        let other = "11111111-2222-3333-4444-555555555555";
+        let lifted = Takedown::taken_down(None, other, "m", 1, "r", None)
+            .lifted("m", 2, "x")
+            .unwrap();
+        let list = TakedownList::from_items(&[active.clone(), lifted]);
+        assert_eq!(list.taken_down(U).as_deref(), Some(U));
+        assert_eq!(list.taken_down(&U.to_uppercase()).as_deref(), Some(U));
+        assert_eq!(list.taken_down(other), None);
+        assert_eq!(list.taken_down("not-a-uuid"), None);
+        list.apply(&active.clone().lifted("m", 3, "x").unwrap());
+        assert_eq!(list.taken_down(U), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_last_map_and_raises_the_stale_alarm() {
+        let store = Arc::new(MemoryTakedownStore::default());
+        take_down(store.as_ref(), U, "m", 1, "r", None)
+            .await
+            .unwrap();
+        let list = Arc::new(TakedownList::default());
+        let t0 = Instant::now();
+        let mut r = Refresher::new(list.clone(), store.clone(), Duration::from_secs(300), t0);
+        assert_eq!(r.refresh_once(t0).await, Refreshed::Loaded(1));
+        assert!(list.taken_down(U).is_some());
+
+        *store.fail.lock().unwrap() = true;
+        // Within the threshold: a failure keeps the map, no alarm.
+        assert_eq!(
+            r.refresh_once(t0 + Duration::from_secs(30)).await,
+            Refreshed::Failed { stale: false }
+        );
+        assert!(list.taken_down(U).is_some());
+        // Past it: the alarm fires on each failed refresh; the map is kept.
+        for s in [301, 331] {
+            assert_eq!(
+                r.refresh_once(t0 + Duration::from_secs(s)).await,
+                Refreshed::Failed { stale: true }
+            );
+        }
+        assert!(list.taken_down(U).is_some());
+
+        *store.fail.lock().unwrap() = false;
+        lift(store.as_ref(), U, "m", 2, "x").await.unwrap();
+        assert_eq!(
+            r.refresh_once(t0 + Duration::from_secs(361)).await,
+            Refreshed::Recovered(0)
+        );
+        assert!(list.taken_down(U).is_none());
+        assert_eq!(
+            r.refresh_once(t0 + Duration::from_secs(391)).await,
+            Refreshed::Loaded(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_fails_when_the_first_load_fails() {
+        let store = Arc::new(MemoryTakedownStore::default());
+        *store.fail.lock().unwrap() = true;
+        let err = start(
+            store.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("first load failed"), "{err}");
+
+        *store.fail.lock().unwrap() = false;
+        take_down(store.as_ref(), U, "m", 1, "r", None)
+            .await
+            .unwrap();
+        let list = start(store, Duration::from_secs(30), Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert!(list.taken_down(U).is_some());
+    }
+}
+
+/// Runs against DynamoDB Local, as the report store's test does:
+/// `DYNAMODB_ENDPOINT=http://localhost:8000 AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=x
+/// AWS_SECRET_ACCESS_KEY=x cargo test --bin arks dynamodb_local -- --ignored`.
+#[cfg(test)]
+mod dynamodb_local {
+    use super::*;
+    use aws_sdk_dynamodb::types::{
+        AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
+    };
+
+    #[tokio::test]
+    #[ignore]
+    async fn dynamodb_local_takedown_round_trip() {
+        let endpoint = std::env::var("DYNAMODB_ENDPOINT").expect("DYNAMODB_ENDPOINT");
+        let shared = aws_config::load_from_env().await;
+        let conf = aws_sdk_dynamodb::config::Builder::from(&shared)
+            .endpoint_url(endpoint)
+            .build();
+        let client = aws_sdk_dynamodb::Client::from_conf(conf);
+        let table = format!("test-takedowns-{}", uuid::Uuid::new_v4());
+        client
+            .create_table()
+            .table_name(&table)
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name("policyUuid")
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .unwrap(),
+            )
+            .key_schema(
+                KeySchemaElement::builder()
+                    .attribute_name("policyUuid")
+                    .key_type(KeyType::Hash)
+                    .build()
+                    .unwrap(),
+            )
+            .billing_mode(BillingMode::PayPerRequest)
+            .send()
+            .await
+            .expect("create table");
+        let store = DynamoTakedownStore::new(client.clone(), table.clone());
+        let a = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+        let b = "11111111-2222-3333-4444-555555555555";
+
+        assert_eq!(store.get(a).await.unwrap(), None);
+        let t = take_down(&store, a, "m1", 10, "why", Some("r1"))
+            .await
+            .unwrap();
+        assert_eq!(store.get(a).await.unwrap(), Some((t.clone(), 1)));
+        // A write against a version that moved on is refused.
+        assert_eq!(store.put(&t, None).await, Err(StoreError::StatusChanged));
+        assert_eq!(store.put(&t, Some(5)).await, Err(StoreError::StatusChanged));
+        take_down(&store, a, "m2", 20, "again", None).await.unwrap();
+        take_down(&store, b, "m1", 30, "other", None).await.unwrap();
+        assert!(matches!(
+            lift(&store, b, "m1", 40, "appeal").await.unwrap(),
+            LiftOutcome::Lifted(_)
+        ));
+
+        let (a_item, version) = store.get(a).await.unwrap().unwrap();
+        assert_eq!((a_item.history.len(), version), (2, 2));
+        let active = store.scan(Some(State::Active)).await.unwrap();
+        assert_eq!(
+            active
+                .iter()
+                .map(|t| t.policy_uuid.as_str())
+                .collect::<Vec<_>>(),
+            vec![a]
+        );
+        let lifted = store.scan(Some(State::Lifted)).await.unwrap();
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0].history.len(), 2);
+        assert_eq!(store.scan(None).await.unwrap().len(), 2);
+        let list = start(
+            Arc::new(DynamoTakedownStore::new(client.clone(), table.clone())),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        assert!(list.taken_down(a).is_some());
+        assert!(list.taken_down(b).is_none());
+
+        client
+            .delete_table()
+            .table_name(&table)
+            .send()
+            .await
+            .unwrap();
+    }
+}

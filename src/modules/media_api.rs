@@ -50,6 +50,9 @@ pub struct MediaApiState {
     pub license: Option<Arc<crate::modules::license::config::LicenseAuthz>>,
     /// None when the fairplay feature is off.
     pub issuer: Option<Arc<dyn crate::modules::license::issuer::LicenseIssuer>>,
+    /// Active takedowns by policy uuid (moderation). None when takedowns are
+    /// off: key release does not check.
+    pub takedowns: Option<Arc<crate::modules::moderation::takedown::TakedownList>>,
 }
 
 // ==================== Request/Response Types ====================
@@ -123,6 +126,10 @@ pub struct SessionHeartbeatResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub message: String,
+    /// A machine reason, today only `content_removed` (a takedown). Absent,
+    /// not null, on every other error, so shipped viewers decode as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl IntoResponse for ErrorResponse {
@@ -146,6 +153,7 @@ impl From<LicenseError> for ErrorResponse {
         ErrorResponse {
             error: e.error_code().to_string(),
             message: e.reason().to_string(),
+            reason: e.machine_reason().map(str::to_string),
         }
     }
 }
@@ -316,6 +324,16 @@ pub async fn authorize_license(
             other => other,
         }
     })?;
+    // A takedown, looked up by the verified policy uuid in memory (no I/O),
+    // before the platform decision. Only the canonical uuid is logged.
+    if let Some(policy_uuid) = state
+        .takedowns
+        .as_ref()
+        .and_then(|t| t.taken_down(&policy.policy_uuid))
+    {
+        info!("license {rid}: refused takedown policy={policy_uuid}");
+        return Err(crate::modules::license::CONTENT_REMOVED);
+    }
     // A v2 request without a component, naming another, or for another asset
     // is refused like a bad manifest, before the platform decision.
     let terms = select_terms(&policy, payload, session_asset_id).map_err(|e| {
@@ -495,6 +513,7 @@ pub async fn fairplay_certificate(
         ErrorResponse {
             error: "not_configured".to_string(),
             message: "FairPlay certificate not configured".to_string(),
+            reason: None,
         }
     })?;
 
@@ -568,6 +587,16 @@ pub async fn session_start(
         .person_tokens
         .verify(&headers, Utc::now().timestamp())
         .await?;
+    // A hint only: `assetId` is the caller's text here. Key release, on the
+    // verified policy uuid, is the check that enforces a takedown.
+    if let Some(t) = &state.takedowns
+        && let Some(policy_uuid) =
+            crate::modules::moderation::takedown::strict_uuid(&payload.asset_id)
+                .and_then(|u| t.taken_down(&u))
+    {
+        info!("session start refused: takedown policy={policy_uuid}");
+        return Err(crate::modules::license::CONTENT_REMOVED.into());
+    }
     // Extract real client IP from connection (not from untrusted payload)
     let client_ip = addr.ip().to_string();
     // Generate cryptographically secure session ID with UUID v4
@@ -636,6 +665,7 @@ pub async fn session_start(
                         "Maximum concurrent streams ({}) exceeded. Current: {}",
                         max, current
                     ),
+                    reason: None,
                 });
             }
 
@@ -678,6 +708,7 @@ pub async fn session_heartbeat(
         Err(crate::session_manager::SessionManagerError::SessionNotFound) => Err(ErrorResponse {
             error: "session_not_found".to_string(),
             message: "session not found".to_string(),
+            reason: None,
         }),
         Err(e) => {
             error!("Session heartbeat failed: {}", e);
@@ -822,6 +853,7 @@ mod tests {
         let auth_error = ErrorResponse {
             error: "authentication_failed".to_string(),
             message: "Auth failed".to_string(),
+            reason: None,
         };
         let response = auth_error.into_response();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -829,6 +861,7 @@ mod tests {
         let policy_error = ErrorResponse {
             error: "policy_denied".to_string(),
             message: "Policy denied".to_string(),
+            reason: None,
         };
         let response = policy_error.into_response();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -836,6 +869,7 @@ mod tests {
         let not_found_error = ErrorResponse {
             error: "session_not_found".to_string(),
             message: "Not found".to_string(),
+            reason: None,
         };
         let response = not_found_error.into_response();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -843,6 +877,7 @@ mod tests {
         let rate_limit_error = ErrorResponse {
             error: "concurrency_limit".to_string(),
             message: "Too many".to_string(),
+            reason: None,
         };
         let response = rate_limit_error.into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -850,6 +885,7 @@ mod tests {
         let bad_request_error = ErrorResponse {
             error: "invalid_request".to_string(),
             message: "Bad request".to_string(),
+            reason: None,
         };
         let response = bad_request_error.into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -857,6 +893,7 @@ mod tests {
         let forbidden_error = ErrorResponse {
             error: "forbidden".to_string(),
             message: "Forbidden".to_string(),
+            reason: None,
         };
         assert_eq!(
             forbidden_error.into_response().status(),
@@ -866,6 +903,7 @@ mod tests {
         let unavailable_error = ErrorResponse {
             error: "service_unavailable".to_string(),
             message: "Unavailable".to_string(),
+            reason: None,
         };
         assert_eq!(
             unavailable_error.into_response().status(),
@@ -875,6 +913,7 @@ mod tests {
         let unknown_error = ErrorResponse {
             error: "unknown".to_string(),
             message: "Unknown".to_string(),
+            reason: None,
         };
         let response = unknown_error.into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -1018,6 +1057,7 @@ mod license_pipeline_tests {
             )),
             license: Some(license_authz(server)),
             issuer: Some(issuer),
+            takedowns: None,
         }
     }
 
@@ -1676,6 +1716,100 @@ mod license_pipeline_tests {
         );
         assert_eq!(fake.seen_asset_id.lock().unwrap().as_deref(), Some(UUID));
     }
+
+    // ---- Takedowns at key release ----
+
+    fn taken_down_list(uuid: &str) -> Arc<crate::modules::moderation::takedown::TakedownList> {
+        use crate::modules::moderation::takedown::{Takedown, TakedownList};
+        Arc::new(TakedownList::from_items(&[Takedown::taken_down(
+            None, uuid, "m", 1, "r", None,
+        )]))
+    }
+
+    #[tokio::test]
+    async fn a_taken_down_policy_gets_content_removed_until_it_is_lifted() {
+        // The platform would permit: only the takedown refuses.
+        let server = platform("DECISION_PERMIT").await;
+        let fake = Arc::new(FakeIssuer::new(Some(UUID)));
+        let mut st = state(&server, fake.clone());
+        let list = taken_down_list(UUID);
+        st.takedowns = Some(list.clone());
+        let err = authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, crate::modules::license::CONTENT_REMOVED);
+        assert!(
+            fake.seen_key.lock().unwrap().is_none(),
+            "issuer not reached"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.url.path().contains("GetDecision")),
+            "platform not asked"
+        );
+        let body = serde_json::to_value(ErrorResponse::from(err)).unwrap();
+        assert_eq!(
+            body,
+            json!({"error": "forbidden", "message": "content removed", "reason": "content_removed"})
+        );
+
+        // Lifted: keys again.
+        let lifted = crate::modules::moderation::takedown::Takedown::taken_down(
+            None, UUID, "m", 1, "r", None,
+        )
+        .lifted("m", 2, "x")
+        .unwrap();
+        list.apply(&lifted);
+        let out = authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid")
+            .await
+            .unwrap();
+        assert_eq!(out.ckc, b"fake-ckc");
+    }
+
+    #[tokio::test]
+    async fn a_takedown_refuses_v2_and_envelope_packages_too() {
+        let server = platform("DECISION_PERMIT").await;
+        let fake = Arc::new(FakeIssuer::new(None));
+        let mut st = state(&server, fake.clone());
+        st.takedowns = Some(taken_down_list(UUID));
+        for request in [payload_v2(UUID, Some("video")), envelope_request("video")] {
+            let err = authorize_license(&st, &person(), &request, SESSION_ASSET, "rid")
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, crate::modules::license::CONTENT_REMOVED);
+        }
+        assert!(fake.seen_key.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn another_policy_is_not_affected_by_a_takedown() {
+        let server = platform("DECISION_PERMIT").await;
+        let fake = Arc::new(FakeIssuer::new(Some(UUID)));
+        let mut st = state(&server, fake.clone());
+        st.takedowns = Some(taken_down_list("11111111-2222-3333-4444-555555555555"));
+        authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid")
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn other_refusals_carry_no_reason_field() {
+        for e in [
+            LicenseError::Forbidden("manifest refused"),
+            LicenseError::Forbidden("platform refused"),
+            LicenseError::BadRequest("spcData is required"),
+            LicenseError::Unavailable("session store unavailable"),
+            LicenseError::Unauthenticated("token expired"),
+        ] {
+            let body = serde_json::to_value(ErrorResponse::from(e)).unwrap();
+            assert!(body.get("reason").is_none(), "{body}");
+            assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1759,6 +1893,7 @@ mod session_auth_tests {
             )),
             license: None,
             issuer: None,
+            takedowns: None,
         }
     }
 
@@ -1968,5 +2103,29 @@ mod session_auth_tests {
         assert_eq!(v["wrappedKey"], b64.encode(b"fake-ckc"));
         assert_eq!(v["metadata"]["protocol"], "fairplay");
         assert_eq!(v["status"], "success");
+    }
+
+    #[tokio::test]
+    async fn session_start_for_a_taken_down_uuid_is_refused_as_a_hint() {
+        use crate::modules::moderation::takedown::{Takedown, TakedownList};
+        const POLICY: &str = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+        let mut st = state_with_redis(&redis_url());
+        st.takedowns = Some(Arc::new(TakedownList::from_items(&[Takedown::taken_down(
+            None, POLICY, "m", 1, "r", None,
+        )])));
+        let app = router(st);
+        let sub = Uuid::new_v4().to_string();
+        let body = json!({"assetId": POLICY, "protocol": "fairplay"});
+        let (status, v) = send(&app, "POST", "/start", Some(&token(&sub)), body.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            v,
+            json!({"error": "forbidden", "message": "content removed", "reason": "content_removed"})
+        );
+        // The token is still checked first.
+        assert_eq!(
+            send(&app, "POST", "/start", None, body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

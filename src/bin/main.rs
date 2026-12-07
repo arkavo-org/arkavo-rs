@@ -953,6 +953,72 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "fairplay"))]
     let license_issuer: Option<Arc<dyn modules::license::issuer::LicenseIssuer>> = None;
 
+    // Moderation (arkavo-rs#77) is read here, ahead of the media routes,
+    // because key release reads its takedown list (MODERATION_TAKEDOWNS_TABLE).
+    let moderation_setup = match moderation::settings_from_env()
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+    {
+        Some(s) => {
+            let dynamodb = match &s.dynamodb_endpoint {
+                // DynamoDB Local ignores credentials but the SDK signs
+                // every request, so give it fixed placeholders here rather
+                // than in the process environment, where the KMS signer
+                // would pick them up.
+                Some(endpoint) => {
+                    info!("Moderation store: DynamoDB at {endpoint}");
+                    let conf = aws_sdk_dynamodb::config::Builder::new()
+                        .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+                        .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+                        .endpoint_url(endpoint)
+                        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                            "local",
+                            "local",
+                            None,
+                            None,
+                            "moderation-local",
+                        ))
+                        .build();
+                    aws_sdk_dynamodb::Client::from_conf(conf)
+                }
+                None => aws_sdk_dynamodb::Client::new(modules::aws::shared_config().await),
+            };
+            Some((s, dynamodb))
+        }
+        None => None,
+    };
+    // Takedowns by TDF policy uuid: the first load must succeed or arks does
+    // not start; then a background refresh keeps the list current.
+    let takedowns: Option<moderation::api::Takedowns> = match &moderation_setup {
+        Some((s, dynamodb)) => match &s.takedowns {
+            Some(t) => {
+                let store: Arc<dyn moderation::takedown::TakedownStore> =
+                    Arc::new(moderation::takedown::DynamoTakedownStore::new(
+                        dynamodb.clone(),
+                        t.table.clone(),
+                    ));
+                let list = moderation::takedown::start(
+                    store.clone(),
+                    std::time::Duration::from_secs(t.refresh_secs),
+                    std::time::Duration::from_secs(t.stale_alarm_secs),
+                )
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                info!(
+                    "Takedowns enabled, table={}, refresh={}s, stale alarm after {}s: key release refuses taken-down policy uuids",
+                    t.table, t.refresh_secs, t.stale_alarm_secs
+                );
+                Some(moderation::api::Takedowns { store, list })
+            }
+            None => {
+                info!(
+                    "Takedowns off (MODERATION_TAKEDOWNS_TABLE unset): key release does not check takedowns"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     let media_api_state = Arc::new(media_api::MediaApiState {
         rewrap_state: rewrap_state.clone(),
         session_manager: session_manager.clone(),
@@ -961,6 +1027,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         person_tokens: Arc::new(modules::license::config::person_verifier_from_env()),
         license: license_authz.map(Arc::new),
         issuer: license_issuer,
+        takedowns: takedowns.as_ref().map(|t| t.list.clone()),
     });
 
     // Initialize C2PA signing state (optional - only if configured)
@@ -1113,33 +1180,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Moderation intake (arkavo-rs#77) — off unless MODERATION_INTAKE=on.
-    let moderation_router = match moderation::settings_from_env()
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-    {
-        Some(s) => {
-            let dynamodb = match &s.dynamodb_endpoint {
-                // DynamoDB Local ignores credentials but the SDK signs
-                // every request, so give it fixed placeholders here rather
-                // than in the process environment, where the KMS signer
-                // would pick them up.
-                Some(endpoint) => {
-                    info!("Moderation store: DynamoDB at {endpoint}");
-                    let conf = aws_sdk_dynamodb::config::Builder::new()
-                        .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-                        .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
-                        .endpoint_url(endpoint)
-                        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
-                            "local",
-                            "local",
-                            None,
-                            None,
-                            "moderation-local",
-                        ))
-                        .build();
-                    aws_sdk_dynamodb::Client::from_conf(conf)
-                }
-                None => aws_sdk_dynamodb::Client::new(modules::aws::shared_config().await),
-            };
+    let moderation_router = match moderation_setup {
+        Some((s, dynamodb)) => {
             let store = moderation::store::DynamoReportStore::new(
                 dynamodb.clone(),
                 s.table.clone(),
@@ -1172,6 +1214,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 hourly_limit: s.hourly_limit,
                 daily_limit: s.daily_limit,
                 subject_prefix: s.subject_prefix,
+                takedowns: takedowns.clone(),
             }))
         }
         None => moderation::api::unconfigured_router(),
