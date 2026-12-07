@@ -561,16 +561,21 @@ pub fn check_collection(
         .and_then(Value::as_str)
         .unwrap_or("sha256")
         .to_ascii_lowercase();
-    // crJSON (c2pa 0.92) lists `uris` as an array of {uri, hash, size, ...}.
+    // `uris` as the manifest carries it: an array of {uri, hash, size, ...}
+    // (c2pa-rs 0.92 and the specification) or a map from uri to {hash, ...}
+    // (manifests signed with c2pa-rs 0.91 and earlier).
     let mut signed: std::collections::BTreeMap<String, Option<Vec<u8>>> =
         std::collections::BTreeMap::new();
-    for data in assertion
-        .get("uris")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let Some(uri) = data.get("uri").and_then(Value::as_str) else {
+    let listed: Vec<(Option<&str>, &Value)> = match assertion.get("uris") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|d| (d.get("uri").and_then(Value::as_str), d))
+            .collect(),
+        Some(Value::Object(map)) => map.iter().map(|(uri, d)| (Some(uri.as_str()), d)).collect(),
+        _ => Vec::new(),
+    };
+    for (uri, data) in listed {
+        let Some(uri) = uri else {
             failures.push(fail(
                 COLLECTION_HASH_MISMATCH,
                 "Collection hash: an entry has no uri".into(),

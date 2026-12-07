@@ -3100,19 +3100,22 @@ mod validate_contract_tests {
                 _ => panic!("unexpected hash {v}"),
             }
         };
-        // c2pa 0.92's crJSON lists `uris` as an array of {uri, hash, ...}.
-        let entries = assertion["uris"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| {
-                (
-                    d["uri"].as_str().unwrap().to_string(),
-                    bytes(&d["hash"]),
-                    "sha256".to_string(),
-                )
-            })
-            .collect();
+        // `uris` is an array of {uri, hash, ...} when c2pa 0.92 signed the
+        // manifest, a map from uri to {hash, ...} when 0.91 did.
+        let entries = match &assertion["uris"] {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|d| (d["uri"].as_str().unwrap().to_string(), bytes(&d["hash"])))
+                .collect::<Vec<_>>(),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .map(|(uri, d)| (uri.clone(), bytes(&d["hash"])))
+                .collect(),
+            other => panic!("unexpected uris {other}"),
+        }
+        .into_iter()
+        .map(|(uri, hash)| (uri, hash, "sha256".to_string()))
+        .collect();
         (
             entries,
             assertion.get("zip_central_directory_hash").map(bytes),
@@ -3175,6 +3178,45 @@ mod validate_contract_tests {
                 assert!(codes("failure").is_empty(), "{results}");
             }
         }
+    }
+
+    /// A collection manifest signed by c2pa 0.91 (arks 0.20.x) with the test CA,
+    /// before the move to 0.92: it still validates, and its claim keeps the
+    /// assertion lists it was signed with.
+    #[test]
+    fn a_collection_manifest_signed_under_c2pa_091_still_validates() {
+        let manifest = include_bytes!("c2pa_fixtures/collection-c2pa-0.91.c2pa");
+        let mut config = make_test_config();
+        config.trust_anchors =
+            include_str!("c2pa_fixtures/collection-c2pa-0.91-anchors.pem").into();
+        let (entries, cd) = signed_collection(&config, manifest);
+        let check = |entries: CollectionEntries, crjson: bool| {
+            validate_with(
+                manifest,
+                &plan(
+                    Binding::Collection {
+                        entries,
+                        zip_central_directory_hash: cd.clone(),
+                    },
+                    &config,
+                    crjson,
+                ),
+            )
+            .unwrap()
+        };
+        let (good, crjson) = check(entries.clone(), true);
+        assert!(good.valid, "{:?}", good.errors);
+        let claim = &crjson.unwrap()["manifests"][0]["claim.v2"];
+        let gathered = claim["gathered_assertions"].as_array().unwrap();
+        assert!(
+            gathered
+                .iter()
+                .any(|a| a["url"].as_str().unwrap().ends_with("c2pa.actions.v2"))
+        );
+
+        let mut tampered = entries;
+        tampered[0].1[0] ^= 1;
+        assert!(!check(tampered, false).0.valid);
     }
 
     #[test]
