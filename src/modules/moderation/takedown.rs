@@ -671,7 +671,7 @@ impl Refresher {
         if std::mem::take(&mut self.from_saved) {
             info!("takedown list read from the table; no longer the saved copy");
         }
-        save_copy(self.saved.as_deref(), &self.list);
+        save_copy(self.saved.as_ref(), &self.list).await;
         let n = self.list.active_count();
         let recovered = std::mem::take(&mut self.alarmed);
         if recovered {
@@ -706,11 +706,17 @@ impl Refresher {
 
 /// Write the saved copy, if configured. A failure is logged and never stops
 /// enforcement: the in-memory list is what key release reads.
-fn save_copy(saved: Option<&SavedList>, list: &TakedownList) {
-    if let Some(saved) = saved
-        && let Err(e) = saved.save(&list.entries(), SystemTime::now())
-    {
-        warn!("takedown list: could not update the saved copy: {e}");
+/// Write the saved copy on the blocking pool: the write ends in two fsyncs,
+/// which must not hold a runtime worker that serves key release.
+async fn save_copy(saved: Option<&Arc<SavedList>>, list: &TakedownList) {
+    let Some(saved) = saved.cloned() else {
+        return;
+    };
+    let entries = list.entries();
+    match tokio::task::spawn_blocking(move || saved.save(&entries, SystemTime::now())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("takedown list: could not update the saved copy: {e}"),
+        Err(e) => warn!("takedown list: saved copy task failed: {e}"),
     }
 }
 
@@ -739,7 +745,7 @@ async fn first_load(
         Ok(items) => {
             let list = Arc::new(TakedownList::from_items(&items));
             info!("takedown list loaded: {} active", list.active_count());
-            save_copy(saved.as_deref(), &list);
+            save_copy(saved.as_ref(), &list).await;
             let refresher =
                 Refresher::new(list.clone(), store, stale_after, Instant::now()).with_saved(saved);
             Ok((list, refresher))
