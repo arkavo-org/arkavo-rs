@@ -82,8 +82,13 @@ if [[ "$OS" == "Darwin" ]]; then
     if [[ -n "$FIPS_LIB" ]]; then
         # Newest copy from this target, under either cargo build-dir layout
         # (build/aws-lc-fips-sys-<hash>/ or build/aws-lc-fips-sys/<hash>/).
-        FIPS_SRC="$(find "$PROJECT_DIR/target/release/build" -path '*aws-lc-fips-sys*/out/build/artifacts/*' \
-            -name "$FIPS_LIB" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)"
+        FIPS_SRC=""
+        while IFS= read -r -d '' candidate; do
+            if [[ -z "$FIPS_SRC" || "$candidate" -nt "$FIPS_SRC" ]]; then
+                FIPS_SRC="$candidate"
+            fi
+        done < <(find "$PROJECT_DIR/target/release/build" -path '*aws-lc-fips-sys*/out/build/artifacts/*' \
+            -name "$FIPS_LIB" -print0 2>/dev/null)
         [[ -n "$FIPS_SRC" ]] || { echo "no $FIPS_LIB under target/release/build" >&2; exit 1; }
         # Staged beside the binary under a temporary name; both are renamed
         # into place only after every check passes.
