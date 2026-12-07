@@ -18,7 +18,7 @@ The intake is off by default. With `ASSESSMENT_INTAKE` unset or `off`, the route
 answers 503.
 
 arks does not see the recording, rescore it, or judge the assessment. What a record
-establishes is limited: a signed-in person who is allowed to publish to the audience
+establishes is limited: a signed-in person who holds the paid creator gate
 submitted bytes that identity attested came from the production Creator app. Signatures and App
 Attest do not prove that the on-device inference was truthful.
 
@@ -51,7 +51,7 @@ A JSON object with exactly these 13 keys:
 | `configDigest` | base64url (no padding) SHA-256 of the pinned assessment configuration |
 | `coverage` | the string `complete` (an incomplete assessment produces no record) |
 | `createdAt` | integer, UTC seconds |
-| `creatorPolicy` | array of 1 to 32 distinct attribute value FQNs the recording is published under, i.e. its audience: `https://arkavo.net/attr/creator/value/<uuid>`, `…/purchase/value/<uuid>`, `…/official/value/<uuid>`, `https://patreon.arkavo.com/attr/campaign/value/<id>` |
+| `creatorPolicy` | non-negative integer: the assessment configuration's creator-policy version (CRE-404), stored as is |
 | `declinedUncertain` | sorted array of distinct category names: uncertain categories the creator answered No, so none of them is in `categories` |
 | `keyId` | the App Attest key id (non-empty, at most 256 bytes) |
 | `policyDigest` | base64url (no padding) SHA-256 of the exact decoded policy bytes in the TDF manifest |
@@ -78,19 +78,13 @@ byte. Any difference is refused. So a record has exactly one encoding and one di
 ### Source and differences from Creator
 
 The field types and the canonical form follow Creator's `AssessmentRecord.swift` and
-`specs/moderation.spec.yaml` (arkavo-org/Creator `ea28ae39`, CRE-404). Two points
-differ from Creator `main` at that commit. Creator must change before its records are
-accepted:
+`specs/moderation.spec.yaml` (arkavo-org/Creator `ea28ae39`, CRE-404). One point
+differs from Creator `main` at that commit (Creator's newest branch has also dropped it):
 
-1. **No `nonce`.** Creator writes 14 keys, including a server-issued `nonce` for its App
+- **No `nonce`.** Creator writes 14 keys, including a server-issued `nonce` for its App
    Attest challenge. The intake proposal replaces that challenge with an identity-minted
    token, so a record that has `nonce` fails the key-set check and is refused as
    `invalid_request`.
-2. **`creatorPolicy` is the audience.** In Creator, `creatorPolicy` is an integer (the
-   configuration's creator-policy version). Here it is the array of audience FQNs. The
-   publish decision needs the audience, and this field is the only place the audience
-   is covered by the record digest. Only `Record::audience_fqns` reads it, so if the
-   owner settles this differently only that function changes.
 
 Creator's submit body is `{record: base64(canonical), assertion: base64(CBOR)}`. The intake
 takes `{record: base64url(canonical), token}`.
@@ -108,10 +102,12 @@ takes `{record: base64url(canonical), token}`.
 5. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
 6. The attestation token verifies and attests this record. Its `sub` is the record's,
    its `key_id` is the record's `keyId`, and its `app_env` is `production` (401).
-7. The platform permits `publish`. arks calls `GetDecision` with the bearer token as
-   the entity, action `publish`, and one resource: `ephemeralId` is the `policyUuid`
-   and the attribute values are the `creatorPolicy` FQNs. Only `DECISION_PERMIT`
-   passes (403 / 503).
+7. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
+   token as the entity, action `publish`, and one resource: `ephemeralId` is the
+   `policyUuid` and the only attribute value is
+   `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`. Only
+   `DECISION_PERMIT` passes (403 / 503). Which audiences a recording may reach is not
+   checked here; that stays with the node's own publish decision.
 8. The store write (201 / 200 / 409 / 400 / 503).
 
 ### Errors
@@ -126,7 +122,7 @@ Every error body is `{"error": "<code>", "message": "<text>"}`.
 | 401 | `authentication_failed` | Missing, invalid or expired bearer, or no platform audience |
 | 401 | `invalid_token` | The attestation token does not verify, is for other bytes, another account or another App Attest key, or is not from a production app |
 | 403 | `forbidden` | The bearer is not a person, or the record's `sub` is another account |
-| 403 | `not_publisher` | The platform did not permit `publish` for this audience (a deny or a refused request) |
+| 403 | `not_publisher` | The platform did not permit `publish` on the paid creator gate (a deny or a refused request) |
 | 409 | `conflict` | A different record is already stored under this `(policyUuid, assessmentId)` |
 | 413 | | Body over 64 KiB |
 | 422 | `config_retired` | `configDigest` is unknown or retired. This is deliberately one code, so Creator reassesses. |
@@ -171,7 +167,8 @@ DynamoDB table `ASSESSMENT_RECORDS_TABLE`: partition key `policyUuid` (S), sort 
 - `categories`: JSON text
 - `supersedes`: absent when null
 - `createdAt`, `acceptedAt` (N)
-- `declinedUncertain`, `creatorPolicy` (L of S)
+- `creatorPolicy` (N)
+- `declinedUncertain` (L of S)
 - `state`
 
 Records are inserted with a conditional put and never replaced.

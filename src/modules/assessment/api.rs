@@ -28,6 +28,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub const PATH: &str = "/moderation/v1/assessment-records";
+/// The paid creator gate: the platform must permit `publish` on this value
+/// for the bearer's account. Which audiences the recording may reach stays
+/// with the node's own publish decision.
+pub const CREATOR_GATE_FQN: &str = "https://patreon.arkavo.com/attr/arkavo-creator/value/publish";
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Re-reads of a record to supersede that changed state under us.
 const SUPERSEDE_ATTEMPTS: usize = 3;
@@ -237,7 +241,12 @@ impl AssessmentState {
         let rid = uuid::Uuid::new_v4().to_string();
         match self
             .publish
-            .may_publish(&person.token, &rec.policy_uuid, rec.audience_fqns(), &rid)
+            .may_publish(
+                &person.token,
+                &rec.policy_uuid,
+                &[CREATOR_GATE_FQN.to_string()],
+                &rid,
+            )
             .await
         {
             Ok(()) => {}
@@ -253,7 +262,7 @@ impl AssessmentState {
                 return fail(
                     StatusCode::FORBIDDEN,
                     "not_publisher",
-                    "this account may not publish to this audience",
+                    "this account may not publish",
                 );
             }
         }
@@ -275,7 +284,7 @@ impl AssessmentState {
             accepted_at: now,
             coverage: rec.coverage.clone(),
             declined_uncertain: rec.declined_uncertain.clone(),
-            creator_policy: rec.creator_policy.clone(),
+            creator_policy: rec.creator_policy,
             state: RecordState::Active,
         };
         for _ in 0..SUPERSEDE_ATTEMPTS {
@@ -552,17 +561,17 @@ mod tests {
             .unwrap();
         assert_eq!(stored.sub, SUB);
         assert_eq!(stored.accepted_at, NOW);
-        assert_eq!(stored.creator_policy, vec![AUDIENCE.to_string()]);
+        assert_eq!(stored.creator_policy, 1);
         assert_eq!(stored.declined_uncertain, vec!["violence".to_string()]);
         assert_eq!(stored.state, RecordState::Active);
-        // The platform was asked about the creator's own token and audience.
+        // The platform was asked about the creator's own token and the gate.
         let calls = h.pdp.calls.lock().unwrap().clone();
         assert_eq!(
             calls,
             vec![(
                 session(&h, SUB),
                 POLICY_UUID.to_string(),
-                vec![AUDIENCE.to_string()]
+                vec![CREATOR_GATE_FQN.to_string()]
             )]
         );
         let (status, again) = register(&h, &rec).await;

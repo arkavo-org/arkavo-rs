@@ -56,7 +56,8 @@ pub struct StoredRecord {
     pub accepted_at: i64,
     pub coverage: String,
     pub declined_uncertain: Vec<String>,
-    pub creator_policy: Vec<String>,
+    /// The configuration's creator-policy version.
+    pub creator_policy: u64,
     pub state: State,
 }
 
@@ -141,7 +142,10 @@ fn item(r: &StoredRecord) -> Result<HashMap<String, AttributeValue>, StoreError>
         ),
         ("coverage".to_string(), s(&r.coverage)),
         ("declinedUncertain".to_string(), list(&r.declined_uncertain)),
-        ("creatorPolicy".to_string(), list(&r.creator_policy)),
+        (
+            "creatorPolicy".to_string(),
+            AttributeValue::N(r.creator_policy.to_string()),
+        ),
         ("state".to_string(), s(r.state.as_str())),
     ]);
     if let Some(prior) = &r.supersedes {
@@ -186,7 +190,11 @@ fn record(item: &HashMap<String, AttributeValue>) -> Result<StoredRecord, StoreE
         accepted_at: number("acceptedAt")?,
         coverage: text("coverage")?,
         declined_uncertain: list("declinedUncertain")?,
-        creator_policy: list("creatorPolicy")?,
+        creator_policy: item
+            .get("creatorPolicy")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or_else(|| bad("creatorPolicy"))?,
         state: State::parse(&text("state")?).ok_or_else(|| bad("state"))?,
     })
 }
@@ -393,7 +401,7 @@ mod tests {
             accepted_at: 2,
             coverage: "complete".into(),
             declined_uncertain: vec![],
-            creator_policy: vec!["https://a/attr/b/value/c".into()],
+            creator_policy: 3,
             state: State::Active,
         }
     }

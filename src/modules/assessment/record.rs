@@ -2,9 +2,8 @@
 //! on-device assessment of one recording, bound to the TDF policy by
 //! `policyUuid` and `policyDigest`. Field types follow Creator's
 //! `AssessmentRecord.swift` (arkavo-org/Creator `ea28ae39`), with two
-//! deliberate differences agreed for the intake: no `nonce` (the attestation
-//! is an identity-minted token, not an App Attest challenge), and
-//! `creatorPolicy` is the audience's attribute value FQNs. See
+//! deliberate difference agreed for the intake: no `nonce` (the attestation
+//! is an identity-minted token, not an App Attest challenge). See
 //! `docs/assessment-records.md`.
 //!
 //! The record arrives as its exact canonical bytes. They are parsed, checked
@@ -44,8 +43,6 @@ pub const BASES: [&str; 4] = ["machine", "declared", "both", "uncertain-confirme
 pub const COVERAGE_COMPLETE: &str = "complete";
 
 const MAX_TEXT_BYTES: usize = 256;
-const MAX_FQN_BYTES: usize = 512;
-const MAX_AUDIENCE_FQNS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
@@ -72,8 +69,8 @@ pub struct Record {
     pub coverage: String,
     /// UTC seconds.
     pub created_at: i64,
-    /// Attribute value FQNs the recording is published under (its audience).
-    pub creator_policy: Vec<String>,
+    /// The assessment configuration's creator-policy version (CRE-404).
+    pub creator_policy: u64,
     pub declined_uncertain: Vec<String>,
     pub key_id: String,
     pub policy_digest: String,
@@ -83,13 +80,6 @@ pub struct Record {
 }
 
 impl Record {
-    /// The FQNs the publish decision is asked about: the recording's audience.
-    /// The one place that reads `creatorPolicy` as an audience, so a change to
-    /// that field's meaning changes one function.
-    pub fn audience_fqns(&self) -> &[String] {
-        &self.creator_policy
-    }
-
     /// `categories` as stored: `[{"basis","name"}]`, sorted by name.
     pub fn categories_json(&self) -> Value {
         Value::Array(
@@ -164,7 +154,12 @@ pub fn parse(bytes: &[u8]) -> Result<Record, RecordError> {
     };
     let key_id = text(map, "keyId")?;
     let sub = text(map, "sub")?;
-    let creator_policy = audience(&map["creatorPolicy"])?;
+    let creator_policy = match &map["creatorPolicy"] {
+        Value::Number(n) => n.as_u64().ok_or(RecordError::Invalid(
+            "creatorPolicy is not a non-negative integer",
+        ))?,
+        _ => return Err(RecordError::Invalid("creatorPolicy is not an integer")),
+    };
     let categories = categories(&map["categories"])?;
     let declined_uncertain = declined(&map["declinedUncertain"], &categories)?;
 
@@ -292,50 +287,6 @@ fn text(map: &Map<String, Value>, key: &'static str) -> Result<String, RecordErr
     }
 }
 
-/// `https://<host>/attr/<name>/value/<value>`, each part non-empty.
-pub fn is_attribute_value_fqn(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("https://") else {
-        return false;
-    };
-    let Some((host, rest)) = rest.split_once("/attr/") else {
-        return false;
-    };
-    let Some((name, value)) = rest.split_once("/value/") else {
-        return false;
-    };
-    [host, name, value]
-        .iter()
-        .all(|p| !p.is_empty() && !p.contains('/') && !p.chars().any(char::is_whitespace))
-}
-
-fn audience(v: &Value) -> Result<Vec<String>, RecordError> {
-    let Value::Array(items) = v else {
-        return Err(RecordError::Invalid("creatorPolicy is not an array"));
-    };
-    if items.is_empty() || items.len() > MAX_AUDIENCE_FQNS {
-        return Err(RecordError::Invalid(
-            "creatorPolicy must name 1 to 32 attribute values",
-        ));
-    }
-    let mut out: Vec<String> = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::String(s) if s.len() <= MAX_FQN_BYTES && is_attribute_value_fqn(s) => {
-                if out.contains(s) {
-                    return Err(RecordError::Invalid("creatorPolicy repeats a value"));
-                }
-                out.push(s.clone());
-            }
-            _ => {
-                return Err(RecordError::Invalid(
-                    "creatorPolicy entry is not an attribute value FQN",
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
 fn categories(v: &Value) -> Result<Vec<Category>, RecordError> {
     let Value::Array(items) = v else {
         return Err(RecordError::Invalid("categories is not an array"));
@@ -414,8 +365,6 @@ pub mod test_support {
     /// base64url SHA-256 of "config" and of "".
     pub const CONFIG_DIGEST: &str = "t5YG-zr-pb0WCe1AtiIULxyYElq8_omnamYbDo40ORA";
     pub const POLICY_DIGEST: &str = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU";
-    pub const AUDIENCE: &str =
-        "https://arkavo.net/attr/creator/value/0715eaff-3d61-49e0-b553-c0cda78410b0";
 
     /// The record as a JSON value; `canonical` gives its bytes.
     pub fn record_value() -> Value {
@@ -425,7 +374,7 @@ pub mod test_support {
             "configDigest": CONFIG_DIGEST,
             "coverage": "complete",
             "createdAt": 1_792_713_600,
-            "creatorPolicy": [AUDIENCE],
+            "creatorPolicy": 1,
             "declinedUncertain": ["violence"],
             "keyId": KEY_ID,
             "policyDigest": POLICY_DIGEST,
@@ -457,7 +406,7 @@ mod tests {
     }
 
     /// Creator's fixture (`AssessmentRecordTests.testCanonicalBytesMatchFixture`)
-    /// without `nonce` and with an audience `creatorPolicy`, as literal text.
+    /// without `nonce`, as literal text.
     #[test]
     fn creator_fixture_bytes_parse() {
         let text = format!(
@@ -465,7 +414,7 @@ mod tests {
                 r#"{{"assessmentId":"7d4c1f0e-2b6a-4c55-9a3e-0f1b2c3d4e5f","#,
                 r#""categories":[{{"basis":"machine","name":"nudity"}}],"#,
                 r#""configDigest":"{cd}","coverage":"complete","createdAt":1792713600,"#,
-                r#""creatorPolicy":["{aud}"],"declinedUncertain":["violence"],"#,
+                r#""creatorPolicy":1,"declinedUncertain":["violence"],"#,
                 r#""keyId":"b64-app-attest-key-id","policyDigest":"{pd}","#,
                 r#""policyUuid":"3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b","#,
                 r#""schema":"arkavo.creator.assessment-record/1","#,
@@ -473,15 +422,12 @@ mod tests {
             ),
             cd = CONFIG_DIGEST,
             pd = POLICY_DIGEST,
-            aud = AUDIENCE
         );
-        // Unescaped slashes, as Creator writes them.
-        assert!(text.contains("https://arkavo.net/attr/"));
         assert_eq!(text.as_bytes(), canonical(&record_value()).as_slice());
         let r = parse(text.as_bytes()).unwrap();
         assert_eq!(r.policy_uuid, POLICY_UUID);
         assert_eq!(r.assessment_id, ASSESSMENT_ID);
-        assert_eq!(r.audience_fqns(), [AUDIENCE.to_string()]);
+        assert_eq!(r.creator_policy, 1);
         assert_eq!(r.created_at, 1_792_713_600);
         assert_eq!(r.declined_uncertain, vec!["violence".to_string()]);
         assert_eq!(r.supersedes, None);
@@ -522,7 +468,7 @@ mod tests {
                 1,
             ),
             // escaped slashes and escaped letters
-            good.replace("https://", r"https:\/\/"),
+            good.replace("b64-app-attest-key-id", r"b64\/key"),
             good.replacen("nudity", r"\u006eudity", 1),
             // a float or exponent for an integer
             good.replace("1792713600", "1792713600.0"),
@@ -535,6 +481,9 @@ mod tests {
                 "{c:?} -> {got:?}"
             );
         }
+        // A slash is written unescaped, as Creator writes it.
+        let slash = good.replace("b64-app-attest-key-id", "b64/key");
+        assert_eq!(parse(slash.as_bytes()).unwrap().key_id, "b64/key");
         // Inner object keys are sorted too.
         let swapped = good.replace(
             r#"{"basis":"machine","name":"nudity"}"#,
@@ -623,11 +572,13 @@ mod tests {
             ("keyId", json!("k".repeat(257))),
             ("sub", json!(7)),
             ("sub", json!("a\u{7}b")),
-            ("creatorPolicy", json!([])),
-            ("creatorPolicy", json!(1)),
-            ("creatorPolicy", json!(["https://arkavo.net/attr/creator"])),
-            ("creatorPolicy", json!(["http://arkavo.net/attr/a/value/b"])),
-            ("creatorPolicy", json!([AUDIENCE, AUDIENCE])),
+            ("creatorPolicy", json!(-1)),
+            ("creatorPolicy", json!("1")),
+            ("creatorPolicy", json!(null)),
+            (
+                "creatorPolicy",
+                json!(["https://arkavo.net/attr/creator/value/c"]),
+            ),
             ("categories", json!("nudity")),
             ("categories", json!(["nudity"])),
             ("categories", json!([{"name": "nudity"}])),
@@ -702,13 +653,7 @@ mod tests {
                 "supersedes".into(),
                 json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
             );
-            m.insert(
-                "creatorPolicy".into(),
-                json!([
-                    AUDIENCE,
-                    "https://patreon.arkavo.com/attr/campaign/value/123"
-                ]),
-            );
+            m.insert("creatorPolicy".into(), json!(0));
         });
         let r = parse(&both).unwrap();
         assert_eq!(r.categories.len(), 2);
@@ -716,6 +661,6 @@ mod tests {
             r.supersedes.as_deref(),
             Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
         );
-        assert_eq!(r.audience_fqns().len(), 2);
+        assert_eq!(r.creator_policy, 0);
     }
 }
