@@ -4,7 +4,7 @@ name: Security
 # (hosting: 30 days for high). Tracked in #135.
 #
 # osv-scanner reads Cargo.lock and matches it against OSV, which carries RustSec
-# advisories, NVD CVEs and GitHub advisories. The gate fails on CRITICAL/HIGH
+# advisories, NVD CVEs and GitHub advisories. The gate fails on CRITICAL, HIGH and unrated
 # findings that are not waived in osv-scanner.toml; waivers last 30 days at most.
 # A failing run on a release tag is the gate evidence; protect release tags or
 # check the run before publishing the release.
@@ -62,7 +62,10 @@ jobs:
             --output-file=osv-results.json
             --all-packages
 
-      - name: Gate on CRITICAL and HIGH findings
+      - name: Test the gate
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Gate on CRITICAL, HIGH and unrated findings
         run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30
 
       - name: Keep the scan results

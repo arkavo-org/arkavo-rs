@@ -1,7 +1,8 @@
 # Vulnerability waivers for the CI gate (.github/workflows/security.yaml).
 #
 # The gate runs osv-scanner over Cargo.lock and fails on any CRITICAL or HIGH
-# finding (C2PA Generator Product Security Requirements, O.3 Level 1: fix within
+# finding, and on any finding with no rating (new advisories are often published
+# before they are scored); informational "unmaintained" notices are warnings only (C2PA Generator Product Security Requirements, O.3 Level 1: fix within
 # 90 days of detection; O.6 holds the hosting environment to 30 days for high).
 # To accept a finding for a short time, add an [[IgnoredVulns]] entry below.
 # Policy, checked by .github/scripts/osv_gate.py:
@@ -11,12 +12,35 @@
 #     (the O.6 limit for HIGH, which is tighter than the 90 days of O.3; the gate
 #     applies it to CRITICAL as well). osv-scanner treats an entry without
 #     `ignoreUntil` as permanent; the gate rejects it.
-#   * An expired waiver stops hiding the finding, so the gate fails again. Fix the
-#     dependency or remove the entry; do not extend the date.
+#   * An expired waiver fails the gate, whether or not its finding is still there.
+#   * A waiver for a CRITICAL or HIGH finding cannot be renewed: fix the dependency
+#     or remove the entry; do not extend the date.
+#   * A waiver for an unrated finding may be renewed. Its reason starts "Unrated."
+#     and records "Reviewed YYYY-MM-DD"; `ignoreUntil` is at most 30 days after
+#     that review. To renew, review the exposure again and replace the entry with
+#     a new reviewed line (new Reviewed date, new ignoreUntil, current reason).
+#     If the advisory gains a rating, rewrite the waiver under that rating's rule.
 #
-# Example (kept as a comment on purpose, the file starts with no waivers):
+# Examples:
 #
 #   [[IgnoredVulns]]
 #   id = "<advisory id>"
 #   ignoreUntil = 2026-01-31
-#   reason = "Detected 2026-01-02. <why arks is not exposed, and the fix plan>"
+#   reason = "Detected 2026-01-02. <why arks is not exposed>. <what lifts it>."
+#
+#   [[IgnoredVulns]]
+#   id = "<unrated advisory id>"
+#   ignoreUntil = 2026-03-02
+#   reason = "Unrated. Reviewed 2026-01-31. Detected 2026-01-02. <why arks is not exposed>. <what lifts it>."
+
+# Unrated advisories with no fixed release for the version in use.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+ignoreUntil = 2027-01-06
+reason = "Unrated. Reviewed 2026-12-07. Detected 2026-12-07. crypto-bigint 0.5.5 via elliptic-curve 0.13 (p256, p384, ecdsa); fixed only in 0.7.6+, which needs the RustCrypto 0.14 curve stack. Exposure reviewed; analysis in the private security record. Lifted by moving arks to p256/p384 0.14."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+ignoreUntil = 2027-01-06
+reason = "Unrated. Reviewed 2026-12-07. Detected 2026-12-07. curve25519-dalek 4.1.3 (via c2pa, nkeys, ink_env) has no fixed 4.x release; 5.x is updated to 5.1.0. The affected backend is built only for x86_64; release builds are arm64. Lifted when those dependencies move to ed25519-dalek 3, or by a fixed 4.x release."

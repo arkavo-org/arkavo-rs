@@ -5,12 +5,17 @@ Usage: osv_gate.py RESULTS.json [--config osv-scanner.toml] [--max-waiver-days N
 
 Policy (C2PA Generator Product Security Requirements, O.3/O.4 Level 1):
   * Any finding rated CRITICAL (CVSS >= 9.0) or HIGH (CVSS >= 7.0) fails the gate.
-    Lower severities are printed but do not fail it.
-  * A finding with no usable rating is printed as a warning and does not fail the gate.
+    MEDIUM and LOW are printed but do not fail it.
+  * A finding with no usable rating also fails the gate (new advisories are often
+    published before anyone scores them), except an informational "unmaintained"
+    notice, which is printed as a warning, as cargo audit and cargo-deny do.
   * Waivers live in osv-scanner.toml. osv-scanner drops a waived finding from its
-    results until `ignoreUntil` passes, so an expired waiver fails the gate again
-    with no extra logic here. This script also lints the waiver file, because
-    osv-scanner treats an entry without `ignoreUntil` as permanent.
+    results until `ignoreUntil` passes. This script lints the waiver file, because
+    osv-scanner treats an entry without `ignoreUntil` as permanent, and fails on an
+    expired waiver even when its finding is gone, so the file never keeps stale entries.
+  * A rated waiver ends at most N days after detection and cannot be renewed.
+    An unrated waiver (reason starts "Unrated." and records "Reviewed YYYY-MM-DD")
+    ends at most N days after its review, so a fresh review renews it.
 
 Exit status: 0 pass, 1 gate failed, 2 bad input (missing results, nothing scanned,
 or a waiver that breaks policy).
@@ -26,8 +31,11 @@ import tomllib
 
 CRITICAL_MIN = 9.0
 HIGH_MIN = 7.0
+# UNKNOWN: no CVSS score and no text rating.
+FAILING_LEVELS = ("CRITICAL", "HIGH", "UNKNOWN")
 LABEL_RANK = {"UNKNOWN": 0, "LOW": 1, "MODERATE": 2, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 DETECTED_RE = re.compile(r"\bdetected:?\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+REVIEWED_RE = re.compile(r"\breviewed:?\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 
 
 def level_from_score(score):
@@ -38,6 +46,16 @@ def level_from_score(score):
     if score >= 4.0:
         return "MEDIUM"
     return "LOW"
+
+
+def unmaintained(group, vulns_by_id):
+    """True when every advisory in the group is an informational "unmaintained" notice."""
+    ids = group.get("ids", [])
+    return bool(ids) and all(
+        any(((a.get("database_specific") or {}).get("informational")) == "unmaintained"
+            for a in (vulns_by_id.get(vid) or {}).get("affected") or [])
+        for vid in ids
+    )
 
 
 def group_level(group, vulns_by_id):
@@ -74,6 +92,8 @@ def collect(results_path):
             vulns_by_id = {v.get("id"): v for v in pkg.get("vulnerabilities") or []}
             for group in pkg.get("groups") or []:
                 level, score = group_level(group, vulns_by_id)
+                if level == "UNKNOWN" and unmaintained(group, vulns_by_id):
+                    level = "UNMAINTAINED"
                 findings.append({
                     "level": level,
                     "score": score,
@@ -117,15 +137,27 @@ def lint_waivers(config_path, max_days):
         detected = dt.date.fromisoformat(match.group(1))
         if detected > today:
             problems.append(f"{vid}: detection date {detected} is in the future")
+        # An unrated waiver runs from its latest review; a rated one from detection.
+        start, start_name = detected, "detection"
+        if reason.startswith("Unrated."):
+            reviewed = REVIEWED_RE.search(reason)
+            if not reviewed:
+                problems.append(f'{vid}: an Unrated waiver must record "Reviewed YYYY-MM-DD"')
+                continue
+            start, start_name = dt.date.fromisoformat(reviewed.group(1)), "review"
+            if start > today:
+                problems.append(f"{vid}: review date {start} is in the future")
+            if start < detected:
+                problems.append(f"{vid}: review date {start} is before detection {detected}")
         # Both bounds: a mistyped year in both dates would otherwise pass the first check.
         if until > today + dt.timedelta(days=max_days):
             problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days from today")
-        if until > detected + dt.timedelta(days=max_days):
+        if until > start + dt.timedelta(days=max_days):
             problems.append(
-                f"{vid}: ignoreUntil {until} is more than {max_days} days after detection {detected}"
+                f"{vid}: ignoreUntil {until} is more than {max_days} days after {start_name} {start}"
             )
         if until <= today:
-            print(f"::notice::Waiver for {vid} expired on {until}; remove it from {config_path}.")
+            problems.append(f"{vid}: waiver expired on {until}; fix the dependency or remove the entry")
     return problems
 
 
@@ -150,12 +182,14 @@ def main():
         print("::error::osv-scanner listed no packages. The lockfile was not parsed, so nothing was checked.")
         return 2
 
-    failing = [f for f in findings if f["level"] in ("CRITICAL", "HIGH")]
+    failing = [f for f in findings if f["level"] in FAILING_LEVELS]
     unrated = [f for f in findings if f["level"] == "UNKNOWN"]
-    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+    notices = [f for f in findings if f["level"] == "UNMAINTAINED"]
+    order = {"CRITICAL": 0, "HIGH": 1, "UNKNOWN": 2, "MEDIUM": 3, "LOW": 4, "UNMAINTAINED": 5}
     lines = [
         f"Packages scanned: {scanned}. Findings: {len(findings)} "
-        f"({len(failing)} CRITICAL/HIGH, {len(unrated)} unrated).",
+        f"({len(failing)} failing: CRITICAL, HIGH or unrated; {len(unrated)} unrated; "
+        f"{len(notices)} unmaintained notices).",
     ]
     if findings:
         lines += ["", "| Severity | CVSS | Advisories | Package |", "| --- | --- | --- | --- |"]
@@ -168,10 +202,13 @@ def main():
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write("## Vulnerability gate\n\n" + report + "\n")
 
-    for f in unrated:
-        print(f'::warning::{f["package"]} {f["ids"]} has no CVSS rating; review it by hand.')
+    for f in notices:
+        print(f'::warning::{f["package"]} {f["ids"]} is unmaintained; plan a replacement.')
     for f in failing:
-        print(f'::error::{f["level"]} {f["ids"]} in {f["package"]}: fix it, or add a dated waiver to {args.config}.')
+        if f["level"] == "UNKNOWN":
+            print(f'::error::{f["ids"]} in {f["package"]} has no rating: fix it, or add a dated waiver to {args.config}.')
+        else:
+            print(f'::error::{f["level"]} {f["ids"]} in {f["package"]}: fix it, or add a dated waiver to {args.config}.')
     return 1 if failing else 0
 
 
