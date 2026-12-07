@@ -392,13 +392,16 @@ async fn polls_reveal_nothing_to_others() {
 #[tokio::test]
 async fn a_late_poll_is_gone_not_unauthorized() {
     let h = harness();
-    // A token with 1 s left queues; then its deadline passes.
-    let mut m = Mint::new(ROUTE, now() - LIFETIME + 1);
-    m.exp = now() + 1;
+    // A token with 3 s left queues; then its deadline passes. (With 1 s, a
+    // slow runner could cross a second boundary before the submit and see it
+    // expired.) One clock read keeps exp - iat at exactly the lifetime.
+    let t = now();
+    let mut m = Mint::new(ROUTE, t - LIFETIME + 3);
+    m.exp = t + 3;
     let res = submit(&h, &m, "a").await;
     assert_eq!(res.status, StatusCode::ACCEPTED);
     let id = id_of(&res);
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(4100)).await;
     let uri = format!("/owner-kas/v1/requests/{id}");
     let res = call(&h.app, Method::GET, &uri, Some(&m.token()), vec![]).await;
     assert_eq!(res.status, StatusCode::GONE);
