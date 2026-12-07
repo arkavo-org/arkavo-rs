@@ -4,8 +4,6 @@
 /// FairPlay, to the SDK's sample credentials). Under launchd the working directory
 /// is `/`, so a release must set them.
 const REQUIRED_PATHS: &[&str] = &[
-    "TLS_CERT_PATH",
-    "TLS_KEY_PATH",
     "KAS_KEY_PATH",
     "APPLE_APP_SITE_ASSOCIATION_PATH",
     #[cfg(feature = "fairplay")]
@@ -46,6 +44,13 @@ pub fn check_paths(vars: impl Iterator<Item = (String, String)>) -> Result<(), S
                 "{name} is not set (it would fall back to the working directory)"
             ));
         }
+    }
+    // TLS is on when TLS_CERT_PATH is set (unset runs plain HTTP); then the key
+    // is needed too.
+    if vars.get("TLS_CERT_PATH").is_some_and(|v| !v.is_empty())
+        && vars.get("TLS_KEY_PATH").is_none_or(|v| v.is_empty())
+    {
+        problems.push("TLS_KEY_PATH is not set (TLS is enabled by TLS_CERT_PATH)".to_string());
     }
     for (name, value) in &vars {
         if !PATH_SETTINGS.contains(&name.as_str()) {
@@ -112,6 +117,26 @@ mod tests {
             .filter(|n| !PATH_SETTINGS.contains(&n.as_str()))
             .collect();
         assert!(missing.is_empty(), "add to PATH_SETTINGS: {missing:?}");
+    }
+
+    #[test]
+    fn tls_settings_are_needed_only_together() {
+        let base: Vec<(&str, &str)> = REQUIRED_PATHS
+            .iter()
+            .map(|n| (*n, "/srv/arks-test/x"))
+            .collect();
+        // No TLS: plain HTTP is a valid configuration.
+        assert_eq!(check_paths(vars(&base)), Ok(()));
+        let mut cert_only = base.clone();
+        cert_only.push(("TLS_CERT_PATH", "/srv/arks-test/cert.pem"));
+        assert!(
+            check_paths(vars(&cert_only))
+                .unwrap_err()
+                .contains("TLS_KEY_PATH is not set")
+        );
+        let mut both = cert_only.clone();
+        both.push(("TLS_KEY_PATH", "/srv/arks-test/key.pem"));
+        assert_eq!(check_paths(vars(&both)), Ok(()));
     }
 
     #[test]

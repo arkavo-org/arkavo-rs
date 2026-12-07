@@ -3,17 +3,23 @@
 //! execs arks with fd 3 a listening TCP socket and fd 4 a UDP socket (HTTP/3).
 //! `LISTEN_PID` is not required. Anything unexpected stops startup.
 
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 
+#[cfg(unix)]
 pub const TCP_FD: RawFd = 3;
+#[cfg(unix)]
 pub const UDP_FD: RawFd = 4;
 
+/// The two inherited sockets. Defined on every platform so `run` has one
+/// signature; only unix can produce one.
 #[derive(Debug)]
 pub struct Inherited {
     pub tcp: std::net::TcpListener,
     pub udp: std::net::UdpSocket,
 }
 
+#[cfg(unix)]
 /// Reads `LISTEN_FDS` and adopts fds 3 and 4, then removes the `LISTEN_*`
 /// variables so nothing arks starts inherits them.
 ///
@@ -34,6 +40,7 @@ pub unsafe fn take_from_env(port: u16) -> Result<Option<Inherited>, String> {
     unsafe { adopt(&count, TCP_FD, UDP_FD, port) }.map(Some)
 }
 
+#[cfg(unix)]
 /// # Safety
 /// `tcp_fd` and `udp_fd` must be open fds this process may take ownership of.
 pub unsafe fn adopt(
@@ -72,6 +79,7 @@ pub unsafe fn adopt(
     Ok(Inherited { tcp, udp })
 }
 
+#[cfg(unix)]
 fn sockopt(fd: RawFd, opt: libc::c_int) -> Result<libc::c_int, String> {
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -94,6 +102,7 @@ fn sockopt(fd: RawFd, opt: libc::c_int) -> Result<libc::c_int, String> {
     Ok(value)
 }
 
+#[cfg(unix)]
 fn check(fd: RawFd, kind: libc::c_int, listening: bool, port: u16) -> Result<(), String> {
     let name = if kind == libc::SOCK_STREAM {
         "TCP"
@@ -154,7 +163,7 @@ fn check(fd: RawFd, kind: libc::c_int, listening: bool, port: u16) -> Result<(),
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::fd::IntoRawFd;
