@@ -279,13 +279,11 @@ pub(super) fn check(
         return Err(FORBIDDEN_MANIFEST);
     }
     let envelope: Envelope = serde_json::from_slice(&plaintext).map_err(|_| FORBIDDEN_MANIFEST)?;
+    // A hyphenated UUID in either case, lowercased by `policy_subject`; the
+    // envelope names the same uuid, compared without case.
     let (policy_uuid, fqns) = policy_subject(policy)?;
-    // Only the canonical lowercase hyphenated form: it becomes the SDK asset
-    // id `<uuid>/<component>`, which the viewer derives the same way.
-    let canonical = uuid::Uuid::parse_str(&policy_uuid).map(|u| u.hyphenated().to_string());
-    if canonical.as_deref() != Ok(policy_uuid.as_str())
-        || envelope.profile != PROFILE
-        || envelope.content_key_id != policy_uuid
+    if envelope.profile != PROFILE
+        || !envelope.content_key_id.eq_ignore_ascii_case(&policy_uuid)
         || envelope.asset_id.is_empty()
         || envelope.asset_id.len() > 1024
     {
@@ -737,12 +735,22 @@ pub(crate) mod tests {
         assert_eq!(keys.rsa_keys().count(), 1);
     }
     #[test]
+    fn an_uppercase_policy_uuid_is_accepted_and_lowercased() {
+        let uuid = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+        let (mut manifest, mut policy, mut envelope, _) = fixture();
+        policy["uuid"] = json!(uuid.to_uppercase());
+        envelope["contentKeyId"] = json!(uuid.to_uppercase());
+        bind(&mut manifest, &policy);
+        let payload = seal(&mut manifest, &envelope);
+        assert_eq!(verify(&manifest, Some(&payload)).unwrap().policy_uuid, uuid);
+    }
+
+    #[test]
     fn refuses_non_canonical_policy_uuids() {
         let uuid = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
         for (label, variant) in [
             ("urn", format!("urn:uuid:{uuid}")),
             ("braced", format!("{{{uuid}}}")),
-            ("uppercase", uuid.to_uppercase()),
             ("simple", uuid.replace('-', "")),
         ] {
             let (mut manifest, mut policy, mut envelope, _) = fixture();

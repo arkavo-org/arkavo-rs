@@ -422,8 +422,9 @@ At `POST /media/v1/key-request` the order is:
 
 1. The manifest is verified, as for any key request: the DEK is unwrapped and
    every policy binding is checked (profile v1, v2 and the key envelope).
-2. The bound policy `uuid`, in any UUID spelling and canonicalised, is looked
-   up in the map.
+2. The bound policy `uuid` is looked up in the map. It must be a hyphenated
+   UUID in either case, or the manifest is refused at step 1, and it is
+   lowercased there (see `docs/fairplay.md`).
 3. Only if it is not taken down does the request go on to the platform
    decision.
 
@@ -437,8 +438,7 @@ An active item refuses whatever its scope. The refusal is the usual 403
 No other refusal has a `reason` field: the field is absent, not null. Shipped
 viewers therefore decode every response as before. arks logs
 `license <rid>: refused takedown policy=<uuid>` at INFO, and the NATS
-`key_request` event records `policy_denied` as for any 403. A policy uuid that
-is not a UUID can never be taken down.
+`key_request` event records `policy_denied` as for any 403.
 
 `POST /media/v1/session/start` gives the same 403 and `reason` when its
 `assetId` is a lowercase canonical uuid in the active set. This is a **hint

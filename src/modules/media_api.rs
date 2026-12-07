@@ -194,7 +194,8 @@ fn select_terms(
 ) -> Result<LicenseTerms, LicenseError> {
     // A key-envelope session is started for the policy uuid, which the
     // envelope authenticates as its `contentKeyId` (arkavo-rs#89).
-    if policy.session_bound && session_asset_id != policy.policy_uuid {
+    // The policy uuid is lowercase; the client may have written it in either case.
+    if policy.session_bound && !session_asset_id.eq_ignore_ascii_case(&policy.policy_uuid) {
         return Err(LicenseError::Forbidden(
             "session was started for another asset",
         ));
@@ -212,7 +213,7 @@ fn select_terms(
             })
         }
         PolicyKeys::Components(components) => {
-            if payload.asset_id != policy.policy_uuid {
+            if !payload.asset_id.eq_ignore_ascii_case(&policy.policy_uuid) {
                 return Err(LicenseError::Forbidden("assetId is not the policy uuid"));
             }
             let id = payload
@@ -324,8 +325,8 @@ pub async fn authorize_license(
             other => other,
         }
     })?;
-    // A takedown, looked up by the verified policy uuid in memory (no I/O),
-    // before the platform decision. Only the canonical uuid is logged.
+    // A takedown, looked up by the verified policy uuid (already lowercase)
+    // in memory (no I/O), before the platform decision.
     if let Some(policy_uuid) = state
         .takedowns
         .as_ref()
@@ -374,7 +375,11 @@ pub async fn authorize_license(
                 LicenseError::Unavailable("FairPlay license service unavailable")
             }
         })?;
-    if issued.spc_asset_id.as_deref() != Some(terms.asset_id.as_str()) {
+    if !issued
+        .spc_asset_id
+        .as_deref()
+        .is_some_and(|spc| spc_asset_id_matches(spc, &terms.asset_id))
+    {
         if terms.exact_spc_asset_id {
             // The SDK reads the SPC's asset id in the call that makes the CKC,
             // so the CKC exists here; it is dropped, never returned.
@@ -391,6 +396,22 @@ pub async fn authorize_license(
         terms.content_type.sdk_name()
     );
     Ok(issued)
+}
+
+/// Whether the SPC's asset id names `expected` (`<uuid>` or `<uuid>/<id>`,
+/// the uuid lowercase): the 36-byte uuid compared without case, so a client
+/// that copied an uppercase uuid from its manifest still matches, and the rest
+/// exactly.
+fn spc_asset_id_matches(spc: &str, expected: &str) -> bool {
+    match (
+        spc.get(..36),
+        spc.get(36..),
+        expected.get(..36),
+        expected.get(36..),
+    ) {
+        (Some(su), Some(sr), Some(eu), Some(er)) => su.eq_ignore_ascii_case(eu) && sr == er,
+        _ => spc == expected,
+    }
 }
 
 async fn require_owned_session(
@@ -1603,15 +1624,16 @@ mod license_pipeline_tests {
         assert!(fake.seen_key.lock().unwrap().is_none());
     }
 
-    /// `assetId` must be the policy uuid itself, before the decision.
+    /// `assetId` must be the policy uuid itself (either case), before the
+    /// decision.
     #[tokio::test]
     async fn v2_asset_id_must_be_the_policy_uuid() {
         let server = platform("DECISION_DENY").await;
         let fake = Arc::new(FakeIssuer::new(None));
         let st = state(&server, fake.clone());
         let with_id = format!("{UUID}/video");
-        let upper = UUID.to_uppercase();
-        for asset_id in ["a", with_id.as_str(), upper.as_str()] {
+        let braced = format!("{{{UUID}}}");
+        for asset_id in ["a", with_id.as_str(), braced.as_str()] {
             let err = authorize_license(
                 &st,
                 &person(),
@@ -1629,6 +1651,19 @@ mod license_pipeline_tests {
             );
         }
         assert!(fake.seen_key.lock().unwrap().is_none());
+        // The uuid in another case is the same uuid: past the check, the
+        // platform's deny is what refuses it.
+        let err = authorize_license(
+            &st,
+            &person(),
+            &payload_v2(&UUID.to_uppercase(), Some("video")),
+            SESSION_ASSET,
+            "rid",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err, LicenseError::Forbidden("platform refused"));
     }
 
     /// The SDK reads the SPC's asset id in the call that makes the CKC: a
@@ -1794,6 +1829,132 @@ mod license_pipeline_tests {
         authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid")
             .await
             .unwrap();
+    }
+
+    // ---- An uppercase policy uuid ----
+
+    /// `manifest` with its policy's `uuid` replaced and every key access
+    /// re-bound (keys in key-access order).
+    fn with_policy_uuid(manifest: &str, uuid: &str, keys: &[&[u8]]) -> String {
+        use hmac::{Hmac, Mac};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut m: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        let policy_b64 = m["encryptionInformation"]["policy"].as_str().unwrap();
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&b64.decode(policy_b64).unwrap()).unwrap();
+        policy["uuid"] = json!(uuid);
+        let policy_b64 = b64.encode(policy.to_string());
+        for (kao, key) in m["encryptionInformation"]["keyAccess"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(keys)
+        {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+            mac.update(policy_b64.as_bytes());
+            kao["policyBinding"]["hash"] = json!(b64.encode(mac.finalize().into_bytes()));
+        }
+        m["encryptionInformation"]["policy"] = json!(policy_b64);
+        m.to_string()
+    }
+
+    fn v1_dek() -> Vec<u8> {
+        (0u8..32).collect()
+    }
+
+    #[tokio::test]
+    async fn an_uppercase_policy_uuid_still_matches_a_lowercase_takedown() {
+        let server = platform("DECISION_PERMIT").await;
+        let fake = Arc::new(FakeIssuer::new(Some(UUID)));
+        let mut st = state(&server, fake.clone());
+        st.takedowns = Some(taken_down_list(UUID));
+        let upper = with_policy_uuid(manifest(), &UUID.to_uppercase(), &[&v1_dek()]);
+        let err = authorize_license(&st, &person(), &payload(&upper), SESSION_ASSET, "rid")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, crate::modules::license::CONTENT_REMOVED);
+        assert!(fake.seen_key.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_uppercase_policy_uuid_is_issued_under_the_lowercase_uuid() {
+        let server = platform("DECISION_PERMIT").await;
+        let upper = with_policy_uuid(manifest(), &UUID.to_uppercase(), &[&v1_dek()]);
+        // v1: the SDK gets the lowercase uuid; an SPC naming either case is issued.
+        for spc in [UUID.to_string(), UUID.to_uppercase()] {
+            let fake = Arc::new(FakeIssuer::new(Some(&spc)));
+            let st = state(&server, fake.clone());
+            let out = authorize_license(&st, &person(), &payload(&upper), SESSION_ASSET, "rid")
+                .await
+                .unwrap();
+            assert_eq!(out.ckc, b"fake-ckc");
+            assert_eq!(fake.seen_asset_id.lock().unwrap().as_deref(), Some(UUID));
+        }
+        // v2: the client copied the uppercase uuid into its session, assetId
+        // and SPC; the component part is still exact.
+        let upper_v2 = with_policy_uuid(
+            manifest_v2(),
+            &UUID.to_uppercase(),
+            &[&video_key(), &audio_key()],
+        );
+        let request = |asset: &str| {
+            let mut r = payload_v2(asset, Some("video"));
+            r.tdf_manifest = Some(base64::engine::general_purpose::STANDARD.encode(&upper_v2));
+            r
+        };
+        let spc = format!("{}/video", UUID.to_uppercase());
+        let fake = Arc::new(FakeIssuer::new(Some(&spc)));
+        let st = state(&server, fake.clone());
+        let out = authorize_license(
+            &st,
+            &person(),
+            &request(&UUID.to_uppercase()),
+            &UUID.to_uppercase(),
+            "rid",
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.ckc, b"fake-ckc");
+        assert_eq!(
+            fake.seen_asset_id.lock().unwrap().as_deref(),
+            Some(format!("{UUID}/video").as_str())
+        );
+        for wrong in [
+            format!("{}/audio", UUID.to_uppercase()),
+            format!("{}/VIDEO", UUID),
+        ] {
+            let fake = Arc::new(FakeIssuer::new(Some(&wrong)));
+            let st = state(&server, fake.clone());
+            let err = authorize_license(&st, &person(), &request(UUID), UUID, "rid")
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, LicenseError::Forbidden("manifest refused"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_spc_asset_id_compares_the_uuid_without_case_and_the_rest_exactly() {
+        let lower_video = format!("{UUID}/video");
+        assert!(spc_asset_id_matches(UUID, UUID));
+        assert!(spc_asset_id_matches(&UUID.to_uppercase(), UUID));
+        assert!(spc_asset_id_matches(
+            &format!("{}/video", UUID.to_uppercase()),
+            &lower_video
+        ));
+        assert!(!spc_asset_id_matches(
+            &format!("{UUID}/Video"),
+            &lower_video
+        ));
+        assert!(!spc_asset_id_matches(
+            &format!("{UUID}/audio"),
+            &lower_video
+        ));
+        assert!(!spc_asset_id_matches(UUID, &lower_video));
+        assert!(!spc_asset_id_matches(&format!("skd://{UUID}"), UUID));
+        assert!(!spc_asset_id_matches("", UUID));
+        assert!(!spc_asset_id_matches("é", UUID));
     }
 
     #[test]

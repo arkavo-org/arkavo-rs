@@ -215,17 +215,11 @@ impl Takedown {
     }
 }
 
-/// The lowercase canonical (hyphenated) form of a UUID in any spelling.
-pub fn canonical_uuid(s: &str) -> Option<String> {
-    uuid::Uuid::parse_str(s.trim())
-        .ok()
-        .map(|u| u.hyphenated().to_string())
-}
-
-/// `s` itself when it is already a lowercase canonical UUID, the only form
-/// the routes accept.
+/// `s` itself when it is already a lowercase hyphenated UUID, the only form
+/// the routes, report `policyId` and the session-start hint accept. Key
+/// release lowercases a hyphenated uuid of either case to the same form.
 pub fn strict_uuid(s: &str) -> Option<String> {
-    canonical_uuid(s).filter(|c| c == s)
+    crate::modules::license::tdf_policy::hyphenated_uuid(s).filter(|c| c == s)
 }
 
 #[async_trait]
@@ -508,12 +502,13 @@ impl TakedownList {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The canonical uuid when the policy uuid (in any UUID spelling) is
-    /// taken down. O(1), no I/O. A policy uuid that is not a UUID is never
-    /// taken down.
+    /// The uuid when it is taken down. O(1), no I/O. Exact match: callers pass
+    /// the lowercase hyphenated form (key release's verified policy uuid, the
+    /// session-start hint's [`strict_uuid`]).
     pub fn taken_down(&self, policy_uuid: &str) -> Option<String> {
-        let key = canonical_uuid(policy_uuid)?;
-        self.snapshot().contains_key(&key).then_some(key)
+        self.snapshot()
+            .contains_key(policy_uuid)
+            .then(|| policy_uuid.to_string())
     }
 
     /// How many takedowns are active.
@@ -726,7 +721,8 @@ mod tests {
         assert_eq!(strict_uuid(U).as_deref(), Some(U));
         assert_eq!(strict_uuid(&U.to_uppercase()), None);
         assert_eq!(strict_uuid("not-a-uuid"), None);
-        assert_eq!(canonical_uuid(&U.to_uppercase()).as_deref(), Some(U));
+        assert_eq!(strict_uuid(&U.replace('-', "")), None);
+        assert_eq!(strict_uuid(&format!("{{{U}}}")), None);
     }
 
     #[tokio::test]
@@ -816,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn the_list_holds_active_uuids_in_any_spelling() {
+    fn the_list_holds_active_uuids() {
         let active = Takedown::taken_down(None, U, "m", 1, "r", None);
         let other = "11111111-2222-3333-4444-555555555555";
         let lifted = Takedown::taken_down(None, other, "m", 1, "r", None)
@@ -824,7 +820,8 @@ mod tests {
             .unwrap();
         let list = TakedownList::from_items(&[active.clone(), lifted]);
         assert_eq!(list.taken_down(U).as_deref(), Some(U));
-        assert_eq!(list.taken_down(&U.to_uppercase()).as_deref(), Some(U));
+        // Callers canonicalise first; the list matches exactly.
+        assert_eq!(list.taken_down(&U.to_uppercase()), None);
         assert_eq!(list.taken_down(other), None);
         assert_eq!(list.taken_down("not-a-uuid"), None);
         list.apply(&active.clone().lifted("m", 3, "x").unwrap());
