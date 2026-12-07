@@ -91,10 +91,8 @@ impl RecordAttestation for IdentityRecordToken {
         if !entries.iter().all(|(k, _)| is_contract_claim(k)) {
             return Err(AttestError::Invalid("unexpected claim"));
         }
-        let one_aud = match &claims.aud {
-            Aud::One(a) => a == &self.audience,
-            Aud::Many(v) => v.len() == 1 && v[0] == self.audience,
-        };
+        // One CBOR text value under label 3; an array, even of one, is refused.
+        let one_aud = matches!(&claims.aud, Aud::One(a) if a == &self.audience);
         if !one_aud {
             return Err(AttestError::Invalid(
                 "token audience is not this intake alone",
@@ -168,10 +166,16 @@ fn device(v: Option<&Value>) -> Result<(String, Vec<u8>, String), AttestError> {
     if members.len() != 3 {
         return Err(bad);
     }
+    // SHA-256 of `TeamID.BundleID`: exactly 64 lowercase hex characters.
+    let lower_hex = hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !lower_hex {
+        return Err(AttestError::Invalid("app_id_hash is not 64 lowercase hex"));
+    }
     let app_id_hash = hex::decode(&hash)
-        .ok()
-        .filter(|b| b.len() == 32)
-        .ok_or(AttestError::Invalid("app_id_hash is not 32 bytes of hex"))?;
+        .map_err(|_| AttestError::Invalid("app_id_hash is not 64 lowercase hex"))?;
     if env != "production" && env != "development" {
         return Err(AttestError::Invalid(
             "app_env is not production or development",
@@ -282,15 +286,6 @@ mod tests {
         assert_eq!(a.device_id, "key-1");
         assert_eq!(a.app_id_hash, vec![0xA5; 32]);
         assert_eq!(a.app_env, "production");
-        // A one-element aud array is the same single value.
-        let t = mint(
-            &sk,
-            vec![(
-                Value::Integer(3.into()),
-                Value::Array(vec![Value::Text(AUD.into())]),
-            )],
-        );
-        assert!(v.verify(&t, &DIGEST, NOW).await.is_ok());
         // A development token verifies; the intake refuses it.
         let dev = mint(
             &sk,
@@ -364,6 +359,38 @@ mod tests {
             ),
             ("lifetime over 300", mint(&sk, vec![(i(4), i(NOW + 301))])),
             ("wrong aud", mint(&sk, vec![(i(3), t("arks"))])),
+            (
+                "one-element aud array",
+                mint(&sk, vec![(i(3), Value::Array(vec![t(AUD)]))]),
+            ),
+            (
+                "uppercase app_id_hash",
+                mint(
+                    &sk,
+                    vec![(
+                        t("arkavo_device"),
+                        Value::Map(vec![
+                            (t("device_id"), t("key-1")),
+                            (t("app_id_hash"), t(&"A5".repeat(32))),
+                            (t("app_env"), t("production")),
+                        ]),
+                    )],
+                ),
+            ),
+            (
+                "short app_id_hash",
+                mint(
+                    &sk,
+                    vec![(
+                        t("arkavo_device"),
+                        Value::Map(vec![
+                            (t("device_id"), t("key-1")),
+                            (t("app_id_hash"), t(&"a5".repeat(31))),
+                            (t("app_env"), t("production")),
+                        ]),
+                    )],
+                ),
+            ),
             (
                 "two auds",
                 mint(

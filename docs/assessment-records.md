@@ -164,11 +164,11 @@ on) is refused:
 |---|---|
 | `iss` | `OIDC_ISSUER` |
 | `sub` | the account id, a bare UUID |
-| `aud` | one value, equal to `ASSESSMENT_TOKEN_AUDIENCE` (default `arks:assessment-records`) |
+| `aud` | one CBOR text value (an array, even of one element, is refused), equal to `ASSESSMENT_TOKEN_AUDIENCE` (default `arks:assessment-records`) |
 | `iat`, `exp` | `exp - iat` is more than 0 and at most 300 s; checked against the clock with ±60 s skew |
 | `cti` | 16 bytes |
 | `arkavo_record` | bstr, 32 bytes, equal to the record digest |
-| `arkavo_device` | a map of exactly `device_id` (text, the App Attest key id), `app_id_hash` (hex text of the 32-byte App Attest `rpIdHash`) and `app_env` (`production` or `development`) |
+| `arkavo_device` | a map of exactly `device_id` (text, the App Attest key id), `app_id_hash` (exactly 64 lowercase hex characters: the App Attest `rpIdHash`, SHA-256 of `TeamID.BundleID`; uppercase is refused) and `app_env` (`production` or `development`) |
 
 arks requires `app_env` to be `production`. It checks the types of `device_id` and
 `app_id_hash` but does not compare them with anything yet.
