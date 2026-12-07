@@ -12,6 +12,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use nanotdf::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -444,6 +445,9 @@ impl TakedownStore for DynamoTakedownStore {
 #[derive(Default)]
 pub struct TakedownList {
     map: RwLock<Arc<HashMap<String, String>>>,
+    /// Bumped by every [`Self::apply`], under the write lock. A refresh
+    /// replaces the map only if no local change landed during its scan.
+    generation: AtomicU64,
 }
 
 impl TakedownList {
@@ -467,6 +471,29 @@ impl TakedownList {
         *self.map.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
     }
 
+    /// Replace the map with the active items in `items` only if no
+    /// [`Self::apply`] happened since `generation` was read; checked and
+    /// swapped under one write lock. `false` when it raced and nothing
+    /// changed.
+    pub fn replace_if_unchanged(&self, items: &[Takedown], generation: u64) -> bool {
+        let next: HashMap<String, String> = items
+            .iter()
+            .filter(|t| t.is_active())
+            .map(|t| (t.policy_uuid.clone(), t.scope.clone()))
+            .collect();
+        let mut guard = self.map.write().unwrap_or_else(|p| p.into_inner());
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        *guard = Arc::new(next);
+        true
+    }
+
+    /// The local-change generation, read before a scan.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// Apply one item just written by this instance, so it enforces at once
     /// instead of at the next refresh.
     pub fn apply(&self, item: &Takedown) {
@@ -478,6 +505,7 @@ impl TakedownList {
             next.remove(&item.policy_uuid);
         }
         *guard = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The canonical uuid when the policy uuid (in any UUID spelling) is
@@ -501,10 +529,17 @@ pub enum Refreshed {
     Loaded(usize),
     /// Loaded after the stale alarm had fired.
     Recovered(usize),
+    /// The store was read, but a local change landed during the scan and
+    /// again during the one rescan: the current map is kept for the next
+    /// refresh to reconcile. Counts as a successful read for the alarm.
+    Raced(usize),
     /// Failed; the last map is kept. `stale` when the last success is older
     /// than the alarm threshold, and the ERROR alarm was logged.
     Failed { stale: bool },
 }
+
+/// Scans per refresh: the first, and one rescan if a local change raced it.
+const REFRESH_SCANS: usize = 2;
 
 pub struct Refresher {
     pub list: Arc<TakedownList>,
@@ -534,37 +569,63 @@ impl Refresher {
     /// Scan once and swap the map in; on failure keep the last map. `now` is
     /// injected so tests can move the clock.
     pub async fn refresh_once(&mut self, now: Instant) -> Refreshed {
-        match scan_active(self.store.as_ref()).await {
-            Ok(items) => {
-                self.list.replace(&items);
-                self.last_success = now;
-                let n = self.list.active_count();
-                if std::mem::take(&mut self.alarmed) {
-                    info!("takedown list recovered: {n} active");
-                    Refreshed::Recovered(n)
-                } else {
-                    Refreshed::Loaded(n)
+        let mut read = false;
+        let mut replaced = false;
+        let mut failure = None;
+        for _ in 0..REFRESH_SCANS {
+            // A local `apply` during the scan bumps the generation, so a scan
+            // that read the table before it never overwrites it.
+            let generation = self.list.generation();
+            match scan_active(self.store.as_ref()).await {
+                Ok(items) => {
+                    read = true;
+                    if self.list.replace_if_unchanged(&items, generation) {
+                        replaced = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    break;
                 }
             }
-            Err(e) => {
-                let detail = match e {
-                    StoreError::Unavailable(d) => d,
-                    StoreError::StatusChanged => "changed".into(),
-                };
-                let age = now.saturating_duration_since(self.last_success);
-                if age > self.stale_after {
-                    self.alarmed = true;
-                    error!(
-                        "takedown list stale: last loaded {}s ago, keeping {} active: {detail}",
-                        age.as_secs(),
-                        self.list.active_count()
-                    );
-                    Refreshed::Failed { stale: true }
-                } else {
-                    warn!("takedown refresh failed, keeping the last list: {detail}");
-                    Refreshed::Failed { stale: false }
-                }
-            }
+        }
+        if !read {
+            let detail = match failure {
+                Some(StoreError::Unavailable(d)) => d,
+                Some(StoreError::StatusChanged) | None => "changed".into(),
+            };
+            let age = now.saturating_duration_since(self.last_success);
+            return if age > self.stale_after {
+                self.alarmed = true;
+                error!(
+                    "takedown list stale: last loaded {}s ago, keeping {} active: {detail}",
+                    age.as_secs(),
+                    self.list.active_count()
+                );
+                Refreshed::Failed { stale: true }
+            } else {
+                warn!("takedown refresh failed, keeping the last list: {detail}");
+                Refreshed::Failed { stale: false }
+            };
+        }
+        // The store answered, even if the map was kept.
+        self.last_success = now;
+        let n = self.list.active_count();
+        let recovered = std::mem::take(&mut self.alarmed);
+        if recovered {
+            info!("takedown list recovered: {n} active");
+        }
+        if !replaced {
+            warn!(
+                "takedown refresh raced local changes; keeping the current list until the next refresh"
+            );
+            return Refreshed::Raced(n);
+        }
+        if recovered {
+            Refreshed::Recovered(n)
+        } else {
+            Refreshed::Loaded(n)
         }
     }
 
@@ -809,6 +870,158 @@ mod tests {
             r.refresh_once(t0 + Duration::from_secs(391)).await,
             Refreshed::Loaded(0)
         );
+    }
+
+    /// A store whose next `blocking` scans read the table, then wait for
+    /// `release` before answering: a slow scan that read stale data.
+    struct GatedStore {
+        inner: MemoryTakedownStore,
+        blocking: std::sync::Mutex<usize>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl GatedStore {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemoryTakedownStore::default(),
+                blocking: Default::default(),
+                entered: Default::default(),
+                release: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TakedownStore for GatedStore {
+        async fn get(&self, policy_uuid: &str) -> Result<Option<(Takedown, i64)>, StoreError> {
+            self.inner.get(policy_uuid).await
+        }
+
+        async fn put(&self, item: &Takedown, expected: Option<i64>) -> Result<(), StoreError> {
+            self.inner.put(item, expected).await
+        }
+
+        async fn scan(&self, state: Option<State>) -> Result<Vec<Takedown>, StoreError> {
+            let snapshot = self.inner.scan(state).await;
+            let block = {
+                let mut n = self.blocking.lock().unwrap();
+                let block = *n > 0;
+                *n = n.saturating_sub(1);
+                block
+            };
+            if block {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            snapshot
+        }
+    }
+
+    /// Start a refresh in the background; it returns the refresher and outcome.
+    fn refresh_in_background(
+        mut r: Refresher,
+        now: Instant,
+    ) -> tokio::task::JoinHandle<(Refresher, Refreshed)> {
+        tokio::spawn(async move {
+            let out = r.refresh_once(now).await;
+            (r, out)
+        })
+    }
+
+    const OTHER: &str = "11111111-2222-3333-4444-555555555555";
+    const THIRD: &str = "99999999-8888-4777-8666-555555555555";
+
+    /// What a PUT does: write the item, then apply it locally.
+    async fn put_locally(store: &GatedStore, list: &TakedownList, uuid: &str) {
+        list.apply(&take_down(store, uuid, "m", 2, "r", None).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_takedown_applied_during_a_slow_scan_survives_the_refresh() {
+        let store = GatedStore::new();
+        let list = Arc::new(TakedownList::default());
+        let t0 = Instant::now();
+        let r = Refresher::new(list.clone(), store.clone(), Duration::from_secs(300), t0);
+        *store.blocking.lock().unwrap() = 1;
+        let task = refresh_in_background(r, t0);
+        // The scan has read an empty table; the PUT lands now.
+        store.entered.notified().await;
+        put_locally(&store, &list, U).await;
+        store.release.notify_one();
+        let (_, out) = task.await.unwrap();
+        // The raced scan was dropped and the rescan saw the takedown.
+        assert_eq!(out, Refreshed::Loaded(1));
+        assert!(list.taken_down(U).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_lift_applied_during_a_slow_scan_stays_lifted() {
+        let store = GatedStore::new();
+        take_down(store.as_ref(), U, "m", 1, "r", None)
+            .await
+            .unwrap();
+        let list = Arc::new(TakedownList::from_items(
+            &store.inner.scan(None).await.unwrap(),
+        ));
+        assert!(list.taken_down(U).is_some());
+        let t0 = Instant::now();
+        let r = Refresher::new(list.clone(), store.clone(), Duration::from_secs(300), t0);
+        *store.blocking.lock().unwrap() = 1;
+        let task = refresh_in_background(r, t0);
+        // The scan has read the takedown as active; the lift lands now.
+        store.entered.notified().await;
+        match lift(store.as_ref(), U, "m", 2, "appeal").await.unwrap() {
+            LiftOutcome::Lifted(item) => list.apply(&item),
+            other => panic!("{other:?}"),
+        }
+        store.release.notify_one();
+        let (_, out) = task.await.unwrap();
+        assert_eq!(out, Refreshed::Loaded(0));
+        assert!(list.taken_down(U).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_raced_twice_keeps_the_map_and_the_next_one_reconciles() {
+        let store = GatedStore::new();
+        let list = Arc::new(TakedownList::default());
+        let t0 = Instant::now();
+        // The last success is old: a raced refresh still clears the alarm.
+        let r = Refresher::new(list.clone(), store.clone(), Duration::from_secs(300), t0);
+        *store.blocking.lock().unwrap() = 2;
+        let t1 = t0 + Duration::from_secs(1_000);
+        let task = refresh_in_background(r, t1);
+        // A local takedown during the first scan...
+        store.entered.notified().await;
+        put_locally(&store, &list, U).await;
+        store.release.notify_one();
+        // ...and another during the rescan, plus a takedown made by another
+        // instance after the rescan read the table.
+        store.entered.notified().await;
+        put_locally(&store, &list, OTHER).await;
+        take_down(store.as_ref(), THIRD, "m", 3, "r", None)
+            .await
+            .unwrap();
+        store.release.notify_one();
+        let (mut r, out) = task.await.unwrap();
+        assert_eq!(out, Refreshed::Raced(2));
+        // Both local changes are kept; the other instance's is not seen yet.
+        assert!(list.taken_down(U).is_some());
+        assert!(list.taken_down(OTHER).is_some());
+        assert!(list.taken_down(THIRD).is_none());
+        // The raced refresh read the store: no stale alarm 200 s later.
+        *store.inner.fail.lock().unwrap() = true;
+        assert_eq!(
+            r.refresh_once(t1 + Duration::from_secs(200)).await,
+            Refreshed::Failed { stale: false }
+        );
+        *store.inner.fail.lock().unwrap() = false;
+        // The next clean refresh reconciles with the table.
+        assert_eq!(
+            r.refresh_once(t1 + Duration::from_secs(230)).await,
+            Refreshed::Loaded(3)
+        );
+        assert!(list.taken_down(THIRD).is_some());
     }
 
     #[tokio::test]

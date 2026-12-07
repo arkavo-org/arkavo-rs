@@ -297,8 +297,7 @@ characters.
 - `PUT /moderation/v1/takedowns/{policyUuid}` with `{"reason": "…", "reportId": "…"?}`.
   The body accepts no other keys. Returns 200 with the item. The takedown
   applies to this instance at once, and to other instances at their next
-  refresh. A refresh whose scan began before the write can undo it on this
-  instance for one interval. Direct takedowns and lifts publish no NATS
+  refresh. Direct takedowns and lifts publish no NATS
   event.
 - `DELETE /moderation/v1/takedowns/{policyUuid}` with `{"reason": "…"}`.
   Returns 200 with the lifted item. If the item is already lifted it is
@@ -409,6 +408,13 @@ place after each scan. Key release reads the map with no I/O.
   the threshold log a WARN.
 - **Propagation.** A takedown or lift made on one instance applies to that
   instance at once. Other instances pick it up within one refresh interval.
+- **Local changes during a scan.** A refresh never drops a local change. Each
+  local takedown or lift bumps a generation counter, and a refresh replaces
+  the map only if the generation is unchanged since its scan began; the check
+  and the swap happen under one lock. If a change raced the scan, the refresh
+  rescans once. If that rescan races too, the current map is kept until the
+  next refresh. Such a refresh still read the store, so it counts as a success
+  for the stale alarm.
 
 ### Refusal
 
