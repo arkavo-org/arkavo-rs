@@ -380,8 +380,7 @@ impl AssessmentState {
     }
 }
 
-/// Same key: identical bytes are the same registration (200, the stored
-/// receipt); anything else is a conflict.
+/// The policy uuid's records belong to another account.
 fn other_owner() -> Response {
     fail(
         StatusCode::FORBIDDEN,
@@ -390,6 +389,8 @@ fn other_owner() -> Response {
     )
 }
 
+/// Same key: identical bytes are the same registration (200, the stored
+/// receipt); anything else is a conflict.
 fn replay(new: &StoredRecord, existing: &StoredRecord) -> Response {
     if existing.record_digest == new.record_digest {
         receipt(StatusCode::OK, existing)
