@@ -291,6 +291,14 @@ export MODERATION_TAKEDOWN_READER_IDS=catalog-node      # service clients that m
 export TAKEDOWN_REFRESH_SECS=30                        # full-table scan interval (>= 1); a failure keeps the last list
 export TAKEDOWN_STALE_ALARM_SECS=300                   # failed refreshes past this age log ERROR "takedown list stale" (the alarm)
 
+# Assessment-record intake (arkavo-rs#94) — see docs/assessment-records.md
+export ASSESSMENT_INTAKE=on                            # off (default) | on; off -> POST /moderation/v1/assessment-records 503
+export ASSESSMENT_RECORDS_TABLE=prod-assessment-records  # DynamoDB table (pk policyUuid, sk assessmentId), required when on
+export ASSESSMENT_CONFIGS_PATH=/path/to/assessment-configs  # required when on; lines `<configDigest> accepted|retired`, read at startup; missing/malformed stops startup
+export ASSESSMENT_TOKEN_AUDIENCE=arks:assessment-records  # the record token's single aud (default shown); 1-128 printable ASCII, no space/comma; must match identity's (authnz-rs #195)
+export ASSESSMENT_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local
+# The intake also requires OPENTDF_PLATFORM_URL and ARKS_MEDIA_CLIENT_SECRET (publish decision); startup refuses otherwise
+
 # Owner KAS address (arkavo-rs#163) — see docs/owner-kas.md
 export OWNER_KAS=on                                    # off (default) | on; off -> /owner-kas/* 503
 export OWNER_KAS_RELAY_CLIENT_SECRET=...               # required when on: the owner-kas-relay client at identity (not arks-media); reads route owner + push token, deletes unregistered tokens
@@ -373,6 +381,7 @@ Generated files are in `src/bin/schemas/`.
 - `src/modules/fairplay.rs` - FairPlay Streaming integration (optional feature)
 - `src/modules/crypto.rs` - Cryptographic primitives
 - `src/modules/moderation/` - Report intake, moderator queue and actions (DynamoDB + NATS); see `docs/moderation.md`
+- `src/modules/assessment/` - Assessment-record intake: record parsing/canonical check, attestation token (trait), publish decision, DynamoDB store; see `docs/assessment-records.md`
 - `src/modules/owner_kas/` - Owner KAS relay: Rewrap queue (Redis), route owner and push token read from identity, APNs hint; see `docs/owner-kas.md`
 - `vendor/fpssdk/` - Apple FairPlay SDK Rust module (optional)
 - `crates/fairplay-wrapper/` - Safe Rust wrapper for FairPlay SDK (optional)
@@ -405,6 +414,7 @@ The server implements a TDF3-based DRM system for HLS/DASH streaming media. Each
 - `PUT|DELETE /moderation/v1/takedowns/:policyUuid` - Moderator takes a TDF policy uuid down (`{reason, reportId?}`) or lifts it (`{reason}`); lowercase canonical uuid; one item per uuid, `scope` always `all`, never deleted, history appended (`MODERATION_TAKEDOWNS_TABLE` set)
 - `GET /moderation/v1/takedowns?state=active|lifted` - Moderator lists takedowns (full items). A listed takedown reader (service CWT, `MODERATION_TAKEDOWN_READER_IDS`) may list `active` only and gets `{"complete":true,"takedowns":[{policyId, decidedAt, reportId?, payloadHash?, reportReasons?}]}` sorted by `policyId` (each at most once), from a fresh scan (503 rather than a partial list, and 503 over 20,000 items or 4 MiB; lifts are inferred from absence); PUT/DELETE/`lifted` are 403 for it
 - Reports take an optional `policyId` (lowercase uuid; may be the only target); actioning one with `takedown` also takes the uuid down. `fromCreator` (unverified: reporter's `sub` equals `blockedPublicID`) is stored and filterable with `GET /moderation/v1/reports?fromCreator=true`; it triggers nothing
+- `POST /moderation/v1/assessment-records` - Creator registers an on-device assessment record (`ASSESSMENT_INTAKE=on`, else 503; session CWT bearer, body `{record: base64url canonical JSON, token: identity's assessment-record CWT, content type `application/arkavo-assessment+cwt`}`; the account must hold `publish` on `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`, else 403 `not_publisher`); 201 receipt, 200 identical replay, 409 conflict; see `docs/assessment-records.md`. Key release does not check records yet (later PR, `MEDIA_REQUIRE_ASSESSMENT`)
 
 **Owner KAS Endpoints** (`OWNER_KAS=on`, see `docs/owner-kas.md`): a relay, never an access decision
 - `POST /owner-kas/v1/routes/:route_id/kas.AccessService/Rewrap` - Receiver's OpenTDF Rewrap (owner-KAS token + signed request under its `cnf`); 202 + `Location`
