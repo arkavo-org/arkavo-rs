@@ -19,7 +19,9 @@
 #     and records "Reviewed YYYY-MM-DD"; `ignoreUntil` is at most 30 days after
 #     that review. To renew, review the exposure again and replace the entry with
 #     a new reviewed line (new Reviewed date, new ignoreUntil, current reason).
-#     If the advisory gains a rating, rewrite the waiver under that rating's rule.
+#     If the advisory gains a rating, rewrite the waiver under that rating's rule;
+#     the gate checks each Unrated waiver against a scan without waivers and fails
+#     once its advisory is rated.
 #
 # Examples:
 #

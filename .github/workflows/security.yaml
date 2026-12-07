@@ -62,11 +62,28 @@ jobs:
             --output-file=osv-results.json
             --all-packages
 
+      # The same scan with no waivers, so the gate can check that every "Unrated."
+      # waiver still covers an unrated finding. osv-scanner reads osv-scanner.toml
+      # beside the lockfile on its own, so pass an empty config explicitly.
+      - name: Empty waiver config for the unwaived scan
+        run: ': > osv-no-waivers.toml'
+
+      - name: Scan the lockfile without waivers
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --lockfile=Cargo.lock
+            --config=osv-no-waivers.toml
+            --format=json
+            --output-file=osv-unwaived.json
+            --all-packages
+
       - name: Test the gate
         run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
 
       - name: Gate on CRITICAL, HIGH and unrated findings
-        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30
+        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30 --unwaived osv-unwaived.json
 
       - name: Keep the scan results
         if: ${{ !cancelled() }}
@@ -75,6 +92,7 @@ jobs:
           name: osv-scan-results
           path: |
             osv-results.json
+            osv-unwaived.json
             Cargo.lock
           if-no-files-found: ignore
 

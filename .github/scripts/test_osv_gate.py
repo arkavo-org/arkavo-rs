@@ -41,7 +41,7 @@ def days(n):
 
 
 class GateTest(unittest.TestCase):
-    def run_gate(self, data, config=""):
+    def run_gate(self, data, config="", unwaived=None):
         with tempfile.TemporaryDirectory() as d:
             rp, cp = os.path.join(d, "r.json"), os.path.join(d, "osv-scanner.toml")
             with open(rp, "w") as fh:
@@ -49,6 +49,11 @@ class GateTest(unittest.TestCase):
             with open(cp, "w") as fh:
                 fh.write(config)
             argv = ["osv_gate.py", rp, "--config", cp, "--max-waiver-days", "30"]
+            if unwaived is not None:
+                up = os.path.join(d, "unwaived.json")
+                with open(up, "w") as fh:
+                    json.dump(unwaived, fh)
+                argv += ["--unwaived", up]
             out = io.StringIO()
             old = sys.argv
             sys.argv = argv
@@ -139,6 +144,35 @@ class GateTest(unittest.TestCase):
         code, out = self.run_gate(results(), config)
         self.assertEqual(code, 2)
         self.assertIn("waiver expired", out)
+
+    def test_unrated_waiver_still_unrated_passes(self):
+        config = waiver("RUSTSEC-0000-0002", days(10), TODAY, reviewed=TODAY)
+        unwaived = results((["RUSTSEC-0000-0002"], ""))
+        self.assertEqual(self.run_gate(results(), config, unwaived)[0], 0)
+
+    def test_unrated_waiver_that_gained_a_rating_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(10), TODAY, reviewed=TODAY)
+        unwaived = results((["RUSTSEC-0000-0002", "GHSA-zzzz"], "8.2"))
+        code, out = self.run_gate(results(), config, unwaived)
+        self.assertEqual(code, 2)
+        self.assertIn("now rated HIGH", out)
+
+    def test_unrated_waiver_needs_the_unwaived_scan_when_asked(self):
+        config = waiver("RUSTSEC-0000-0002", days(10), TODAY, reviewed=TODAY)
+        with tempfile.TemporaryDirectory() as d:
+            rp, cp = os.path.join(d, "r.json"), os.path.join(d, "c.toml")
+            with open(rp, "w") as fh:
+                json.dump(results(), fh)
+            with open(cp, "w") as fh:
+                fh.write(config)
+            old = sys.argv
+            sys.argv = ["osv_gate.py", rp, "--config", cp, "--max-waiver-days", "30",
+                        "--unwaived", os.path.join(d, "missing.json")]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(osv_gate.main(), 2)
+            finally:
+                sys.argv = old
 
     def test_waiver_without_expiry_fails(self):
         config = '[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nreason = "Detected 2026-12-07. x"\n'

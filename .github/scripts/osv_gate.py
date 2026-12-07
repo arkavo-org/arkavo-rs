@@ -161,14 +161,53 @@ def lint_waivers(config_path, max_days):
     return problems
 
 
+def unrated_waiver_ids(config_path):
+    if not config_path or not os.path.exists(config_path):
+        return []
+    with open(config_path, "rb") as fh:
+        config = tomllib.load(fh)
+    return [e["id"] for e in config.get("IgnoredVulns", []) if str(e.get("reason", "")).startswith("Unrated.")]
+
+
+def check_unrated_waivers(config_path, unwaived_path):
+    """An Unrated waiver must still match an unrated finding in the scan without waivers.
+
+    osv-scanner drops waived findings from the gated results, so only the second scan
+    shows whether an advisory has gained a rating (or a newer alias that carries one).
+    """
+    ids = unrated_waiver_ids(config_path)
+    if not ids:
+        return []
+    if not os.path.exists(unwaived_path) or os.path.getsize(unwaived_path) == 0:
+        return [f"no unwaived scan results at {unwaived_path}; cannot check Unrated waivers"]
+    findings, _ = collect(unwaived_path)
+    problems = []
+    for vid in ids:
+        levels = {f["level"] for f in findings if vid in f["ids"].split(", ")}
+        rated = levels - {"UNKNOWN", "UNMAINTAINED"}
+        if rated:
+            problems.append(
+                f"{vid}: waived as Unrated but now rated {', '.join(sorted(rated))}; "
+                "rewrite the waiver under that rating's rule"
+            )
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("results")
     parser.add_argument("--config", default="osv-scanner.toml")
     parser.add_argument("--max-waiver-days", type=int, default=90)
+    parser.add_argument(
+        "--unwaived",
+        help="osv-scanner results from a scan without waivers; checks that every "
+        "Unrated waiver still covers an unrated finding",
+    )
     args = parser.parse_args()
 
     problems = lint_waivers(args.config, args.max_waiver_days)
+    if args.unwaived and not problems:
+        problems = check_unrated_waivers(args.config, args.unwaived)
     for problem in problems:
         print(f"::error file={args.config}::{problem}")
     if problems:
