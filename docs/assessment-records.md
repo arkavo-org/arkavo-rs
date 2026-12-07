@@ -118,7 +118,8 @@ takes `{record: base64url(canonical), token}`.
 9. The store write. An identical record already stored is a replay (200) and a different
    one under the same key a conflict (409). Otherwise the policy uuid's owner is checked
    (403), then `supersedes` (400 if it names no record of this policy, 403 if the record it
-   names is another account's), then the insert (201 / 503).
+   names is another account's), then the insert, which records or checks the owner in
+   the same transaction (201 / 503).
 
 `keyId` and `policyDigest` are stored as the creator states them. The intake checks
 their form only; they are checked against the key and the package at key release, in a
@@ -197,14 +198,38 @@ DynamoDB table `ASSESSMENT_RECORDS_TABLE`: partition key `policyUuid` (S), sort 
 - `declinedUncertain` (L of S)
 - `state`
 
-Records are inserted with a conditional put and never replaced.
+Records are inserted with a conditional put, in a transaction, and never replaced.
 
 **One account per policy uuid.** A policy uuid's records belong to the account that
-filed the first one. Before inserting, the intake reads the owner of the policy's
-records: a Query on the partition key with `Limit=1`, reading `sub`. A record from any
-other account under that policy uuid gets 403 `forbidden`, "policy belongs to another
-account". The subjects are compared as the bearer check compares them. Since every
-record of a policy has the same owner, the first item the Query returns names it.
+filed the first one. The owner is recorded in an **owner item** beside the records:
+
+- Key: the same partition key `policyUuid`, with sort key `owner#`. Every record's
+  `assessmentId` is a lowercase hyphenated UUID, which never contains `#`, so no record
+  can take this key.
+- Attributes: `sub` only, in the form the first record stated it.
+
+Every insert transaction includes one operation on the owner item:
+
+- For a policy's first record, the owner item is put with
+  `attribute_not_exists(policyUuid)`.
+- For later records, a ConditionCheck requires the owner item's `sub` to equal the
+  stored owner the intake just read.
+
+Before inserting, the intake reads the owner item (GetItem). A record from any other
+account gets 403 `forbidden`, "policy belongs to another account". The subjects are
+compared as the bearer check compares them. If the owner item's condition fails because
+another filing recorded an owner first, the intake reads the owner again. It refuses the
+record with the same 403 unless that owner is the caller; a concurrent filing by the same
+account then goes through. So when two first filings race, exactly one account becomes
+the owner.
+
+Reading a record never returns the owner item: a lookup of the reserved key answers
+"not found", and replays and `supersedes` look records up only by a validated
+`assessmentId`. Nothing lists a policy's records yet. A future listing must skip
+`owner#`.
+
+Existing tables need no backfill: the intake has never been enabled in production, so
+no table holds records without an owner item.
 
 States only move forward: `active` → `superseded` → `retired`. A new record starts
 `active`. When `supersedes` names an `active` record of the same `policyUuid`, that
@@ -225,9 +250,9 @@ aws dynamodb create-table --table-name prod-assessment-records \
   --billing-mode PAY_PER_REQUEST
 ```
 
-The `arks-prod` user needs `dynamodb:GetItem`, `Query`, `PutItem` and `UpdateItem`
-on the table. The superseding write is a `TransactWriteItems`, which IAM authorizes as the
-`PutItem` and `UpdateItem` of its items.
+The `arks-prod` user needs `dynamodb:GetItem`, `PutItem`, `UpdateItem` and
+`ConditionCheckItem` on the table. Every insert is a `TransactWriteItems`, which IAM
+authorizes as the `PutItem`, `UpdateItem` and `ConditionCheckItem` of its items.
 
 ## Configuration
 

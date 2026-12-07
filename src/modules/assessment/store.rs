@@ -1,5 +1,7 @@
 //! Assessment-record storage: one item per record, partition key
-//! `policyUuid`, sort key `assessmentId`. Records are only inserted, never
+//! `policyUuid`, sort key `assessmentId`, plus one owner item per policy
+//! (sort key [`OWNER_SK`], attribute `sub`) written in the same transaction
+//! as the policy's first record. Records are only inserted, never
 //! replaced; a record's `state` only moves forward
 //! (`active` → `superseded` → `retired`).
 
@@ -69,6 +71,19 @@ pub enum Inserted {
     /// The record to supersede was no longer `active` when written; nothing
     /// was written. Read it again.
     PriorChanged,
+    /// The policy's owner item was not as expected (another filing recorded
+    /// an owner first); nothing was written. Read the owner again.
+    OwnerChanged,
+}
+
+/// How an insert treats the policy's owner item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerWrite<'a> {
+    /// The policy has no owner yet: record the new record's `sub` as owner,
+    /// only if no owner item exists.
+    Claim,
+    /// The owner item must still hold this `sub` (its stored form).
+    Expect(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,21 +101,28 @@ pub trait AssessmentStore: Send + Sync {
         assessment_id: &str,
     ) -> Result<Option<StoredRecord>, StoreError>;
 
-    /// The `sub` of a stored record of `policy_uuid`, or `None` when the
-    /// policy has none. A policy's records all belong to one account (the
-    /// intake refuses any other), so any one of them names it.
+    /// The `sub` in the policy's owner item, or `None` when the policy has
+    /// no records yet.
     async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError>;
 
-    /// Stores `record` unless its key exists. With `supersede`, in the same
-    /// write, moves that record of the same policy from `active` to
-    /// `superseded`, and only while its stored `sub` is still `owner`; if
-    /// either condition fails, nothing is written (`PriorChanged`).
+    /// Stores `record` unless its key exists, in one transaction with the
+    /// owner item (`owner`: claim it, or check it still holds the expected
+    /// `sub`; `OwnerChanged` otherwise). With `supersede`, the same
+    /// transaction moves that record of the same policy from `active` to
+    /// `superseded`, only while its stored `sub` is still `owner`
+    /// (`PriorChanged` otherwise). If any condition fails, nothing is written.
     async fn insert(
         &self,
         record: &StoredRecord,
+        owner: OwnerWrite<'_>,
         supersede: Option<Supersede<'_>>,
     ) -> Result<Inserted, StoreError>;
 }
+
+/// The owner item's sort key. Every record's `assessmentId` is a lowercase
+/// hyphenated UUID (`record::parse`), which never contains `#`, so no record
+/// can take this key.
+pub const OWNER_SK: &str = "owner#";
 
 /// The record a new record supersedes, and the `sub` it must still carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +265,9 @@ impl AssessmentStore for DynamoAssessmentStore {
         policy_uuid: &str,
         assessment_id: &str,
     ) -> Result<Option<StoredRecord>, StoreError> {
+        if assessment_id == OWNER_SK {
+            return Ok(None);
+        }
         let out = self
             .client
             .get_item()
@@ -259,56 +284,33 @@ impl AssessmentStore for DynamoAssessmentStore {
     async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError> {
         let out = self
             .client
-            .query()
+            .get_item()
             .table_name(&self.table)
-            .key_condition_expression("#pk = :pk")
-            .expression_attribute_names("#pk", PK)
-            .expression_attribute_names("#sub", "sub")
-            .expression_attribute_values(":pk", s(policy_uuid))
-            .projection_expression("#sub")
-            .limit(1)
+            .key(PK, s(policy_uuid))
+            .key(SK, s(OWNER_SK))
             .consistent_read(true)
             .send()
             .await
             .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
-        match out.items().first() {
+        match out.item() {
             None => Ok(None),
             Some(item) => item
                 .get("sub")
                 .and_then(|v| v.as_s().ok())
                 .cloned()
                 .map(Some)
-                .ok_or_else(|| StoreError::Unavailable("item has no valid sub".into())),
+                .ok_or_else(|| StoreError::Unavailable("owner item has no sub".into())),
         }
     }
 
     async fn insert(
         &self,
         r: &StoredRecord,
+        owner: OwnerWrite<'_>,
         supersede: Option<Supersede<'_>>,
     ) -> Result<Inserted, StoreError> {
-        use aws_sdk_dynamodb::types::{Put, TransactWriteItem, Update};
-        let Some(prior) = supersede else {
-            let put = self
-                .client
-                .put_item()
-                .table_name(&self.table)
-                .set_item(Some(item(r)?))
-                .condition_expression("attribute_not_exists(#pk)")
-                .expression_attribute_names("#pk", PK)
-                .send()
-                .await;
-            return match put {
-                Ok(_) => Ok(Inserted::Created),
-                Err(e)
-                    if e.as_service_error()
-                        .is_some_and(|s| s.is_conditional_check_failed_exception()) =>
-                {
-                    self.existing(r).await
-                }
-                Err(e) => Err(unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e))),
-            };
-        };
+        use aws_sdk_dynamodb::types::{ConditionCheck, Put, TransactWriteItem, Update};
+        // 0: the record; 1: the owner item; 2: the superseded record.
         let put = Put::builder()
             .table_name(&self.table)
             .set_item(Some(item(r)?))
@@ -316,28 +318,57 @@ impl AssessmentStore for DynamoAssessmentStore {
             .expression_attribute_names("#pk", PK)
             .build()
             .map_err(unavailable)?;
-        let update = Update::builder()
-            .table_name(&self.table)
-            .key(PK, s(&r.policy_uuid))
-            .key(SK, s(prior.assessment_id))
-            .update_expression("SET #s = :next")
-            .condition_expression("#s = :active AND #sub = :sub")
-            .expression_attribute_names("#s", "state")
-            .expression_attribute_names("#sub", "sub")
-            .expression_attribute_values(":next", s(State::Superseded.as_str()))
-            .expression_attribute_values(":active", s(State::Active.as_str()))
-            .expression_attribute_values(":sub", s(prior.owner))
-            .build()
-            .map_err(unavailable)?;
-        let out = self
+        let owner_op = match owner {
+            OwnerWrite::Claim => TransactWriteItem::builder()
+                .put(
+                    Put::builder()
+                        .table_name(&self.table)
+                        .item(PK, s(&r.policy_uuid))
+                        .item(SK, s(OWNER_SK))
+                        .item("sub", s(&r.sub))
+                        .condition_expression("attribute_not_exists(#pk)")
+                        .expression_attribute_names("#pk", PK)
+                        .build()
+                        .map_err(unavailable)?,
+                )
+                .build(),
+            OwnerWrite::Expect(sub) => TransactWriteItem::builder()
+                .condition_check(
+                    ConditionCheck::builder()
+                        .table_name(&self.table)
+                        .key(PK, s(&r.policy_uuid))
+                        .key(SK, s(OWNER_SK))
+                        .condition_expression("#sub = :sub")
+                        .expression_attribute_names("#sub", "sub")
+                        .expression_attribute_values(":sub", s(sub))
+                        .build()
+                        .map_err(unavailable)?,
+                )
+                .build(),
+        };
+        let mut tx = self
             .client
             .transact_write_items()
             .client_request_token(uuid::Uuid::new_v4().to_string())
             .transact_items(TransactWriteItem::builder().put(put).build())
-            .transact_items(TransactWriteItem::builder().update(update).build())
-            .send()
-            .await;
-        match out {
+            .transact_items(owner_op);
+        if let Some(prior) = supersede {
+            let update = Update::builder()
+                .table_name(&self.table)
+                .key(PK, s(&r.policy_uuid))
+                .key(SK, s(prior.assessment_id))
+                .update_expression("SET #s = :next")
+                .condition_expression("#s = :active AND #sub = :sub")
+                .expression_attribute_names("#s", "state")
+                .expression_attribute_names("#sub", "sub")
+                .expression_attribute_values(":next", s(State::Superseded.as_str()))
+                .expression_attribute_values(":active", s(State::Active.as_str()))
+                .expression_attribute_values(":sub", s(prior.owner))
+                .build()
+                .map_err(unavailable)?;
+            tx = tx.transact_items(TransactWriteItem::builder().update(update).build());
+        }
+        match tx.send().await {
             Ok(_) => Ok(Inserted::Created),
             Err(e) => {
                 let reasons = e
@@ -350,9 +381,10 @@ impl AssessmentStore for DynamoAssessmentStore {
                     });
                 match reasons {
                     Some(r0) if condition_failed(&r0, 0) => self.existing(r).await,
-                    Some(r1) if condition_failed(&r1, 1) || conflicted(&r1) => {
-                        Ok(Inserted::PriorChanged)
-                    }
+                    Some(r1) if condition_failed(&r1, 1) => Ok(Inserted::OwnerChanged),
+                    Some(r2) if condition_failed(&r2, 2) => Ok(Inserted::PriorChanged),
+                    // Another transaction held one of the items: read again.
+                    Some(rc) if conflicted(&rc) => Ok(Inserted::PriorChanged),
                     _ => Err(unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e))),
                 }
             }
@@ -369,6 +401,9 @@ pub mod memory {
     #[derive(Default)]
     pub struct MemoryAssessmentStore {
         pub records: Mutex<HashMap<(String, String), StoredRecord>>,
+        /// Owner items: policy uuid -> `sub`. Kept apart from records, as
+        /// DynamoDB keeps them under a sort key no record can take.
+        pub owners: Mutex<HashMap<String, String>>,
         pub fail: Mutex<bool>,
     }
 
@@ -400,27 +435,31 @@ pub mod memory {
 
         async fn owner_of(&self, policy_uuid: &str) -> Result<Option<String>, StoreError> {
             self.check()?;
-            // DynamoDB's Query returns the lowest sort key first.
-            Ok(self
-                .records
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|((p, _), _)| p == policy_uuid)
-                .min_by(|a, b| a.0.1.cmp(&b.0.1))
-                .map(|(_, r)| r.sub.clone()))
+            Ok(self.owners.lock().unwrap().get(policy_uuid).cloned())
         }
 
         async fn insert(
             &self,
             r: &StoredRecord,
+            owner: OwnerWrite<'_>,
             supersede: Option<Supersede<'_>>,
         ) -> Result<Inserted, StoreError> {
             self.check()?;
+            // One lock over both maps: the transaction is all or nothing.
             let mut records = self.records.lock().unwrap();
+            let mut owners = self.owners.lock().unwrap();
             let key = (r.policy_uuid.clone(), r.assessment_id.clone());
             if let Some(existing) = records.get(&key) {
                 return Ok(Inserted::Existing(Box::new(existing.clone())));
+            }
+            let owner_ok = match owner {
+                OwnerWrite::Claim => !owners.contains_key(&r.policy_uuid),
+                OwnerWrite::Expect(sub) => {
+                    owners.get(&r.policy_uuid).map(String::as_str) == Some(sub)
+                }
+            };
+            if !owner_ok {
+                return Ok(Inserted::OwnerChanged);
             }
             if let Some(prior) = supersede {
                 let prior_key = (r.policy_uuid.clone(), prior.assessment_id.to_string());
@@ -430,6 +469,9 @@ pub mod memory {
                     }
                     _ => return Ok(Inserted::PriorChanged),
                 }
+            }
+            if owner == OwnerWrite::Claim {
+                owners.insert(r.policy_uuid.clone(), r.sub.clone());
             }
             records.insert(key, r.clone());
             Ok(Inserted::Created)
@@ -502,27 +544,53 @@ mod tests {
         assert_eq!(record(&i).unwrap(), plain);
     }
 
-    #[tokio::test]
-    async fn memory_store_inserts_once_and_supersedes_atomically() {
-        let store = MemoryAssessmentStore::default();
+    /// The store contract, run against the memory store here and against
+    /// DynamoDB Local in `dynamodb_local`.
+    pub async fn store_contract(store: &dyn AssessmentStore) {
+        use OwnerWrite::{Claim, Expect};
         let first = stored("p", "a", None);
-        assert_eq!(store.insert(&first, None).await, Ok(Inserted::Created));
-        assert!(matches!(
-            store.insert(&stored("p", "a", None), None).await,
-            Ok(Inserted::Existing(_))
-        ));
+        assert_eq!(store.owner_of("p").await, Ok(None));
+        assert_eq!(
+            store.insert(&first, Claim, None).await,
+            Ok(Inserted::Created)
+        );
+        assert_eq!(store.get("p", "a").await, Ok(Some(first.clone())));
+        // A replay finds the record, whichever owner write it carries.
+        for owner in [Claim, Expect("s")] {
+            assert!(matches!(
+                store.insert(&first, owner, None).await,
+                Ok(Inserted::Existing(_))
+            ));
+        }
         assert_eq!(store.owner_of("p").await, Ok(Some("s".into())));
         assert_eq!(store.owner_of("q").await, Ok(None));
+        // The owner item is never read as a record.
+        assert_eq!(store.get("p", OWNER_SK).await, Ok(None));
+
+        // A second claim, or an unexpected owner, writes nothing.
+        let mut theirs = stored("p", "x", None);
+        theirs.sub = "other".into();
+        assert_eq!(
+            store.insert(&theirs, Claim, None).await,
+            Ok(Inserted::OwnerChanged)
+        );
+        assert_eq!(
+            store.insert(&theirs, Expect("other"), None).await,
+            Ok(Inserted::OwnerChanged)
+        );
+        assert_eq!(store.get("p", "x").await, Ok(None));
+        assert_eq!(store.owner_of("p").await, Ok(Some("s".into())));
+
         // Superseding a missing record writes nothing.
         let next = stored("p", "b", Some("a"));
         assert_eq!(
-            store.insert(&next, prior("zzz", "s")).await,
+            store.insert(&next, Expect("s"), prior("zzz", "s")).await,
             Ok(Inserted::PriorChanged)
         );
         assert_eq!(store.get("p", "b").await, Ok(None));
         // Nor does one whose stored sub is not the expected owner.
         assert_eq!(
-            store.insert(&next, prior("a", "other")).await,
+            store.insert(&next, Expect("s"), prior("a", "other")).await,
             Ok(Inserted::PriorChanged)
         );
         assert_eq!(store.get("p", "b").await, Ok(None));
@@ -531,7 +599,7 @@ mod tests {
             State::Active
         );
         assert_eq!(
-            store.insert(&next, prior("a", "s")).await,
+            store.insert(&next, Expect("s"), prior("a", "s")).await,
             Ok(Inserted::Created)
         );
         assert_eq!(
@@ -541,18 +609,78 @@ mod tests {
         // A superseded record is not superseded again.
         assert_eq!(
             store
-                .insert(&stored("p", "c", Some("a")), prior("a", "s"))
+                .insert(&stored("p", "c", Some("a")), Expect("s"), prior("a", "s"))
                 .await,
             Ok(Inserted::PriorChanged)
         );
         // Another policy's record of the same id is a different record.
         assert_eq!(store.get("q", "a").await, Ok(None));
+
+        // Two accounts filing the first record of one policy at once, each
+        // the way the intake does (read the owner, claim or check it, read
+        // again when the write reports a change): exactly one wins.
+        let mut one = stored("r", "1", None);
+        one.sub = "one".into();
+        let mut two = stored("r", "2", None);
+        two.sub = "two".into();
+        let (x, y) = tokio::join!(file(store, &one), file(store, &two));
+        let mut outcomes = [x, y];
+        outcomes.sort();
+        assert_eq!(outcomes, [Filed::Won, Filed::Refused]);
+        let winner = store.owner_of("r").await.unwrap().unwrap();
+        let present = [
+            store.get("r", "1").await.unwrap().map(|r| r.sub),
+            store.get("r", "2").await.unwrap().map(|r| r.sub),
+        ];
+        assert_eq!(present.iter().flatten().collect::<Vec<_>>(), vec![&winner]);
+        // The same account's concurrent filings both land.
+        let (t1, t2) = (stored("t", "1", None), stored("t", "2", None));
+        let (x, y) = tokio::join!(file(store, &t1), file(store, &t2));
+        assert_eq!((x, y), (Filed::Won, Filed::Won));
+    }
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Filed {
+        Won,
+        Refused,
+    }
+
+    /// The intake's owner handling, without the HTTP around it.
+    async fn file(store: &dyn AssessmentStore, r: &StoredRecord) -> Filed {
+        for _ in 0..10 {
+            let owner = store.owner_of(&r.policy_uuid).await.unwrap();
+            let write = match &owner {
+                Some(o) if *o != r.sub => return Filed::Refused,
+                Some(o) => OwnerWrite::Expect(o),
+                None => OwnerWrite::Claim,
+            };
+            match store.insert(r, write, None).await.unwrap() {
+                Inserted::Created => return Filed::Won,
+                Inserted::OwnerChanged | Inserted::PriorChanged => continue,
+                Inserted::Existing(_) => panic!("unexpected existing record"),
+            }
+        }
+        panic!("owner kept changing")
+    }
+
+    #[tokio::test]
+    async fn memory_store_meets_the_store_contract() {
+        let store = MemoryAssessmentStore::default();
+        store_contract(&store).await;
+        // Owner items are kept apart from records.
+        assert!(
+            store
+                .records
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|(_, id)| id != OWNER_SK)
+        );
     }
 }
 
 #[cfg(test)]
 mod dynamodb_local {
-    use super::tests::prior;
     use super::*;
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
@@ -596,44 +724,28 @@ mod dynamodb_local {
             .await
             .unwrap();
         let store = DynamoAssessmentStore::new(client.clone(), table.clone());
-        let mut first = super::tests::stored("p", "a", None);
-        first.categories = serde_json::json!([{"basis": "machine", "name": "nudity"}]);
-        assert_eq!(store.insert(&first, None).await, Ok(Inserted::Created));
-        assert_eq!(store.get("p", "a").await.unwrap(), Some(first.clone()));
-        assert!(matches!(
-            store.insert(&first, None).await,
-            Ok(Inserted::Existing(_))
-        ));
-        assert_eq!(store.owner_of("p").await, Ok(Some("s".into())));
-        assert_eq!(store.owner_of("q").await, Ok(None));
-        let next = super::tests::stored("p", "b", Some("a"));
+        super::tests::store_contract(&store).await;
+        // A record with categories round-trips.
+        let mut rich = super::tests::stored("s", "a", None);
+        rich.categories = serde_json::json!([{"basis": "machine", "name": "nudity"}]);
         assert_eq!(
-            store.insert(&next, prior("missing", "s")).await,
-            Ok(Inserted::PriorChanged)
-        );
-        assert_eq!(store.get("p", "b").await.unwrap(), None);
-        // The Update's sub condition refuses another owner; nothing is written.
-        assert_eq!(
-            store.insert(&next, prior("a", "other")).await,
-            Ok(Inserted::PriorChanged)
-        );
-        assert_eq!(store.get("p", "b").await.unwrap(), None);
-        assert_eq!(
-            store.get("p", "a").await.unwrap().unwrap().state,
-            State::Active
-        );
-        assert_eq!(
-            store.insert(&next, prior("a", "s")).await,
+            store.insert(&rich, OwnerWrite::Claim, None).await,
             Ok(Inserted::Created)
         );
-        assert_eq!(
-            store.get("p", "a").await.unwrap().unwrap().state,
-            State::Superseded
-        );
-        assert!(matches!(
-            store.insert(&next, prior("a", "s")).await,
-            Ok(Inserted::Existing(_))
-        ));
+        assert_eq!(store.get("s", "a").await.unwrap(), Some(rich));
+        // The owner item sits beside the records under its reserved key,
+        // holding only the keys and `sub`.
+        let owner = client
+            .get_item()
+            .table_name(&table)
+            .key(PK, s("p"))
+            .key(SK, s(OWNER_SK))
+            .send()
+            .await
+            .unwrap();
+        let owner = owner.item().unwrap();
+        assert_eq!(owner.len(), 3);
+        assert_eq!(owner.get("sub").and_then(|v| v.as_s().ok()).unwrap(), "s");
         client
             .delete_table()
             .table_name(&table)

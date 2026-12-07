@@ -8,7 +8,8 @@ use super::ConfigAllowlist;
 use super::attestation::{AttestError, RecordAttestation};
 use super::record::{self, Record, RecordError};
 use super::store::{
-    AssessmentStore, Inserted, State as RecordState, StoreError, StoredRecord, Supersede,
+    AssessmentStore, Inserted, OwnerWrite, State as RecordState, StoreError, StoredRecord,
+    Supersede,
 };
 use crate::modules::authzen::cwt_subject::subject_id_bind;
 use crate::modules::license::LicenseError;
@@ -37,7 +38,7 @@ pub const CREATOR_GATE_FQN: &str = "https://patreon.arkavo.com/attr/arkavo-creat
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// How far ahead of the server clock a record's `createdAt` may be.
 const MAX_CLOCK_AHEAD_SECS: i64 = 300;
-/// Re-reads of a record to supersede that changed state under us.
+/// Re-reads after the owner item or a record to supersede changed under us.
 const SUPERSEDE_ATTEMPTS: usize = 3;
 
 /// The platform's answer to "may this account publish under this audience".
@@ -315,12 +316,18 @@ impl AssessmentState {
                 Err(e) => return store_fail(e),
             }
             // A policy uuid's records belong to the account that filed the
-            // first one.
-            match self.store.owner_of(&stored.policy_uuid).await {
+            // first one, recorded in the owner item by that filing's
+            // transaction. Every insert claims or checks it in its own
+            // transaction, so a concurrent first filing cannot slip past.
+            let owner = match self.store.owner_of(&stored.policy_uuid).await {
                 Ok(Some(owner)) if !same_account(&owner, &stored.sub) => return other_owner(),
-                Ok(_) => {}
+                Ok(owner) => owner,
                 Err(e) => return store_fail(e),
-            }
+            };
+            let owner_write = match &owner {
+                None => OwnerWrite::Claim,
+                Some(stored_form) => OwnerWrite::Expect(stored_form),
+            };
             let prior = match &stored.supersedes {
                 None => None,
                 Some(id) => match self.store.get(&stored.policy_uuid, id).await {
@@ -348,7 +355,7 @@ impl AssessmentState {
                     assessment_id: &p.assessment_id,
                     owner: &p.sub,
                 });
-            match self.store.insert(&stored, supersede).await {
+            match self.store.insert(&stored, owner_write, supersede).await {
                 Ok(Inserted::Created) => {
                     info!(
                         "assessment intake: record accepted{}",
@@ -361,12 +368,14 @@ impl AssessmentState {
                     return receipt(StatusCode::CREATED, &stored);
                 }
                 Ok(Inserted::Existing(existing)) => return replay(&stored, &existing),
-                Ok(Inserted::PriorChanged) => continue,
+                // Another filing recorded the owner first: read it again, and
+                // refuse unless it is the caller.
+                Ok(Inserted::PriorChanged | Inserted::OwnerChanged) => continue,
                 Err(e) => return store_fail(e),
             }
         }
         store_fail(StoreError::Unavailable(
-            "superseded record kept changing".into(),
+            "owner or superseded record kept changing".into(),
         ))
     }
 }
@@ -455,6 +464,7 @@ mod tests {
         async fn insert(
             &self,
             r: &StoredRecord,
+            owner: OwnerWrite<'_>,
             supersede: Option<Supersede<'_>>,
         ) -> Result<Inserted, StoreError> {
             {
@@ -464,7 +474,7 @@ mod tests {
                     return Ok(Inserted::PriorChanged);
                 }
             }
-            self.inner.insert(r, supersede).await
+            self.inner.insert(r, owner, supersede).await
         }
     }
 
@@ -1099,6 +1109,109 @@ mod tests {
         });
         assert_eq!(register(&h, &rec).await.0, StatusCode::CREATED);
         assert_eq!(state_of(&h, mine), Some(RecordState::Superseded));
+    }
+
+    /// Holds the first two `owner_of` reads at a barrier, so two filings both
+    /// see "no owner" before either writes.
+    struct Gate {
+        inner: Arc<dyn AssessmentStore>,
+        barrier: tokio::sync::Barrier,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AssessmentStore for Gate {
+        async fn get(&self, p: &str, a: &str) -> Result<Option<StoredRecord>, StoreError> {
+            self.inner.get(p, a).await
+        }
+        async fn owner_of(&self, p: &str) -> Result<Option<String>, StoreError> {
+            let owner = self.inner.owner_of(p).await;
+            if self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                self.barrier.wait().await;
+            }
+            owner
+        }
+        async fn insert(
+            &self,
+            r: &StoredRecord,
+            owner: OwnerWrite<'_>,
+            supersede: Option<Supersede<'_>>,
+        ) -> Result<Inserted, StoreError> {
+            self.inner.insert(r, owner, supersede).await
+        }
+    }
+
+    fn gated() -> Harness {
+        harness_with(
+            |a| a,
+            |m| {
+                Arc::new(Gate {
+                    inner: m,
+                    barrier: tokio::sync::Barrier::new(2),
+                    reads: std::sync::atomic::AtomicUsize::new(0),
+                })
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn two_accounts_racing_the_first_filing_one_wins() {
+        let h = gated();
+        let mine = canonical(&record_value());
+        let theirs = with(|m| {
+            m.insert("sub".into(), json!(OTHER));
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+        });
+        let ((a, _), (b, vb)) = tokio::join!(register(&h, &mine), register_as(&h, OTHER, &theirs));
+        let mut statuses = [a, b];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::CREATED, StatusCode::FORBIDDEN],
+            "{vb}"
+        );
+        let records = h.store.records.lock().unwrap().clone();
+        assert_eq!(records.len(), 1);
+        let owner = h.store.owners.lock().unwrap().get(POLICY_UUID).cloned();
+        assert_eq!(owner.as_ref(), records.values().next().map(|r| &r.sub));
+    }
+
+    #[tokio::test]
+    async fn one_accounts_concurrent_filings_both_succeed() {
+        let h = gated();
+        let first = canonical(&record_value());
+        let second = with(|m| {
+            m.insert(
+                "assessmentId".into(),
+                json!("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+            );
+        });
+        let ((a, va), (b, vb)) = tokio::join!(register(&h, &first), register(&h, &second));
+        assert_eq!(
+            (a, b),
+            (StatusCode::CREATED, StatusCode::CREATED),
+            "{va} {vb}"
+        );
+        assert_eq!(h.store.records.lock().unwrap().len(), 2);
+        assert_eq!(
+            h.store
+                .owners
+                .lock()
+                .unwrap()
+                .get(POLICY_UUID)
+                .map(String::as_str),
+            Some(SUB)
+        );
+        // The owner item is never answered as a record, nor replayed.
+        assert_eq!(
+            h.store
+                .get(POLICY_UUID, crate::modules::assessment::store::OWNER_SK)
+                .await,
+            Ok(None)
+        );
     }
 
     #[tokio::test]
