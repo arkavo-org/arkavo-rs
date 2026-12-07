@@ -228,8 +228,6 @@ impl AssessmentState {
         };
         let token_refusal = if !same_account(&attested.sub, &rec.sub) {
             Some("token is for another account")
-        } else if attested.key_id != rec.key_id {
-            Some("token is for another key")
         } else if attested.app_env != "production" {
             Some("token is not from a production app")
         } else {
@@ -355,10 +353,10 @@ fn replay(new: &StoredRecord, existing: &StoredRecord) -> Response {
 mod tests {
     use super::*;
     use crate::modules::assessment::attestation::test_support::{
-        ISS, KID, NOW, mint_typed, record_claims,
+        AUD, ISS, KID, NOW, device_map, mint_typed, record_claims,
     };
     use crate::modules::assessment::attestation::{
-        Attested, IdentityRecordToken, RECORD_TOKEN_TYP,
+        Attested, IdentityRecordToken, RECORD_TOKEN_CONTENT_TYPE,
     };
     use crate::modules::assessment::record::test_support::*;
     use crate::modules::assessment::store::memory::MemoryAssessmentStore;
@@ -463,7 +461,7 @@ mod tests {
         let identity: Arc<dyn RecordAttestation> = Arc::new(IdentityRecordToken {
             keys: keys(),
             issuer: ISS.into(),
-            audience: "arks".into(),
+            audience: AUD.into(),
         });
         let st = Arc::new(AssessmentState {
             people: PersonTokenVerifier::new(keys(), ISS.into(), PLATFORM.into()),
@@ -498,11 +496,19 @@ mod tests {
         )
     }
 
+    fn record_token_for(h: &Harness, digest: [u8; 32]) -> String {
+        mint_typed(
+            &h.sk,
+            Some(RECORD_TOKEN_CONTENT_TYPE),
+            record_claims(SUB, &digest, vec![]),
+        )
+    }
+
     fn record_token(h: &Harness, bytes: &[u8], extra: Vec<(Cbor, Cbor)>) -> String {
         mint_typed(
             &h.sk,
-            Some(RECORD_TOKEN_TYP),
-            record_claims(SUB, KEY_ID, &record::record_digest(bytes), extra),
+            Some(RECORD_TOKEN_CONTENT_TYPE),
+            record_claims(SUB, &record::record_digest(bytes), extra),
         )
     }
 
@@ -817,29 +823,30 @@ mod tests {
                 &rec,
                 vec![(
                     Cbor::Integer(2.into()),
-                    Cbor::Text("arkavo:someone-else".into()),
+                    Cbor::Text("11111111-2222-4333-8444-555555555555".into()),
                 )],
             ),
-            // another App Attest key
-            record_token(
-                &h,
-                &rec,
-                vec![(Cbor::Text("key_id".into()), Cbor::Text("other-key".into()))],
-            ),
+            // a domain-prefixed digest (the old contract)
+            record_token_for(&h, {
+                let mut input = b"arkavo.assessment-record.v1".to_vec();
+                input.push(0);
+                input.extend_from_slice(&rec);
+                Sha256::digest(&input).into()
+            }),
             // a development build
             record_token(
                 &h,
                 &rec,
                 vec![(
-                    Cbor::Text("app_env".into()),
-                    Cbor::Text("development".into()),
+                    Cbor::Text("arkavo_device".into()),
+                    device_map("development"),
                 )],
             ),
             // untyped: a session token's shape
             mint_typed(
                 &h.sk,
                 None,
-                record_claims(SUB, KEY_ID, &record::record_digest(&rec), vec![]),
+                record_claims(SUB, &record::record_digest(&rec), vec![]),
             ),
             // the bearer itself
             session.clone(),

@@ -100,7 +100,13 @@ pub struct Settings {
     pub client_secret: String,
 }
 
-pub const DEFAULT_TOKEN_AUDIENCE: &str = "arks";
+pub const DEFAULT_TOKEN_AUDIENCE: &str = "arks:assessment-records";
+
+/// An audience identity can mint and compare: 1 to 128 printable ASCII
+/// characters, no space or comma (identity's `ASSESSMENT_TOKEN_AUDIENCE`).
+fn valid_audience(aud: &str) -> bool {
+    (1..=128).contains(&aud.len()) && aud.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+}
 
 /// `Ok(None)` when the intake is off (the default). `read` reads the
 /// configuration file.
@@ -128,6 +134,14 @@ pub fn settings_from(
         .ok_or("ASSESSMENT_INTAKE=on requires OPENTDF_PLATFORM_URL (publish decision)")?;
     let client_secret = get("ARKS_MEDIA_CLIENT_SECRET")
         .ok_or("ASSESSMENT_INTAKE=on requires ARKS_MEDIA_CLIENT_SECRET (publish decision)")?;
+    let token_audience =
+        get("ASSESSMENT_TOKEN_AUDIENCE").unwrap_or_else(|| DEFAULT_TOKEN_AUDIENCE.into());
+    if !valid_audience(&token_audience) {
+        return Err(format!(
+            "ASSESSMENT_TOKEN_AUDIENCE must be 1 to 128 printable ASCII characters \
+             with no space or comma, got {token_audience:?}"
+        ));
+    }
     let issuer = get("OIDC_ISSUER").unwrap_or_else(|| "https://identity.arkavo.net".into());
     let issuer_base = issuer.trim_end_matches('/').to_string();
     Ok(Some(Settings {
@@ -136,8 +150,7 @@ pub fn settings_from(
         cose_keys_url: format!("{issuer_base}/.well-known/cose-keys"),
         token_url: format!("{issuer_base}/oauth/token"),
         issuer,
-        token_audience: get("ASSESSMENT_TOKEN_AUDIENCE")
-            .unwrap_or_else(|| DEFAULT_TOKEN_AUDIENCE.into()),
+        token_audience,
         dynamodb_endpoint: get("ASSESSMENT_DYNAMODB_ENDPOINT"),
         platform_url,
         client_id: get("ARKS_MEDIA_CLIENT_ID").unwrap_or_else(|| "arks-media".into()),
@@ -211,7 +224,7 @@ mod tests {
         }
         let s = settings(&full, Ok(&file)).unwrap().unwrap();
         assert_eq!(s.table, "prod-assessment-records");
-        assert_eq!(s.token_audience, "arks");
+        assert_eq!(s.token_audience, "arks:assessment-records");
         assert_eq!(s.client_id, "arks-media");
         assert_eq!(s.issuer, "https://identity.arkavo.net");
         assert_eq!(
@@ -249,6 +262,27 @@ mod tests {
         assert!(list.accepts(CONFIG_DIGEST));
         assert!(!list.accepts(POLICY_DIGEST));
         assert!(!list.accepts("t5YG-zr-pb0WCe1AtiIULxyYElq8_omnamYbDo40ORB"));
+    }
+
+    #[test]
+    fn the_token_audience_is_checked() {
+        let file = format!("{CONFIG_DIGEST} accepted\n");
+        let long = "a".repeat(129);
+        for bad in [
+            "arks records",
+            "arks,other",
+            "arks\u{e9}",
+            "a\tb",
+            long.as_str(),
+        ] {
+            let mut p = on();
+            p.push(("ASSESSMENT_TOKEN_AUDIENCE", bad));
+            assert!(settings(&p, Ok(&file)).is_err(), "{bad:?}");
+        }
+        let max = "a".repeat(128);
+        let mut p = on();
+        p.push(("ASSESSMENT_TOKEN_AUDIENCE", max.as_str()));
+        assert!(settings(&p, Ok(&file)).is_ok());
     }
 
     #[test]

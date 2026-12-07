@@ -15,8 +15,6 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 pub const SCHEMA: &str = "arkavo.creator.assessment-record/1";
-/// Domain separation for the record digest the attestation token carries.
-pub const DIGEST_DOMAIN: &str = "arkavo.assessment-record.v1";
 
 /// The record's keys, exactly; no more, no fewer.
 pub const KEYS: [&str; 13] = [
@@ -91,15 +89,11 @@ impl Record {
     }
 }
 
-/// SHA-256 of the UTF-8 domain, a 0x00 byte, then the canonical bytes: the
-/// value the attestation token's `record_digest` must equal (Creator's
-/// `clientDataHash`).
+/// Plain SHA-256 of the canonical bytes, no domain prefix: the value the
+/// token's `arkavo_record` must equal (identity's `recordDigest`; identity
+/// domain-separates its own App Attest `clientDataHash` over it).
 pub fn record_digest(canonical: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(DIGEST_DOMAIN.as_bytes());
-    h.update([0u8]);
-    h.update(canonical);
-    h.finalize().into()
+    Sha256::digest(canonical).into()
 }
 
 /// Parses and checks a record's canonical bytes. Order: JSON object with no
@@ -438,15 +432,10 @@ mod tests {
     }
 
     #[test]
-    fn digest_is_domain_separated() {
+    fn digest_is_plain_sha256_of_the_canonical_bytes() {
         let b = canonical(&record_value());
-        let mut input = b"arkavo.assessment-record.v1".to_vec();
-        input.push(0);
-        input.extend_from_slice(&b);
-        let want: [u8; 32] = Sha256::digest(&input).into();
+        let want: [u8; 32] = Sha256::digest(&b).into();
         assert_eq!(record_digest(&b), want);
-        let plain: [u8; 32] = Sha256::digest(&b).into();
-        assert_ne!(record_digest(&b), plain);
     }
 
     #[test]

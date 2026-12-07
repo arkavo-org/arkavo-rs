@@ -290,7 +290,7 @@ export MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: D
 export ASSESSMENT_INTAKE=on                            # off (default) | on; off -> POST /moderation/v1/assessment-records 503
 export ASSESSMENT_RECORDS_TABLE=prod-assessment-records  # DynamoDB table (pk policyUuid, sk assessmentId), required when on
 export ASSESSMENT_CONFIGS_PATH=/path/to/assessment-configs  # required when on; lines `<configDigest> accepted|retired`, read at startup; missing/malformed stops startup
-export ASSESSMENT_TOKEN_AUDIENCE=arks                  # required in the record attestation token's aud (default shown)
+export ASSESSMENT_TOKEN_AUDIENCE=arks:assessment-records  # the record token's single aud (default shown); 1-128 printable ASCII, no space/comma; must match identity's (authnz-rs #195)
 export ASSESSMENT_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local
 # The intake also requires OPENTDF_PLATFORM_URL and ARKS_MEDIA_CLIENT_SECRET (publish decision); startup refuses otherwise
 
@@ -406,7 +406,7 @@ The server implements a TDF3-based DRM system for HLS/DASH streaming media. Each
 - `GET /moderation/v1/reports` / `GET|PATCH /moderation/v1/reports/:id` - Moderator queue and response (session CWT with `moderator` in `arkavo_roles`, granted at identity; `MODERATION_MODERATORS` was removed and stops startup if set)
 - `GET /moderation/v1/suspensions/:subject` - Platform reads an account's publishing suspension (service CWT; 200 `suspended` true/false, never 404; 503 when the intake is off)
 - `DELETE /moderation/v1/suspensions/:subject` - Moderator lifts a suspension (`{"reason"}` required; recorded, never deleted; never their own account)
-- `POST /moderation/v1/assessment-records` - Creator registers an on-device assessment record (`ASSESSMENT_INTAKE=on`, else 503; session CWT bearer, body `{record: base64url canonical JSON, token: record attestation CWT}`; the account must hold `publish` on `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`, else 403 `not_publisher`); 201 receipt, 200 identical replay, 409 conflict; see `docs/assessment-records.md`. Key release does not check records yet (later PR, `MEDIA_REQUIRE_ASSESSMENT`)
+- `POST /moderation/v1/assessment-records` - Creator registers an on-device assessment record (`ASSESSMENT_INTAKE=on`, else 503; session CWT bearer, body `{record: base64url canonical JSON, token: identity's assessment-record CWT, content type `application/arkavo-assessment+cwt`}`; the account must hold `publish` on `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`, else 403 `not_publisher`); 201 receipt, 200 identical replay, 409 conflict; see `docs/assessment-records.md`. Key release does not check records yet (later PR, `MEDIA_REQUIRE_ASSESSMENT`)
 
 **Owner KAS Endpoints** (`OWNER_KAS=on`, see `docs/owner-kas.md`): a relay, never an access decision
 - `POST /owner-kas/v1/routes/:route_id/kas.AccessService/Rewrap` - Receiver's OpenTDF Rewrap (owner-KAS token + signed request under its `cnf`); 202 + `Location`

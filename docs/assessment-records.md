@@ -5,11 +5,13 @@ Creator (the macOS app) assesses a recording on the creator's Mac and produces a
 bound to the recording's TDF policy. arks stores these records so that a later change
 can refuse FairPlay keys for a recording without an active matching record.
 
-This document covers the intake only. Two parts are not settled:
+This document covers the intake only. Two points to know:
 
-- **The attestation token is pending the owner's decision.** The token check sits
-  behind a trait (`RecordAttestation` in `src/modules/assessment/attestation.rs`). The one
-  implementation is the current proposal, an identity-minted CWT, described below.
+- **The attestation token follows identity's contract** (authnz-rs #195, written, not
+  built yet). The owner decided that identity verifies Creator's App Attest assertion
+  and issues a one-time token. The check sits behind a trait (`RecordAttestation` in
+  `src/modules/assessment/attestation.rs`), and its one implementation verifies that
+  token, described below.
 - **Key release does not check records yet.** A later PR adds the check to the FairPlay
   key path, behind `MEDIA_REQUIRE_ASSESSMENT`. Until then a stored record has no effect
   on playback.
@@ -71,9 +73,11 @@ output with `.sortedKeys` and `.withoutEscapingSlashes`. That means:
 arks parses the bytes, checks every field, re-serializes them with keys sorted explicitly (not by serde_json's map order, which `preserve_order` changes in production builds) and compares byte for
 byte. Any difference is refused. So a record has exactly one encoding and one digest.
 
-**Record digest.** The attestation token binds the record by
-`SHA-256("arkavo.assessment-record.v1" || 0x00 || canonical bytes)`, which is Creator's
-`clientDataHash`.
+**Record digest.** The attestation token binds the record by the plain SHA-256 of
+its canonical bytes, with no domain prefix. Identity calls this `recordDigest`. Identity
+adds its own domain separation inside the App Attest `clientDataHash`
+(`SHA-256("arkavo-assessment-record-v1\n" || recordDigest)`); arks never sees that
+value.
 
 ### Source and differences from Creator
 
@@ -82,9 +86,9 @@ The field types and the canonical form follow Creator's `AssessmentRecord.swift`
 differs from Creator `main` at that commit (Creator's newest branch has also dropped it):
 
 - **No `nonce`.** Creator writes 14 keys, including a server-issued `nonce` for its App
-   Attest challenge. The intake proposal replaces that challenge with an identity-minted
-   token, so a record that has `nonce` fails the key-set check and is refused as
-   `invalid_request`.
+   Attest challenge. Identity's token replaces that challenge (freshness comes from the
+   assertion counter), so a record that has `nonce` fails the key-set check and is
+   refused as `invalid_request`.
 
 Creator's submit body is `{record: base64(canonical), assertion: base64(CBOR)}`. The intake
 takes `{record: base64url(canonical), token}`.
@@ -100,8 +104,9 @@ takes `{record: base64url(canonical), token}`.
 4. The record's `sub` is the bearer's `sub`. The comparison drops any `arkavo:` prefix
    and ignores case in a hyphenated UUID (403).
 5. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
-6. The attestation token verifies and attests this record. Its `sub` is the record's,
-   its `key_id` is the record's `keyId`, and its `app_env` is `production` (401).
+6. The attestation token verifies and names this record. Its `sub` is the record's
+   and its `arkavo_device.app_env` is `production` (401). The record's `keyId` is not
+   compared: the token carries no key id claim.
 7. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
    token as the entity, action `publish`, and one resource: `ephemeralId` is the
    `policyUuid` and the only attribute value is
@@ -120,7 +125,7 @@ Every error body is `{"error": "<code>", "message": "<text>"}`.
 | 400 | `schema_unsupported` | `schema` is not `arkavo.creator.assessment-record/1`; Creator keeps the record queued for an app update |
 | 400 | `categories_invalid` | An unknown or repeated category, an unknown basis, or a declined category that is also in `categories` |
 | 401 | `authentication_failed` | Missing, invalid or expired bearer, or no platform audience |
-| 401 | `invalid_token` | The attestation token does not verify, is for other bytes, another account or another App Attest key, or is not from a production app |
+| 401 | `invalid_token` | The attestation token does not verify, has the wrong content type or claims, is for other bytes or another account, or is not from a production app |
 | 403 | `forbidden` | The bearer is not a person, or the record's `sub` is another account |
 | 403 | `not_publisher` | The platform did not permit `publish` on the paid creator gate (a deny or a refused request) |
 | 409 | `conflict` | A different record is already stored under this `(policyUuid, assessmentId)` |
@@ -135,26 +140,38 @@ Every error body is `{"error": "<code>", "message": "<text>"}`.
   the stored receipt with the record's current `state`. Creator retries after a crash
   between acceptance and local cleanup, and the retry gets 200.
 
-## Attestation token (proposal)
+## Attestation token
 
-Identity mints the token after it has checked Creator's App Attest assertion over the
-record digest. It is a CWT:
+The contract is identity's: authnz-rs #195 (`docs/assessment-record-token.md` there),
+written but not built yet. Creator sends identity the record digest and an App Attest
+assertion over it (`POST /device-check/assessment-token`). Identity checks the
+assertion against the key bound to the account, advances the key's counter, and
+returns this token. Identity stores no records, and arks stores no tokens.
 
-- COSE_Sign1 ES256, tag 61, with a protected `kid` for a key at
+- A CBOR tag 61 around a COSE_Sign1, ES256, with a protected `kid` for a key at
   `{OIDC_ISSUER}/.well-known/cose-keys`.
-- The **protected** header carries COSE `typ` (label 16) `arkavo:assessment-record`. The
-  shared CWT verifier refuses any token with a `typ` unless the caller asked for that
-  type, as it already does for a content type. So a record token never passes as a
-  session token, and a session token never passes as a record token.
-- `iss` is `OIDC_ISSUER`. `aud` contains `ASSESSMENT_TOKEN_AUDIENCE` (default `arks`).
-  `exp - iat` is at most 300 s. `cti` is non-empty.
-- Claims:
-  - `record_digest`: bytes, or base64url text, equal to the record digest
-  - `sub`
-  - `arkavo_account_id`
-  - `key_id`: the App Attest key id
-  - `app_id_hash`: 32 bytes, the App Attest `rpIdHash`, as bytes or base64url
-  - `app_env`: must be `production`
+- The **protected** header carries the content type (COSE label 3) as the text
+  `application/arkavo-assessment+cwt`. The shared CWT verifier refuses any content type
+  for session tokens. The record verifier is the only path that accepts one, and it
+  accepts only this one. So a record token never passes as a session token, and an
+  untyped session token never passes as a record token. A content type in the
+  unprotected header is refused. Any COSE `typ` (label 16) is refused on every path.
+
+The payload has exactly these claims; any other claim (`nbf`, `cnf`, entitlements and so
+on) is refused:
+
+| Claim | Value |
+|---|---|
+| `iss` | `OIDC_ISSUER` |
+| `sub` | the account id, a bare UUID |
+| `aud` | one value, equal to `ASSESSMENT_TOKEN_AUDIENCE` (default `arks:assessment-records`) |
+| `iat`, `exp` | `exp - iat` is more than 0 and at most 300 s; checked against the clock with ±60 s skew |
+| `cti` | 16 bytes |
+| `arkavo_record` | bstr, 32 bytes, equal to the record digest |
+| `arkavo_device` | a map of exactly `device_id` (text, the App Attest key id), `app_id_hash` (hex text of the 32-byte App Attest `rpIdHash`) and `app_env` (`production` or `development`) |
+
+arks requires `app_env` to be `production`. It checks the types of `device_id` and
+`app_id_hash` but does not compare them with anything yet.
 
 ## Storage and states
 
@@ -200,7 +217,7 @@ table. The superseding write is a `TransactWriteItems`, which IAM authorizes as 
 | `ASSESSMENT_INTAKE` | `off` (default) or `on`; anything else stops startup |
 | `ASSESSMENT_RECORDS_TABLE` | DynamoDB table; required when on |
 | `ASSESSMENT_CONFIGS_PATH` | Accepted assessment configurations; required when on. Read once at startup. A missing or malformed file stops startup. |
-| `ASSESSMENT_TOKEN_AUDIENCE` | Required in the attestation token's `aud`; default `arks` |
+| `ASSESSMENT_TOKEN_AUDIENCE` | The attestation token's single `aud`; default `arks:assessment-records`. 1 to 128 printable ASCII characters with no space or comma, or startup fails. Must match identity's setting. |
 | `ASSESSMENT_DYNAMODB_ENDPOINT` | Development only: DynamoDB Local, with placeholder credentials |
 | `OPENTDF_PLATFORM_URL`, `ARKS_MEDIA_CLIENT_SECRET` | Required when on: the publish decision uses the `arks-media` client (`ARKS_MEDIA_CLIENT_ID`, default `arks-media`). Startup fails rather than skip the check. |
 | `OIDC_ISSUER`, `MEDIA_PLATFORM_AUDIENCE` | As for `/media/v1` |
