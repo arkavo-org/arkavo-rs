@@ -18,9 +18,14 @@ Policy (C2PA Generator Product Security Requirements, O.3/O.4 Level 1):
     7 days after detection and cannot be renewed; past that only a named exception
     ("Exception <short-name> approved YYYY-MM-DD: <issue comment URL>", the owner's
     approval per advisory) is accepted, ending at most 30 days after its approval.
-    With --history the earliest detection date ever committed for an id governs, and
-    the earliest approval date committed for each decision link, so a later date
+    With --history the earliest detection date ever committed for an advisory governs,
+    and the earliest approval date committed for each decision link, so a later date
     renews nothing; an exception is extended only by a new decision (a new link).
+  * An advisory is one alias group (RUSTSEC, GHSA, CVE ids of the same issue), as
+    osv-scanner matches a waiver against every alias. History, approvals and the
+    duplicate check are kept per group, so writing a waiver under another alias
+    renews nothing. Groups come from the unwaived scan and, for a waived id it no
+    longer reports, from the OSV record (with --history; a failed lookup fails).
 
 Exit status: 0 pass, 1 gate failed, 2 bad input (missing results, nothing scanned,
 or a waiver that breaks policy).
@@ -34,6 +39,8 @@ import re
 import subprocess
 import sys
 import tomllib
+import urllib.parse
+import urllib.request
 
 CRITICAL_MIN = 9.0
 HIGH_MIN = 7.0
@@ -133,6 +140,86 @@ def load_waivers(config_path):
         return tomllib.load(fh)
 
 
+OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{}"
+# Bound on OSV lookups per run when following aliases of aliases.
+MAX_LOOKUPS = 50
+
+
+def osv_aliases(vid):
+    """Aliases of one advisory from its OSV record (network)."""
+    url = OSV_VULN_URL.format(urllib.parse.quote(vid, safe=""))
+    try:
+        with urllib.request.urlopen(url, timeout=20) as resp:
+            record = json.load(resp)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read the OSV record of {vid}: {e}")
+    return [a for a in record.get("aliases") or [] if isinstance(a, str)]
+
+
+def scan_alias_sets(results_path):
+    """One set of ids per finding group in an osv-scanner result, with each
+    advisory's own aliases."""
+    if not results_path or not os.path.exists(results_path) or os.path.getsize(results_path) == 0:
+        return []
+    with open(results_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    sets = []
+    for result in data.get("results") or []:
+        for pkg in result.get("packages") or []:
+            vulns_by_id = {v.get("id"): v for v in pkg.get("vulnerabilities") or []}
+            for group in pkg.get("groups") or []:
+                ids = set(group.get("ids") or [])
+                for vid in list(ids):
+                    ids.update((vulns_by_id.get(vid) or {}).get("aliases") or [])
+                sets.append(ids)
+    return sets
+
+
+def alias_key(ids, scan_sets=(), lookup=None):
+    """A function giving every id one key per advisory: the smallest id of its alias
+    group. `ids` are the waived ids; one the scan sets do not cover is looked up
+    with `lookup` (OSV), following aliases of aliases. Ids in no group key to
+    themselves."""
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    covered = set()
+    for group in scan_sets:
+        group = sorted(group)
+        covered.update(group)
+        for other in group[1:]:
+            union(group[0], other)
+    if lookup:
+        pending = [vid for vid in ids if vid not in covered]
+        looked = set()
+        while pending:
+            vid = pending.pop()
+            if vid in looked or vid in covered:
+                continue
+            if len(looked) >= MAX_LOOKUPS:
+                raise RuntimeError(f"more than {MAX_LOOKUPS} OSV lookups following aliases")
+            looked.add(vid)
+            for alias in lookup(vid):
+                union(vid, alias)
+                pending.append(alias)
+    return find
+
+
+def same(key):
+    return key or (lambda vid: vid)
+
+
 def history_texts(config_path):
     """Every committed version of the waiver file. Needs the full history
     (checkout fetch-depth 0).
@@ -171,7 +258,9 @@ def history_texts(config_path):
     return texts
 
 
-def earliest_detections(texts):
+def earliest_detections(texts, key=None):
+    """Earliest detection date per advisory (alias group) in committed versions."""
+    key = same(key)
     earliest = {}
     for text in texts:
         try:
@@ -187,12 +276,14 @@ def earliest_detections(texts):
                 d = dt.date.fromisoformat(match.group(1))
             except ValueError:
                 continue
-            earliest[vid] = min(d, earliest.get(vid, d))
+            k = key(vid)
+            earliest[k] = min(d, earliest.get(k, d))
     return earliest
 
 
-def earliest_approvals(texts):
-    """Earliest approval date per (advisory id, decision link) in committed versions."""
+def earliest_approvals(texts, key=None):
+    """Earliest approval date per (advisory, decision link) in committed versions."""
+    key = same(key)
     earliest = {}
     for text in texts:
         try:
@@ -209,21 +300,23 @@ def earliest_approvals(texts):
                 d = dt.date.fromisoformat(m.group(2))
             except ValueError:
                 continue
-            key = (vid, m.group(3))
-            earliest[key] = min(d, earliest.get(key, d))
+            k = (key(vid), m.group(3))
+            earliest[k] = min(d, earliest.get(k, d))
     return earliest
 
 
-def lint_waivers(config_path, max_days, history=None, approvals=None):
+def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
     """Return a list of policy violations in the waiver file.
 
-    `history` maps advisory id to the earliest detection date committed before;
-    `approvals` maps (id, decision link) to the earliest approval date committed before.
+    `history` maps an advisory's key to the earliest detection date committed before;
+    `approvals` maps (key, decision link) to the earliest approval date committed before.
+    `key` gives every alias of one advisory the same key (see alias_key).
     An exception is extended only by a new decision (a new link), never by a new date.
     """
     config = load_waivers(config_path)
     history = history or {}
     approvals = approvals or {}
+    key = same(key)
     problems = []
     today = dt.date.today()
     # A [[PackageOverrides]] entry that ignores a package or its vulnerabilities has no
@@ -233,16 +326,24 @@ def lint_waivers(config_path, max_days, history=None, approvals=None):
         name = entry.get("name", "<no name>")
         if entry.get("ignore") is True or (entry.get("vulnerability") or {}).get("ignore") is True:
             problems.append(f"PackageOverrides for {name}: ignoring a package or its vulnerabilities is not allowed; use a dated [[IgnoredVulns]] waiver")
-    seen = set()
+    seen = {}
     for entry in config.get("IgnoredVulns", []):
         vid = entry.get("id", "<no id>")
         until = entry.get("ignoreUntil")
         reason = str(entry.get("reason", ""))
         if not entry.get("id"):
             problems.append("a waiver has no id")
-        if vid in seen:
-            problems.append(f"{vid}: more than one waiver")
-        seen.add(vid)
+        elif not isinstance(entry["id"], str):
+            problems.append(f"{vid!r}: the waiver id must be a string")
+            continue
+        k = key(vid)
+        if k in seen:
+            first_id = seen[k]
+            problems.append(
+                f"{vid}: more than one waiver"
+                + ("" if first_id == vid else f" (an alias of {first_id})")
+            )
+        seen.setdefault(k, vid)
         if isinstance(until, dt.datetime):
             until = until.date()
         if not isinstance(until, dt.date):
@@ -255,7 +356,7 @@ def lint_waivers(config_path, max_days, history=None, approvals=None):
         detected = dt.date.fromisoformat(match.group(1))
         if detected > today:
             problems.append(f"{vid}: detection date {detected} is in the future")
-        first = min(detected, history.get(vid, detected))
+        first = min(detected, history.get(k, detected))
         if first < detected:
             problems.append(
                 f"{vid}: detected {first} in an earlier version of {config_path}; "
@@ -275,7 +376,7 @@ def lint_waivers(config_path, max_days, history=None, approvals=None):
         if kind == "exception":
             m = EXCEPTION_RE.search(reason)
             approved = dt.date.fromisoformat(m.group(2))
-            earlier = approvals.get((vid, m.group(3)), approved)
+            earlier = approvals.get((k, m.group(3)), approved)
             if earlier < approved:
                 problems.append(
                     f"{vid}: this decision was recorded as approved {earlier}; keep that date "
@@ -301,7 +402,7 @@ def lint_waivers(config_path, max_days, history=None, approvals=None):
     return problems
 
 
-def check_unrated_waivers(config_path, unwaived_path):
+def check_unrated_waivers(config_path, unwaived_path, key=None):
     """Unrated waivers and exceptions must still match an unrated finding.
 
     osv-scanner drops waived findings from the gated results, so only the scan without
@@ -316,10 +417,14 @@ def check_unrated_waivers(config_path, unwaived_path):
         return []
     if not os.path.exists(unwaived_path) or os.path.getsize(unwaived_path) == 0:
         return [f"no unwaived scan results at {unwaived_path}; cannot check Unrated waivers"]
+    key = same(key)
     findings, _ = collect(unwaived_path)
     problems = []
     for vid in ids:
-        levels = {f["level"] for f in findings if vid in f["ids"].split(", ")}
+        levels = {
+            f["level"] for f in findings
+            if any(key(i) == key(vid) for i in f["ids"].split(", "))
+        }
         rated = levels - {"UNKNOWN", "UNMAINTAINED"}
         if rated:
             problems.append(
@@ -348,17 +453,28 @@ def main():
     args = parser.parse_args()
 
     history, approvals = {}, {}
-    if args.history:
-        try:
+    # Only string ids are looked up; lint_waivers reports any other id.
+    waived = [
+        e["id"] for e in load_waivers(args.config).get("IgnoredVulns", [])
+        if isinstance(e.get("id"), str) and e["id"]
+    ]
+    try:
+        # One key per advisory, so a waiver under another alias renews nothing.
+        key = alias_key(
+            waived,
+            scan_alias_sets(args.unwaived),
+            osv_aliases if args.history and waived else None,
+        )
+        if args.history:
             texts = history_texts(args.config)
-            history = earliest_detections(texts)
-            approvals = earliest_approvals(texts)
-        except RuntimeError as e:
-            print(f"::error file={args.config}::{e}")
-            return 2
-    problems = lint_waivers(args.config, args.max_waiver_days, history, approvals)
+            history = earliest_detections(texts, key)
+            approvals = earliest_approvals(texts, key)
+    except RuntimeError as e:
+        print(f"::error file={args.config}::{e}")
+        return 2
+    problems = lint_waivers(args.config, args.max_waiver_days, history, approvals, key)
     if args.unwaived and not problems:
-        problems = check_unrated_waivers(args.config, args.unwaived)
+        problems = check_unrated_waivers(args.config, args.unwaived, key)
     for problem in problems:
         print(f"::error file={args.config}::{problem}")
     if problems:

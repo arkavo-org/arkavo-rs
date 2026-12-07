@@ -49,13 +49,13 @@ def days(n):
 
 
 class GateTest(unittest.TestCase):
-    def lint(self, config, history=None, approvals=None):
+    def lint(self, config, history=None, approvals=None, key=None):
         with tempfile.TemporaryDirectory() as d:
             cp = os.path.join(d, "osv-scanner.toml")
             with open(cp, "w") as fh:
                 fh.write(config)
             with contextlib.redirect_stdout(io.StringIO()):
-                return osv_gate.lint_waivers(cp, 30, history, approvals)
+                return osv_gate.lint_waivers(cp, 30, history, approvals, key)
 
     def run_gate(self, data, config="", unwaived=None):
         with tempfile.TemporaryDirectory() as d:
@@ -158,6 +158,107 @@ class GateTest(unittest.TestCase):
             osv_gate.earliest_detections(texts),
             {"RUSTSEC-0000-0002": days(-6), "RUSTSEC-0000-0009": days(-1)},
         )
+
+    # One advisory under several ids: osv-scanner matches a waiver against every
+    # alias, so the gate keeps one history per alias group.
+
+    def test_a_waiver_moved_to_a_ghsa_alias_keeps_the_rustsec_detection_date(self):
+        key = osv_gate.alias_key(
+            ["GHSA-aaaa-bbbb-cccc"], [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"}]
+        )
+        history = osv_gate.earliest_detections(
+            [waiver("RUSTSEC-0000-0002", days(-3), days(-10), unrated=True)], key
+        )
+        problems = self.lint(
+            waiver("GHSA-aaaa-bbbb-cccc", days(5), TODAY, unrated=True), history, key=key
+        )
+        self.assertTrue(any("detected " + days(-10).isoformat() in p for p in problems), problems)
+        self.assertTrue(any("more than 7 days" in p for p in problems), problems)
+
+    def test_a_cve_alias_found_through_osv_keeps_the_ghsa_detection_date(self):
+        # The scan no longer reports it; OSV's record links CVE -> GHSA -> RUSTSEC.
+        records = {
+            "CVE-2026-0001": ["GHSA-aaaa-bbbb-cccc"],
+            "GHSA-aaaa-bbbb-cccc": ["CVE-2026-0001", "RUSTSEC-0000-0002"],
+            "RUSTSEC-0000-0002": ["GHSA-aaaa-bbbb-cccc"],
+        }
+        looked = []
+
+        def lookup(vid):
+            looked.append(vid)
+            return records[vid]
+
+        key = osv_gate.alias_key(["CVE-2026-0001"], [], lookup)
+        self.assertEqual(key("CVE-2026-0001"), key("RUSTSEC-0000-0002"))
+        self.assertEqual(sorted(looked), sorted(records))
+        history = osv_gate.earliest_detections(
+            [waiver("GHSA-aaaa-bbbb-cccc", days(-3), days(-10))], key
+        )
+        problems = self.lint(waiver("CVE-2026-0001", days(20), TODAY), history, key=key)
+        self.assertTrue(any("detected " + days(-10).isoformat() in p for p in problems), problems)
+
+    def test_two_aliases_of_one_advisory_in_one_file_fail(self):
+        key = osv_gate.alias_key(
+            ["RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"],
+            [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"}],
+        )
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY) + waiver(
+            "GHSA-aaaa-bbbb-cccc", days(5), TODAY
+        )
+        problems = self.lint(config, key=key)
+        self.assertTrue(any("more than one waiver (an alias of" in p for p in problems), problems)
+
+    def test_an_exception_moved_to_an_alias_keeps_its_approval_date(self):
+        key = osv_gate.alias_key(
+            ["GHSA-aaaa-bbbb-cccc"], [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"}]
+        )
+        old = waiver("RUSTSEC-0000-0002", days(1), days(-40), exception=("x", days(-29)))
+        new = waiver("GHSA-aaaa-bbbb-cccc", days(20), days(-40), exception=("x", days(-1)))
+        approvals = osv_gate.earliest_approvals([old], key)
+        problems = self.lint(new, approvals=approvals, key=key)
+        self.assertTrue(any("recorded as approved" in p for p in problems), problems)
+
+    def test_unrelated_advisories_keep_separate_histories(self):
+        key = osv_gate.alias_key(
+            ["RUSTSEC-0000-0003"], [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"}]
+        )
+        history = osv_gate.earliest_detections(
+            [waiver("RUSTSEC-0000-0002", days(-3), days(-10), unrated=True)], key
+        )
+        self.assertEqual(
+            self.lint(waiver("RUSTSEC-0000-0003", days(5), TODAY, unrated=True), history, key=key), []
+        )
+
+    def test_scan_aliases_come_from_groups_and_advisory_aliases(self):
+        data = results((["RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"], "0"))
+        data["results"][0]["packages"][1]["vulnerabilities"][0]["aliases"] = ["CVE-2026-0001"]
+        with tempfile.TemporaryDirectory() as d:
+            rp = os.path.join(d, "u.json")
+            with open(rp, "w") as fh:
+                json.dump(data, fh)
+            sets = osv_gate.scan_alias_sets(rp)
+        self.assertEqual(sets, [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc", "CVE-2026-0001"}])
+
+    def test_a_non_string_id_is_reported_not_a_crash(self):
+        config = '[[IgnoredVulns]]\nid = 123\nignoreUntil = %s\nreason = "Detected %s. x"\n' % (
+            days(5).isoformat(), TODAY.isoformat())
+        code, out = self.run_gate(results(), config)
+        self.assertEqual(code, 2, out)
+        self.assertIn("the waiver id must be a string", out)
+
+    def test_a_failed_osv_lookup_fails_the_gate(self):
+        def lookup(vid):
+            raise RuntimeError(f"cannot read the OSV record of {vid}: offline")
+
+        with self.assertRaises(RuntimeError):
+            osv_gate.alias_key(["GHSA-aaaa-bbbb-cccc"], [], lookup)
+
+    def test_an_unrated_waiver_under_an_alias_that_gained_a_rating_fails(self):
+        config = waiver("GHSA-aaaa-bbbb-cccc", days(5), TODAY, unrated=True)
+        rated = results((["RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"], "7.5"))
+        code, out = self.run_gate(results(), config, unwaived=rated)
+        self.assertEqual(code, 2, out)
+        self.assertIn("now rated HIGH", out)
 
     def test_named_exception_past_7_days_passes(self):
         config = waiver("RUSTSEC-0000-0002", days(20), days(-10), exception=("dalek-avx512", days(-1)))
