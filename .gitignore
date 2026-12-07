@@ -48,3 +48,6 @@ vendor/fpssdk/prebuilt/
 src/modules/license/fixtures/*.pem
 src/modules/license/fixtures/manifest_allowed.json
 src/modules/license/fixtures/binding_*.txt
+
+# Python bytecode (the gate script and its tests)
+__pycache__/

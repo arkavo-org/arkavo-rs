@@ -14,7 +14,10 @@
 #     `ignoreUntil` as permanent; the gate rejects it.
 #   * An expired waiver fails the gate, whether or not its finding is still there.
 #   * No waiver can be renewed. The earliest detection date ever committed for an
-#     advisory governs; writing a later date does not extend it.
+#     advisory governs; writing a later date does not extend it. An advisory is
+#     its whole alias group (RUSTSEC, GHSA and CVE ids of one issue): a waiver
+#     under another alias shares the same history, and two aliases of one
+#     advisory cannot both be waived.
 #   * A waiver for a CRITICAL or HIGH finding ends at most 30 days after detection.
 #   * A waiver for an unrated finding starts its reason with "Unrated." and ends at
 #     most 7 days after detection. Past that, only a named exception approved by the
