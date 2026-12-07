@@ -236,11 +236,21 @@ fn store_fail(e: StoreError) -> Response {
 }
 
 fn store_error(e: StoreError, changed: &str, unavailable: &str) -> Response {
+    let (status, message) = store_status(e, changed, unavailable);
+    err_json(status, message)
+}
+
+/// The status and message for a store failure; an outage is logged.
+fn store_status<'a>(
+    e: StoreError,
+    changed: &'a str,
+    unavailable: &'a str,
+) -> (StatusCode, &'a str) {
     match e {
-        StoreError::StatusChanged => err_json(StatusCode::CONFLICT, changed),
+        StoreError::StatusChanged => (StatusCode::CONFLICT, changed),
         StoreError::Unavailable(detail) => {
             error!("moderation {unavailable}: {detail}");
-            err_json(StatusCode::SERVICE_UNAVAILABLE, unavailable)
+            (StatusCode::SERVICE_UNAVAILABLE, unavailable)
         }
     }
 }
@@ -637,7 +647,9 @@ pub async fn update_report(
     }
     // A takedown of a report naming a policy uuid takes that uuid down, before
     // the report is stored as actioned: if it fails the report is unchanged
-    // and the moderator retries (an idempotent re-takedown).
+    // and the moderator retries. A retry for the same report leaves an active
+    // takedown as it is (no second history entry).
+    let mut recorded: Option<String> = None;
     if next.actions.contains(&Action::Takedown)
         && let Some(policy) = next.policy_id.as_deref()
     {
@@ -665,6 +677,7 @@ pub async fn update_report(
                 {
                     Ok(item) => {
                         t.list.apply(&item);
+                        recorded = Some(policy.to_string());
                         info!(
                             "moderation takedown policy={policy} recorded (report {})",
                             next.id
@@ -711,7 +724,32 @@ pub async fn update_report(
             }
         ),
         Ok(None) => {}
-        Err(e) => return store_fail(e),
+        Err(e) => {
+            let Some(policy) = recorded else {
+                return store_fail(e);
+            };
+            // The takedown stands even though the report did not change: say
+            // so, so the moderator does not think the content is still up.
+            let (status, message) = store_status(
+                e,
+                "report changed; read it again",
+                "report store unavailable",
+            );
+            warn!(
+                "report {}: takedown recorded but report update failed ({})",
+                next.id,
+                status.as_u16()
+            );
+            return (
+                status,
+                Json(json!({
+                    "error": message,
+                    "takedown": "recorded",
+                    "policyId": policy,
+                })),
+            )
+                .into_response();
+        }
     }
     info!(
         "moderation report {} {} -> {}",
@@ -2887,8 +2925,9 @@ mod tests {
     }
 
     /// The takedown is written before the report: if the report write then
-    /// fails, the takedown stands (a moderator decided it) and names the
-    /// report; the report stays open, and a retry re-takes it down.
+    /// fails, the takedown stands (a moderator decided it), names the report,
+    /// and the 503 says so; the report stays open, and a retry leaves the
+    /// takedown unchanged.
     #[tokio::test]
     async fn a_failed_report_write_after_the_takedown_leaves_the_takedown() {
         let h = harness(20);
@@ -2906,7 +2945,7 @@ mod tests {
         let id = REPORT_ID.to_lowercase();
         let uri = format!("/moderation/v1/reports/{id}");
         let patch = json!({"status": "actioned", "actions": ["takedown"]});
-        let (status, _, _) = call(
+        let (status, _, body) = call(
             &h.app,
             "PATCH",
             &uri,
@@ -2915,6 +2954,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["takedown"], "recorded");
+        assert_eq!(body["policyId"], POLICY);
         assert_eq!(
             h.store.records.lock().unwrap()[&id].status,
             Status::Received
@@ -2924,12 +2965,91 @@ mod tests {
         assert_eq!(item.report_id.as_deref(), Some(id.as_str()));
         assert!(h.takedown_list.taken_down(POLICY).is_some());
 
+        // The retry for the same report leaves the takedown as it was.
         *h.store.fail_update.lock().unwrap() = false;
         let (status, _, _) =
             call(&h.app, "PATCH", &uri, Some(&token(MODERATOR)), Some(patch)).await;
         assert_eq!(status, StatusCode::OK);
+        let (retried, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
+        assert_eq!(retried, item);
+        assert_eq!(retried.history.len(), 1);
+    }
+
+    /// Another moderator's change lands first (409): the takedown still
+    /// stands and the response says so; a retry adds no history, and a
+    /// takedown for a different report still does.
+    #[tokio::test]
+    async fn a_conflicting_report_write_says_the_takedown_stands() {
+        let h = harness(20);
+        let mut p = payload(REPORT_ID);
+        p["policyId"] = json!(POLICY);
+        call(
+            &h.app,
+            "POST",
+            "/moderation/v1/reports",
+            Some(&token(VIEWER)),
+            Some(p),
+        )
+        .await;
+        *h.store.conflict_update.lock().unwrap() = true;
+        let id = REPORT_ID.to_lowercase();
+        let uri = format!("/moderation/v1/reports/{id}");
+        let patch = json!({"status": "actioned", "actions": ["takedown"]});
+        let (status, _, body) = call(
+            &h.app,
+            "PATCH",
+            &uri,
+            Some(&token(MODERATOR)),
+            Some(patch.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "report changed; read it again");
+        assert_eq!(body["takedown"], "recorded");
+        assert_eq!(body["policyId"], POLICY);
+        let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
+        assert!(item.is_active());
+        assert_eq!(item.history.len(), 1);
+        assert!(h.takedown_list.taken_down(POLICY).is_some());
+
+        let (status, _, _) = call(
+            &h.app,
+            "PATCH",
+            &uri,
+            Some(&token(MODERATOR)),
+            Some(patch.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
+        assert_eq!(item.history.len(), 1);
+
+        // A second report about the same recording is a new decision.
+        *h.store.conflict_update.lock().unwrap() = false;
+        let other = "5b0c6f1e-2a3d-4c8e-9f10-0a1b2c3d4e5f";
+        let mut p = payload(other);
+        p["policyId"] = json!(POLICY);
+        call(
+            &h.app,
+            "POST",
+            "/moderation/v1/reports",
+            Some(&token(VIEWER)),
+            Some(p),
+        )
+        .await;
+        let (status, _, _) = call(
+            &h.app,
+            "PATCH",
+            &format!("/moderation/v1/reports/{other}"),
+            Some(&token(MODERATOR)),
+            Some(patch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
         assert_eq!(item.history.len(), 2);
+        assert_eq!(item.report_id.as_deref(), Some(other));
+        assert_eq!(item.history[1].report_id.as_deref(), Some(other));
     }
 
     /// The accepted shapes: a report whose only target is the policy uuid,

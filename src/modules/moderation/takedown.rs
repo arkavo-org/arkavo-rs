@@ -164,6 +164,9 @@ impl Takedown {
         reason: &str,
         origin: &Origin,
     ) -> Takedown {
+        if let Some(t) = existing.as_ref().filter(|t| t.repeats(origin)) {
+            return t.clone();
+        }
         let entry = HistoryEntry {
             action: HistoryAction::Takedown,
             by: by.to_string(),
@@ -195,6 +198,18 @@ impl Takedown {
         t.report_reasons = origin.report_reasons.clone();
         t.history.push(entry);
         t
+    }
+
+    /// True when this active item was last taken down for the same report,
+    /// so a retry of that report's action changes nothing: no second history
+    /// entry, no new reason. A takedown with no report, or another report,
+    /// is not a repeat.
+    pub fn repeats(&self, origin: &Origin) -> bool {
+        origin.report_id.is_some()
+            && self.is_active()
+            && self.history.last().is_some_and(|h| {
+                h.action == HistoryAction::Takedown && h.report_id == origin.report_id
+            })
     }
 
     /// The item after a lift, or `None` when it is not active.
@@ -266,6 +281,9 @@ pub async fn take_down_by(
 ) -> Result<Takedown, StoreError> {
     for _ in 0..WRITE_ATTEMPTS {
         let loaded = store.get(policy_uuid).await?;
+        if let Some((t, _)) = loaded.as_ref().filter(|(t, _)| t.repeats(origin)) {
+            return Ok(t.clone());
+        }
         let version = loaded.as_ref().map(|(_, v)| *v);
         let next =
             Takedown::taken_down_by(loaded.map(|(t, _)| t), policy_uuid, by, at, reason, origin);

@@ -678,6 +678,8 @@ pub mod memory {
         /// Fail only `update`, as a write that loses a race or an outage
         /// after the report was read.
         pub fail_update: Mutex<bool>,
+        /// Every update loses to a concurrent change (409).
+        pub conflict_update: Mutex<bool>,
     }
 
     impl MemoryReportStore {
@@ -711,6 +713,9 @@ pub mod memory {
             self.check()?;
             if *self.fail_update.lock().unwrap() {
                 return Err(StoreError::Unavailable("down".into()));
+            }
+            if *self.conflict_update.lock().unwrap() {
+                return Err(StoreError::StatusChanged);
             }
             let mut m = self.records.lock().unwrap();
             match m.get(&record.id) {

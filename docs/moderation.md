@@ -316,8 +316,12 @@ characters.
   moderator can retry. If the takedown is written but the report write then
   fails (503, or 409 when another moderator changed the report), the takedown
   stays active and names a report that is still open. The moderator decided
-  it, and it can be lifted. A retry is an idempotent re-takedown, which
-  appends a second history entry. If takedowns are off, the `policyId` is
+  it, and it can be lifted. The PATCH keeps its 503 or 409 and adds
+  `"takedown": "recorded"` and the `policyId`, so the moderator knows the
+  recording is down; arks logs a warning naming the report. A retry for the
+  same report finds the takedown active with that report as its latest entry
+  and leaves it unchanged, with no second history entry. A takedown from a
+  different report still appends its own entry. If takedowns are off, the `policyId` is
   ignored and a warning is logged.
 
 A store failure on these routes returns 503. A concurrent change that is still
