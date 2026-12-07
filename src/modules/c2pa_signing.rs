@@ -814,7 +814,11 @@ impl c2pa::Signer for SizingSigner {
         None
     }
 
-    fn send_timestamp_request(&self, _message: &[u8]) -> Option<c2pa::Result<Vec<u8>>> {
+    fn send_timestamp_request(
+        &self,
+        _message: &[u8],
+        _context: &c2pa::Context,
+    ) -> Option<c2pa::Result<Vec<u8>>> {
         None
     }
 }
@@ -3096,11 +3100,18 @@ mod validate_contract_tests {
                 _ => panic!("unexpected hash {v}"),
             }
         };
+        // c2pa 0.92's crJSON lists `uris` as an array of {uri, hash, ...}.
         let entries = assertion["uris"]
-            .as_object()
+            .as_array()
             .unwrap()
             .iter()
-            .map(|(uri, d)| (uri.clone(), bytes(&d["hash"]), "sha256".to_string()))
+            .map(|d| {
+                (
+                    d["uri"].as_str().unwrap().to_string(),
+                    bytes(&d["hash"]),
+                    "sha256".to_string(),
+                )
+            })
             .collect();
         (
             entries,

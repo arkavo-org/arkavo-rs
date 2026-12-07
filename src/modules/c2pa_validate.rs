@@ -561,15 +561,32 @@ pub fn check_collection(
         .and_then(Value::as_str)
         .unwrap_or("sha256")
         .to_ascii_lowercase();
-    let signed: std::collections::BTreeMap<String, Option<Vec<u8>>> = assertion
+    // crJSON (c2pa 0.92) lists `uris` as an array of {uri, hash, size, ...}.
+    let mut signed: std::collections::BTreeMap<String, Option<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for data in assertion
         .get("uris")
-        .and_then(Value::as_object)
-        .map(|uris| {
-            uris.iter()
-                .map(|(uri, data)| (uri.clone(), data.get("hash").and_then(crjson_bytes)))
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let Some(uri) = data.get("uri").and_then(Value::as_str) else {
+            failures.push(fail(
+                COLLECTION_HASH_MISMATCH,
+                "Collection hash: an entry has no uri".into(),
+            ));
+            continue;
+        };
+        if signed
+            .insert(uri.to_string(), data.get("hash").and_then(crjson_bytes))
+            .is_some()
+        {
+            failures.push(fail(
+                COLLECTION_HASH_MISMATCH,
+                format!("Collection hash: {} is listed more than once", uri),
+            ));
+        }
+    }
 
     for (uri, hash, req_alg) in entries {
         if *req_alg != alg {
