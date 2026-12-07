@@ -205,6 +205,21 @@ fn verify_tagged(
     Ok((claims, entries))
 }
 
+/// The claims of an unpadded-base64url CWT **without verifying it**: no
+/// signature, issuer, audience or time check. Only for choosing which rule
+/// applies to a request that a verifier downstream (the platform) checks in
+/// full; never for granting anything.
+pub fn claims_for_routing_unverified(token_b64: &str) -> Result<DecodedClaims, VerifyError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(token_b64.trim())
+        .map_err(|_| VerifyError::Malformed)?;
+    let inner = bytes
+        .strip_prefix(&CWT_TAG_PREFIX)
+        .ok_or(VerifyError::Malformed)?;
+    let sign1 = parse_sign1(inner)?;
+    parse_claims(sign1.payload.as_deref().ok_or(VerifyError::Malformed)?)
+}
+
 fn parse_claims(payload: &[u8]) -> Result<DecodedClaims, VerifyError> {
     let value: Value = ciborium::de::from_reader(payload).map_err(|_| VerifyError::Malformed)?;
     let Value::Map(entries) = value else {
