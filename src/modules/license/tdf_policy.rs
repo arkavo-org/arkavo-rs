@@ -360,6 +360,21 @@ pub fn hyphenated_uuid(s: &str) -> Option<String> {
 /// later use (takedowns, session and SPC asset ids, the PDP, logs) sees one
 /// lowercase form.
 pub(super) fn policy_subject(policy: &Value) -> Result<(String, Vec<String>), LicenseError> {
+    let Some(members) = policy.as_object() else {
+        return Err(LicenseError::Forbidden("policy is not a JSON object"));
+    };
+    // One reading in every reader: a Go reader matches member names to fields
+    // ignoring case, so another top-level spelling of `uuid` (even alone)
+    // would name the policy there and not here. ASCII case is exact: `u`,
+    // `i` and `d` have no non-ASCII simple-fold partners in Unicode.
+    if members
+        .keys()
+        .any(|k| k != "uuid" && k.eq_ignore_ascii_case("uuid"))
+    {
+        return Err(LicenseError::Forbidden(
+            "policy uuid member is not spelled uuid",
+        ));
+    }
     let raw = policy
         .get("uuid")
         .and_then(Value::as_str)
@@ -612,6 +627,68 @@ mod tests {
             check(&not_a_string),
             Err(LicenseError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn strict_policy_json() {
+        let u = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b";
+        let attrs = format!(r#"{{"dataAttributes":[{{"attribute":"{FQN}"}}],"dissem":[]}}"#);
+        // Another top-level spelling of `uuid`, beside it or alone.
+        for variant in ["UUID", "Uuid", "uuiD"] {
+            for policy in [
+                format!(r#"{{"uuid":"{u}","{variant}":"{u}","body":{attrs}}}"#),
+                format!(r#"{{"{variant}":"{u}","body":{attrs}}}"#),
+            ] {
+                assert_eq!(
+                    check(&rebind(&policy)).err(),
+                    Some(LicenseError::Forbidden(
+                        "policy uuid member is not spelled uuid"
+                    )),
+                    "{policy}"
+                );
+            }
+        }
+        // Escaped: \u0055 is "U".
+        let escaped = format!(r#"{{"uuid":"{u}","\u0055uid":"x","body":{attrs}}}"#);
+        assert_eq!(
+            check(&rebind(&escaped)).err(),
+            Some(LicenseError::Forbidden(
+                "policy uuid member is not spelled uuid"
+            ))
+        );
+        // An exact repeat at any depth.
+        for repeated in [
+            format!(r#"{{"uuid":"{u}","uuid":"{u}","body":{attrs}}}"#),
+            format!(
+                r#"{{"uuid":"{u}","body":{{"dataAttributes":[{{"attribute":"{FQN}","attribute":"{FQN}"}}]}}}}"#
+            ),
+        ] {
+            assert_eq!(
+                check(&rebind(&repeated)).err(),
+                Some(LicenseError::Forbidden("duplicate JSON key")),
+                "{repeated}"
+            );
+        }
+        // Not an object.
+        for not_object in ["[]", "null", r#""x""#, "7", r#"[{"uuid":"x"}]"#] {
+            assert_eq!(
+                check(&rebind(not_object)).err(),
+                Some(LicenseError::Forbidden("policy is not a JSON object")),
+                "{not_object}"
+            );
+        }
+        // Accepted, as every reader accepts them: names that differ only in
+        // case below the top level, or at the top level other than `uuid`, and
+        // dotless or dotted i (no simple-fold partner of "i").
+        for policy in [
+            format!(r#"{{"uuid":"{u}","body":{attrs},"Body":{{}}}}"#),
+            format!(
+                r#"{{"uuid":"{u}","body":{{"dataAttributes":[{{"attribute":"{FQN}","Attribute":"x"}}]}}}}"#
+            ),
+            format!(r#"{{"uuid":"{u}","uu\u0131d":"x","uu\u0130d":"y","body":{attrs}}}"#),
+        ] {
+            assert!(check(&rebind(&policy)).is_ok(), "{policy}");
+        }
     }
 
     #[test]
