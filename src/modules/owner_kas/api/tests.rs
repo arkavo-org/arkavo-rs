@@ -394,9 +394,10 @@ async fn a_late_poll_is_gone_not_unauthorized() {
     let h = harness();
     // A token with 3 s left queues; then its deadline passes. (With 1 s, a
     // slow runner could cross a second boundary before the submit and see it
-    // expired.)
-    let mut m = Mint::new(ROUTE, now() - LIFETIME + 3);
-    m.exp = now() + 3;
+    // expired.) One clock read keeps exp - iat at exactly the lifetime.
+    let t = now();
+    let mut m = Mint::new(ROUTE, t - LIFETIME + 3);
+    m.exp = t + 3;
     let res = submit(&h, &m, "a").await;
     assert_eq!(res.status, StatusCode::ACCEPTED);
     let id = id_of(&res);
