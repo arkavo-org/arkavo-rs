@@ -16,6 +16,8 @@ use opentdf_crypto::tdf::{
     NanoTdfCollection, NanoTdfCollectionBuilder, NanoTdfCollectionDecryptor, NanoTdfError,
 };
 use opentdf_protocol::nanotdf::CollectionItem;
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 use std::error::Error;
 use std::fmt;
 
@@ -212,9 +214,8 @@ mod tests {
     fn generate_test_keypair() -> (Vec<u8>, Vec<u8>) {
         use p256::SecretKey;
         use p256::pkcs8::EncodePrivateKey;
-        use rand_core::OsRng;
 
-        let secret = SecretKey::random(&mut OsRng);
+        let secret = SecretKey::generate();
         let public = secret.public_key().to_sec1_bytes().to_vec();
         let private = secret.to_pkcs8_der().unwrap().as_bytes().to_vec();
         (public, private)

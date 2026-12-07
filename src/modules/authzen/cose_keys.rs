@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn key_set_roundtrip() {
         let (_, vk) = keypair();
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let cose_key = coset::CoseKeyBuilder::new_ec2_pub_key(
             coset::iana::EllipticCurve::P_256,
             point.x().unwrap().to_vec(),
@@ -298,7 +298,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let (_, vk) = keypair();
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let cose_key = coset::CoseKeyBuilder::new_ec2_pub_key(
             coset::iana::EllipticCurve::P_256,
             point.x().unwrap().to_vec(),
@@ -339,7 +339,7 @@ mod tests {
 
     fn key_set_bytes(kid: &[u8]) -> Vec<u8> {
         let (_, vk) = keypair();
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let cose_key = coset::CoseKeyBuilder::new_ec2_pub_key(
             coset::iana::EllipticCurve::P_256,
             point.x().unwrap().to_vec(),

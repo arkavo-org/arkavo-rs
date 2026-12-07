@@ -1139,9 +1139,11 @@ mod tests {
         let inner = raw.strip_prefix(&CWT_TAG_PREFIX).unwrap();
         let mut sign1 = CoseSign1::from_slice(inner).unwrap();
         let sig = Signature::from_slice(&sign1.signature).unwrap();
-        let flipped = match sig.normalize_s() {
-            Some(low) => low,
-            None => Signature::from_scalars(sig.r().to_owned(), -sig.s()).unwrap(),
+        let low = sig.normalize_s();
+        let flipped = if low == sig {
+            Signature::from_scalars(sig.r().to_owned(), -sig.s()).unwrap()
+        } else {
+            low
         };
         sign1.signature = flipped.to_bytes().to_vec();
         let mut out = CWT_TAG_PREFIX.to_vec();

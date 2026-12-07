@@ -4,6 +4,8 @@
 //! service to sign the SHA-256 digest, and convert the DER ECDSA signature it returns
 //! into the raw `r || s` form COSE ES256 needs. The certificate chain stays a PEM file
 //! because it is public.
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -318,7 +320,7 @@ pub mod tests {
     fn test_remote_signer_returns_raw_signature() {
         use p256::ecdsa::signature::Verifier;
 
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let key = p256::ecdsa::SigningKey::generate();
         let verifying = *key.verifying_key();
         let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
         let signer =
@@ -335,7 +337,7 @@ pub mod tests {
 
     #[test]
     fn test_remote_signer_reserves_room_for_timestamp() {
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let key = p256::ecdsa::SigningKey::generate();
         let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
         let pem = cert.cert.pem();
         let key: Arc<dyn DigestSigner> = Arc::new(LocalKey(key));
@@ -391,7 +393,7 @@ pub mod tests {
 
     #[test]
     fn test_remote_signer_needs_a_certificate() {
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let key = p256::ecdsa::SigningKey::generate();
         assert!(RemoteKeySigner::new(Arc::new(LocalKey(key)), b"no pem here", None).is_err());
     }
 }
