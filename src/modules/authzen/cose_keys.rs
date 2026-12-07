@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 const KEY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// After a failed key-set fetch, further misses fail fast for this long
+/// instead of each fetching again.
+const FAILED_FETCH_COOLDOWN: Duration = Duration::from_secs(1);
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct KeyCache {
     keys: HashMap<Vec<u8>, VerifyingKey>,
     last_fetch: Option<Instant>,
+    /// When the last fetch failed; cleared by a successful fetch.
+    last_failed: Option<Instant>,
 }
 
 pub struct CoseKeyCache {
@@ -50,6 +55,7 @@ impl CoseKeyCache {
             cache: RwLock::new(KeyCache {
                 keys: HashMap::new(),
                 last_fetch: None,
+                last_failed: None,
             }),
             max_age,
             fetch_lock: tokio::sync::Mutex::new(()),
@@ -64,6 +70,7 @@ impl CoseKeyCache {
             cache: RwLock::new(KeyCache {
                 keys: keys.into_iter().collect(),
                 last_fetch: None,
+                last_failed: None,
             }),
             max_age: KEY_MAX_AGE,
             fetch_lock: tokio::sync::Mutex::new(()),
@@ -110,6 +117,12 @@ impl CoseKeyCache {
             {
                 return Ok(());
             }
+            if cache
+                .last_failed
+                .is_some_and(|t| t.elapsed() < FAILED_FETCH_COOLDOWN)
+            {
+                return Err(VerifyError::KeySet);
+            }
         }
 
         let _guard = self.fetch_lock.lock().await;
@@ -121,8 +134,32 @@ impl CoseKeyCache {
             {
                 return Ok(());
             }
+            if cache
+                .last_failed
+                .is_some_and(|t| t.elapsed() < FAILED_FETCH_COOLDOWN)
+            {
+                return Err(VerifyError::KeySet);
+            }
         }
 
+        let fetched = self.fetch(url).await;
+        let mut cache = self.cache.write().await;
+        match fetched {
+            Ok(keys) => {
+                nanotdf::info!("Refreshed COSE key set ({} keys)", keys.len());
+                cache.keys = keys.into_iter().collect();
+                cache.last_fetch = Some(Instant::now());
+                cache.last_failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                cache.last_failed = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
+
+    async fn fetch(&self, url: &str) -> Result<Vec<(Vec<u8>, VerifyingKey)>, VerifyError> {
         let resp = self.http.get(url).send().await.map_err(|e| {
             nanotdf::warn!("cose-keys GET {url}: {e}");
             VerifyError::KeySet
@@ -139,11 +176,7 @@ impl CoseKeyCache {
             nanotdf::warn!("cose-keys parse: {e}");
             VerifyError::KeySet
         })?;
-        nanotdf::info!("Refreshed COSE key set ({} keys)", keys.len());
-        let mut cache = self.cache.write().await;
-        cache.keys = keys.into_iter().collect();
-        cache.last_fetch = Some(Instant::now());
-        Ok(())
+        Ok(keys)
     }
 }
 
@@ -298,6 +331,9 @@ mod tests {
             cache.resolve(b"kid-1").await.unwrap_err(),
             VerifyError::KeySet
         );
+        // Within the cooldown a miss fails fast; after it, the next miss
+        // fetches again and recovers.
+        tokio::time::sleep(FAILED_FETCH_COOLDOWN + Duration::from_millis(100)).await;
         assert_eq!(cache.resolve(b"kid-1").await.unwrap(), vk);
     }
 
@@ -349,6 +385,30 @@ mod tests {
             VerifyError::UnknownKid,
             "a kid removed from the published set must stop resolving"
         );
+    }
+
+    /// A failed fetch makes further misses fail fast for the cooldown instead
+    /// of each fetching again; a later success clears it.
+    #[tokio::test]
+    async fn a_failed_fetch_is_not_retried_per_request() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/cose-keys"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let cache = CoseKeyCache::new(format!("{}/.well-known/cose-keys", upstream.uri()));
+        for _ in 0..5 {
+            assert_eq!(
+                cache.resolve(b"kid-x").await.unwrap_err(),
+                VerifyError::KeySet
+            );
+        }
+        upstream.verify().await;
     }
 
     /// Concurrent misses must collapse into one outbound fetch. The lookup is
