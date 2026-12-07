@@ -150,6 +150,29 @@ pub struct ModerationState {
 pub struct Takedowns {
     pub store: Arc<dyn TakedownStore>,
     pub list: Arc<TakedownList>,
+    pub reader_limits: ReaderLimits,
+}
+
+/// Most items in a takedown reader's list. The catalog node treats a larger
+/// answer as a failed read, so arks never sends one.
+pub const MAX_READER_ITEMS: usize = 20_000;
+/// Most bytes in a takedown reader's serialised answer (4 MiB), for the same reason.
+pub const MAX_READER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The reader bound: over either limit the answer is a 503, never truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaderLimits {
+    pub max_items: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for ReaderLimits {
+    fn default() -> Self {
+        Self {
+            max_items: MAX_READER_ITEMS,
+            max_bytes: MAX_READER_BYTES,
+        }
+    }
 }
 
 pub fn router(state: Arc<ModerationState>) -> Router {
@@ -904,7 +927,8 @@ pub async fn list_takedowns(
                 "a takedown reader may only list active takedowns",
             );
         }
-        return reader_list(takedowns(&state).store.as_ref()).await;
+        let t = takedowns(&state);
+        return reader_list(t.store.as_ref(), t.reader_limits).await;
     }
     match takedowns(&state).store.scan(Some(wanted)).await {
         Ok(items) => Json(json!({ "takedowns": items })).into_response(),
@@ -916,7 +940,7 @@ pub async fn list_takedowns(
 /// in-memory map, sorted by policy uuid. Only what an enforcer needs: no
 /// history, no moderator, no free-text reason. A scan that cannot finish is
 /// a 503, never a partial list, because the reader treats absence as a lift.
-async fn reader_list(store: &dyn TakedownStore) -> Response {
+async fn reader_list(store: &dyn TakedownStore, limits: ReaderLimits) -> Response {
     let mut items = match takedown::scan_active(store).await {
         Ok(items) => items,
         Err(e) => return takedown_fail(e),
@@ -939,7 +963,27 @@ async fn reader_list(store: &dyn TakedownStore) -> Response {
             v
         })
         .collect();
-    Json(json!({ "complete": true, "takedowns": takedowns })).into_response()
+    let count = takedowns.len();
+    let body = json!({ "complete": true, "takedowns": takedowns }).to_string();
+    // Over the bound the reader would reject the answer anyway; a 503 keeps
+    // its previous list, where a truncated one would read as lifts.
+    if count > limits.max_items || body.len() > limits.max_bytes {
+        error!(
+            "takedown reader list exceeds the reader bound ({count} items, {} bytes)",
+            body.len()
+        );
+        return takedown_fail(StoreError::Unavailable(
+            "takedown reader list exceeds the reader bound".into(),
+        ));
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1115,6 +1159,10 @@ mod tests {
     }
 
     fn harness_with(hourly: u64, with_takedowns: bool) -> Harness {
+        harness_limited(hourly, with_takedowns, ReaderLimits::default())
+    }
+
+    fn harness_limited(hourly: u64, with_takedowns: bool, reader_limits: ReaderLimits) -> Harness {
         let (_, vk) = keypair();
         let takedown_store = Arc::new(MemoryTakedownStore::default());
         let takedown_list = Arc::new(TakedownList::default());
@@ -1142,6 +1190,7 @@ mod tests {
             takedowns: with_takedowns.then(|| Takedowns {
                 store: takedown_store.clone(),
                 list: takedown_list.clone(),
+                reader_limits,
             }),
         });
         Harness {
@@ -3211,5 +3260,109 @@ mod tests {
         put_direct(&h, POLICY).await;
         let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
         assert_eq!((item.payload_hash, item.report_reasons), (None, None));
+    }
+
+    async fn read_as_node(h: &Harness) -> (StatusCode, Value) {
+        let (status, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        (status, body)
+    }
+
+    #[test]
+    fn the_reader_bound_is_20000_items_and_4_mib() {
+        assert_eq!(
+            ReaderLimits::default(),
+            ReaderLimits {
+                max_items: 20_000,
+                max_bytes: 4_194_304
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reader_list_over_the_item_bound_is_503_not_truncated() {
+        let limits = ReaderLimits {
+            max_items: 2,
+            max_bytes: MAX_READER_BYTES,
+        };
+        let h = harness_limited(20, true, limits);
+        let ids = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "33333333-3333-4333-8333-333333333333",
+        ];
+        put_direct(&h, ids[0]).await;
+        put_direct(&h, ids[1]).await;
+        // At the bound: served.
+        let (status, body) = read_as_node(&h).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["takedowns"].as_array().unwrap().len(), 2);
+        // Over it: 503, with no list at all.
+        put_direct(&h, ids[2]).await;
+        let (status, body) = read_as_node(&h).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"error": "takedown store unavailable"}));
+    }
+
+    #[tokio::test]
+    async fn a_reader_list_over_the_size_bound_is_503_not_truncated() {
+        // One item serialises to about 90 bytes.
+        let limits = ReaderLimits {
+            max_items: MAX_READER_ITEMS,
+            max_bytes: 150,
+        };
+        let h = harness_limited(20, true, limits);
+        put_direct(&h, "11111111-1111-4111-8111-111111111111").await;
+        let (status, body) = read_as_node(&h).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.to_string().len() <= 150);
+        put_direct(&h, "22222222-2222-4222-8222-222222222222").await;
+        let (status, body) = read_as_node(&h).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, json!({"error": "takedown store unavailable"}));
+    }
+
+    #[tokio::test]
+    async fn a_reader_list_names_each_policy_once_in_order() {
+        let h = harness(20);
+        let ids = [
+            "cccccccc-0000-4000-8000-000000000000",
+            "aaaaaaaa-0000-4000-8000-000000000000",
+            "bbbbbbbb-0000-4000-8000-000000000000",
+        ];
+        for id in ids {
+            put_direct(&h, id).await;
+        }
+        // Taken down again, and lifted and taken down again: still one entry.
+        put_direct(&h, ids[0]).await;
+        call(
+            &h.app,
+            "DELETE",
+            &takedown_uri(ids[1]),
+            Some(&token(MODERATOR)),
+            Some(json!({"reason": "appeal"})),
+        )
+        .await;
+        put_direct(&h, ids[1]).await;
+        let (status, body) = read_as_node(&h).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Vec<String> = body["takedowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["policyId"].as_str().unwrap().to_string())
+            .collect();
+        let unique: std::collections::BTreeSet<&String> = listed.iter().collect();
+        assert_eq!(unique.len(), listed.len(), "duplicate policyId: {listed:?}");
+        let mut sorted = listed.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted);
+        assert_eq!(listed.len(), 3);
     }
 }

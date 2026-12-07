@@ -1007,7 +1007,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "Takedowns enabled, table={}, refresh={}s, stale alarm after {}s: key release refuses taken-down policy uuids",
                     t.table, t.refresh_secs, t.stale_alarm_secs
                 );
-                Some(moderation::api::Takedowns { store, list })
+                Some(moderation::api::Takedowns {
+                    store,
+                    list,
+                    reader_limits: moderation::api::ReaderLimits::default(),
+                })
             }
             None => {
                 info!(

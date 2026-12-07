@@ -327,10 +327,15 @@ racing after the retries also returns 503 ("takedown kept changing").
 ### Reader: the catalog node
 
 `GET /moderation/v1/takedowns?state=active` (or with no `state`) also accepts
-a service CWT whose client id is listed in `MODERATION_TAKEDOWN_READER_IDS`.
-Production lists `catalog-node`. The token is checked exactly as a suspension
-reader's: `sub` `client:<id>`, role `service-account`, `<id>` in `aud`, and
-`aud` also containing `MEDIA_PLATFORM_AUDIENCE`. Any other service client gets
+a takedown reader. Production lists `catalog-node`.
+
+**Token.** A client-credentials service CWT for a client listed in
+`MODERATION_TAKEDOWN_READER_IDS`, whose `aud` contains
+`MEDIA_PLATFORM_AUDIENCE` (production `https://platform.arkavo.net`). This is
+the same token shape the catalog node already sends to the decision route. It
+is checked exactly as a suspension reader's: `sub` `client:<id>`, role
+`service-account`, `<id>` in `aud`, and `aud` also containing
+`MEDIA_PLATFORM_AUDIENCE`. Any other service client gets
 403 and a token minted for another server gets 401. A reader may only list
 active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
 
@@ -349,7 +354,8 @@ active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
 }
 ```
 
-- `policyId` is the lowercase canonical uuid, and the list is sorted by it.
+- `policyId` is the lowercase canonical uuid. Each `policyId` appears at most
+  once, because it is the table's partition key, and the list is sorted by it.
 - `decidedAt` is the item's `since` in Unix seconds: when the current
   takedown began.
 - `reportId`, `payloadHash` and `reportReasons` are omitted, not null, when
@@ -361,9 +367,15 @@ active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
   table, never from this instance's in-memory list, so a takedown or lift on
   any instance shows at once. There is no paging: the body is the whole active
   list, with `complete: true`.
+- **Bound: at most 20,000 items and 4 MiB** (4,194,304 bytes of serialised
+  JSON). The catalog node treats a larger answer as a failed read, so arks
+  never sends one. If the active list is over either limit, the answer is the
+  same 503 as a scan failure, never a truncated list. arks logs
+  `ERROR takedown reader list exceeds the reader bound (N items, M bytes)`.
 - **Never a partial list.** If the scan cannot finish (a store error, or more
-  than 30 seconds) the answer is 503, with no takedowns at all. A reader must
-  keep its previous list on any non-200.
+  than 30 seconds) the answer is 503, with no takedowns at all:
+  `{"error": "takedown store unavailable"}`. A reader must keep its previous
+  list on any non-200.
 - **Lifts are inferred from absence.** A lifted uuid is simply not in the
   list. A reader that held it should treat it as lifted once a 200 with
   `complete: true` no longer contains it.
