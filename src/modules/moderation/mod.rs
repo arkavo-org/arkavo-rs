@@ -18,6 +18,9 @@ pub struct Settings {
     /// Service clients that may read suspensions (the platform's
     /// `constraints.publishing_status`).
     pub suspension_readers: HashSet<String>,
+    /// Service clients that may list active takedowns (the catalog node),
+    /// authenticated exactly as suspension readers are, with the same audience.
+    pub takedown_readers: HashSet<String>,
     /// Required in a suspension reader's token `aud`: this server, the same
     /// platform audience the media routes use (`MEDIA_PLATFORM_AUDIENCE`), so a
     /// hostname change re-pins one setting.
@@ -116,6 +119,9 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         suspension_readers: get("MODERATION_SUSPENSION_READER_IDS")
             .map(|v| auth::parse_client_ids(&v))
             .unwrap_or_default(),
+        takedown_readers: get("MODERATION_TAKEDOWN_READER_IDS")
+            .map(|v| auth::parse_client_ids(&v))
+            .unwrap_or_default(),
         suspension_reader_audience: get("MEDIA_PLATFORM_AUDIENCE")
             .unwrap_or_else(|| crate::modules::license::config::DEFAULT_PLATFORM_AUDIENCE.into()),
         status_index: get("MODERATION_STATUS_INDEX").unwrap_or_else(|| DEFAULT_STATUS_INDEX.into()),
@@ -186,6 +192,7 @@ mod tests {
         .unwrap();
         assert_eq!(s.table, "prod-moderation-reports");
         assert!(s.suspension_readers.is_empty());
+        assert!(s.takedown_readers.is_empty());
         assert_eq!(s.suspension_reader_audience, "https://platform.arkavo.net");
         assert_eq!(s.status_index, DEFAULT_STATUS_INDEX);
         assert_eq!(s.issuer, "https://identity.arkavo.net");
@@ -243,9 +250,14 @@ mod tests {
             ("MODERATION_REPORTS_TABLE", "prod-moderation-reports"),
             ("MODERATION_DYNAMODB_ENDPOINT", "http://127.0.0.1:8000"),
             ("MODERATION_SUSPENSION_READER_IDS", "opentdf-platform"),
+            ("MODERATION_TAKEDOWN_READER_IDS", " catalog-node ,"),
         ])
         .unwrap()
         .unwrap();
+        assert_eq!(
+            s.takedown_readers,
+            HashSet::from(["catalog-node".to_string()])
+        );
         assert_eq!(
             s.dynamodb_endpoint.as_deref(),
             Some("http://127.0.0.1:8000")

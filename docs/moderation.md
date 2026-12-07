@@ -267,14 +267,18 @@ reports table, because each refresh scans the whole table.
 | `since` | When the current (or last) takedown began, in Unix seconds. |
 | `reason` | The latest takedown's reason. |
 | `reportId` | Optional. The report that led to the latest takedown. |
+| `payloadHash` | Optional. The `payloadHash` of that report, when a report action made the latest takedown and the report had one. |
+| `reportReasons` | Optional. That report's reason codes, as the report stores them (`["copyright", "spam"]`), when a report action made the latest takedown. |
 | `history` | Append-only list of `{action: takedown\|lift, by, at, reason, reportId?, scope}`. |
 
 Rules:
 
 - **Never deleted.** A lift sets `state=lifted` and appends to `history`.
 - **Repeat takedowns.** Taking down an active uuid again is idempotent. The
-  item stays active from its first `since`, `reason` and `reportId` take the
-  new values, and the history grows. A takedown after a lift starts a new
+  item stays active from its first `since`, `reason`, `reportId`,
+  `payloadHash` and `reportReasons` take the new takedown's values (latest
+  wins, so a direct PUT clears `payloadHash` and `reportReasons`), and the
+  history grows. A takedown after a lift starts a new
   `since`.
 - **Concurrent writes.** Every write is a read-modify-write guarded by the
   item's `version` (a conditional put). A concurrent change is re-read and
@@ -301,9 +305,11 @@ characters.
   returned unchanged. Returns 404 if the uuid was never taken down.
 - `GET /moderation/v1/takedowns?state=active|lifted` lists items, `active` by
   default, oldest `since` first. Returns `{"takedowns": [...]}`. This route
-  scans the table, so it has no paging.
+  scans the table, so it has no paging. A [takedown reader](#reader-the-catalog-node)
+  gets a narrower view of the active list.
 - `PATCH /moderation/v1/reports/{id}` with `takedown`, on a report that has a
-  `policyId`, also records a takedown of that uuid with the report's ID. The
+  `policyId`, also records a takedown of that uuid with the report's ID,
+  `payloadHash` (if any) and reason codes. The
   takedown's reason is the moderator's note, cut to 1,024 characters, or
   `report <id>` when there is no note. It is written after the action events
   are delivered and before the report is stored as actioned. If the takedown
@@ -317,6 +323,50 @@ characters.
 
 A store failure on these routes returns 503. A concurrent change that is still
 racing after the retries also returns 503 ("takedown kept changing").
+
+### Reader: the catalog node
+
+`GET /moderation/v1/takedowns?state=active` (or with no `state`) also accepts
+a service CWT whose client id is listed in `MODERATION_TAKEDOWN_READER_IDS`.
+Production lists `catalog-node`. The token is checked exactly as a suspension
+reader's: `sub` `client:<id>`, role `service-account`, `<id>` in `aud`, and
+`aud` also containing `MEDIA_PLATFORM_AUDIENCE`. Any other service client gets
+403 and a token minted for another server gets 401. A reader may only list
+active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
+
+```json
+{
+  "complete": true,
+  "takedowns": [
+    {
+      "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b",
+      "decidedAt": 1796515200,
+      "reportId": "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+      "payloadHash": "4f8a0c1e…64 lowercase hex…",
+      "reportReasons": ["copyright"]
+    }
+  ]
+}
+```
+
+- `policyId` is the lowercase canonical uuid, and the list is sorted by it.
+- `decidedAt` is the item's `since` in Unix seconds: when the current
+  takedown began.
+- `reportId`, `payloadHash` and `reportReasons` are omitted, not null, when
+  absent. A direct moderator takedown has no `payloadHash` or
+  `reportReasons`.
+- The view never carries `history`, the moderator (`by`), any account
+  subject, or the free-text `reason`. The node logs what it reads.
+- **The list is always complete.** It is served from a fresh scan of the
+  table, never from this instance's in-memory list, so a takedown or lift on
+  any instance shows at once. There is no paging: the body is the whole active
+  list, with `complete: true`.
+- **Never a partial list.** If the scan cannot finish (a store error, or more
+  than 30 seconds) the answer is 503, with no takedowns at all. A reader must
+  keep its previous list on any non-200.
+- **Lifts are inferred from absence.** A lifted uuid is simply not in the
+  list. A reader that held it should treat it as lifted once a 200 with
+  `complete: true` no longer contains it.
 
 ### Creator requests
 
@@ -558,6 +608,7 @@ signer does: `production/start.sh` exports `AWS_PROFILE=arks-prod`,
 MODERATION_INTAKE=on                              # off (default) | on
 MODERATION_REPORTS_TABLE=prod-moderation-reports  # required when on
 MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may read suspensions; empty = none
+MODERATION_TAKEDOWN_READER_IDS=catalog-node       # service clients that may list active takedowns; empty = none
 MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also required in a suspension reader token's aud
 MODERATION_STATUS_INDEX=status-received_at-index  # default shown
 MODERATION_EXPECTED_AUD=arkavo                    # default shown

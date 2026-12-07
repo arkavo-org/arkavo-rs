@@ -1192,6 +1192,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if s.suspension_readers.is_empty() {
                 warn!("MODERATION_SUSPENSION_READER_IDS is empty: no service can read suspensions");
             }
+            if takedowns.is_some() && s.takedown_readers.is_empty() {
+                warn!("MODERATION_TAKEDOWN_READER_IDS is empty: no service can read takedowns");
+            }
             info!(
                 "Moderation intake enabled, table={}, issuer={}",
                 s.table, s.issuer
@@ -1201,6 +1204,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 suspensions: Arc::new(suspensions),
                 suspension_readers: s.suspension_readers,
                 suspension_reader_audience: s.suspension_reader_audience,
+                takedown_readers: s.takedown_readers,
                 verifier: moderation::auth::SessionVerifier {
                     issuer: s.issuer,
                     audience: s.audience,

@@ -11,7 +11,8 @@
 //! - `PUT    /moderation/v1/takedowns/:policy_uuid`  moderators take a TDF
 //!   policy uuid down; key release refuses it (with `MODERATION_TAKEDOWNS_TABLE`)
 //! - `DELETE /moderation/v1/takedowns/:policy_uuid`  moderators lift it
-//! - `GET    /moderation/v1/takedowns?state=active|lifted`  moderators list them
+//! - `GET    /moderation/v1/takedowns?state=active|lifted`  moderators list them;
+//!   listed service clients (the catalog node) read the complete active list
 
 use super::auth::{AuthError, SessionVerifier};
 use super::report::{
@@ -124,8 +125,10 @@ pub struct ModerationState {
     pub verifier: SessionVerifier,
     /// Service clients that may read suspensions.
     pub suspension_readers: HashSet<String>,
-    /// Required in a suspension reader's token `aud` (this server).
+    /// Required in a suspension or takedown reader's token `aud` (this server).
     pub suspension_reader_audience: String,
+    /// Service clients that may list active takedowns.
+    pub takedown_readers: HashSet<String>,
     pub limiter: Arc<dyn RateLimiter>,
     pub notifier: Arc<dyn Notifier>,
     /// Kept this long after a report is resolved.
@@ -326,6 +329,58 @@ impl ModerationState {
 
     async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
         self.verifier.moderator(headers).await
+    }
+
+    /// A moderator, or a listed takedown reader. A service token is checked
+    /// exactly as a suspension reader's (same verifier, audience and client
+    /// id rules); any other token must be a moderator's.
+    async fn takedown_caller(&self, headers: &HeaderMap) -> Result<TakedownCaller, AuthError> {
+        match self
+            .verifier
+            .service_client(
+                headers,
+                &self.takedown_readers,
+                &self.suspension_reader_audience,
+            )
+            .await
+        {
+            Ok(_) => Ok(TakedownCaller::Reader),
+            // A verified service client that is not listed.
+            Err(AuthError::Forbidden) => Err(AuthError::Forbidden),
+            Err(AuthError::KeySet) => Err(AuthError::KeySet),
+            Err(AuthError::Unauthenticated) => {
+                self.moderator(headers).await.map(TakedownCaller::Moderator)
+            }
+        }
+    }
+}
+
+enum TakedownCaller {
+    Moderator(String),
+    /// A listed service client: it may only list active takedowns.
+    Reader,
+}
+
+/// A takedown caller that must be a moderator: a takedown reader gets 403.
+async fn takedown_moderator(
+    state: &ModerationState,
+    headers: &HeaderMap,
+) -> Result<String, Option<AuthError>> {
+    match state.takedown_caller(headers).await {
+        Ok(TakedownCaller::Moderator(m)) => Ok(m),
+        Ok(TakedownCaller::Reader) => Err(None),
+        Err(e) => Err(Some(e)),
+    }
+}
+
+/// The refusal for [`takedown_moderator`]: `None` is a takedown reader.
+fn takedown_denied(e: Option<AuthError>) -> Response {
+    match e {
+        None => err_json(
+            StatusCode::FORBIDDEN,
+            "a takedown reader may only list active takedowns",
+        ),
+        Some(e) => auth_fail(e),
     }
 }
 
@@ -570,13 +625,18 @@ pub async fn update_report(
                     .as_deref()
                     .map(|n| n.chars().take(takedown::MAX_REASON_LEN).collect())
                     .unwrap_or_else(|| format!("report {}", next.id));
-                match takedown::take_down(
+                let origin = takedown::Origin {
+                    report_id: Some(next.id.clone()),
+                    payload_hash: next.payload_hash.clone(),
+                    report_reasons: Some(next.reasons.clone()),
+                };
+                match takedown::take_down_by(
                     t.store.as_ref(),
                     policy,
                     &moderator,
                     now,
                     &reason,
-                    Some(&next.id),
+                    &origin,
                 )
                 .await
                 {
@@ -826,9 +886,10 @@ pub async fn list_takedowns(
     headers: HeaderMap,
     Query(params): Query<TakedownListParams>,
 ) -> Response {
-    if let Err(e) = state.moderator(&headers).await {
-        return auth_fail(e);
-    }
+    let caller = match state.takedown_caller(&headers).await {
+        Ok(c) => c,
+        Err(e) => return auth_fail(e),
+    };
     let wanted = match params.state.as_deref() {
         None => takedown::State::Active,
         Some(s) => match takedown::State::parse(s) {
@@ -836,10 +897,49 @@ pub async fn list_takedowns(
             None => return err_json(StatusCode::BAD_REQUEST, "unknown state"),
         },
     };
+    if let TakedownCaller::Reader = caller {
+        if wanted != takedown::State::Active {
+            return err_json(
+                StatusCode::FORBIDDEN,
+                "a takedown reader may only list active takedowns",
+            );
+        }
+        return reader_list(takedowns(&state).store.as_ref()).await;
+    }
     match takedowns(&state).store.scan(Some(wanted)).await {
         Ok(items) => Json(json!({ "takedowns": items })).into_response(),
         Err(e) => takedown_fail(e),
     }
+}
+
+/// The reader's view: the complete active list from a fresh scan, never the
+/// in-memory map, sorted by policy uuid. Only what an enforcer needs: no
+/// history, no moderator, no free-text reason. A scan that cannot finish is
+/// a 503, never a partial list, because the reader treats absence as a lift.
+async fn reader_list(store: &dyn TakedownStore) -> Response {
+    let mut items = match takedown::scan_active(store).await {
+        Ok(items) => items,
+        Err(e) => return takedown_fail(e),
+    };
+    items.sort_by(|a, b| a.policy_uuid.cmp(&b.policy_uuid));
+    let takedowns: Vec<Value> = items
+        .iter()
+        .filter(|t| t.is_active())
+        .map(|t| {
+            let mut v = json!({ "policyId": t.policy_uuid, "decidedAt": t.since });
+            if let Some(r) = &t.report_id {
+                v["reportId"] = json!(r);
+            }
+            if let Some(h) = &t.payload_hash {
+                v["payloadHash"] = json!(h);
+            }
+            if let Some(r) = &t.report_reasons {
+                v["reportReasons"] = json!(r);
+            }
+            v
+        })
+        .collect();
+    Json(json!({ "complete": true, "takedowns": takedowns })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -858,9 +958,9 @@ pub async fn put_takedown(
     Path(policy_uuid): Path<String>,
     body: Bytes,
 ) -> Response {
-    let moderator = match state.moderator(&headers).await {
+    let moderator = match takedown_moderator(&state, &headers).await {
         Ok(m) => m,
-        Err(e) => return auth_fail(e),
+        Err(e) => return takedown_denied(e),
     };
     let Some(policy) = takedown::strict_uuid(&policy_uuid) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid policy uuid");
@@ -909,9 +1009,9 @@ pub async fn lift_takedown(
     Path(policy_uuid): Path<String>,
     body: Bytes,
 ) -> Response {
-    let moderator = match state.moderator(&headers).await {
+    let moderator = match takedown_moderator(&state, &headers).await {
         Ok(m) => m,
-        Err(e) => return auth_fail(e),
+        Err(e) => return takedown_denied(e),
     };
     let Some(policy) = takedown::strict_uuid(&policy_uuid) else {
         return err_json(StatusCode::BAD_REQUEST, "invalid policy uuid");
@@ -1007,6 +1107,7 @@ mod tests {
     }
 
     const READER: &str = "opentdf-platform";
+    const NODE: &str = "catalog-node";
     const PLATFORM_AUD: &str = "https://platform.arkavo.net";
 
     fn harness(hourly: u64) -> Harness {
@@ -1026,6 +1127,7 @@ mod tests {
             suspensions: suspensions.clone(),
             suspension_readers: HashSet::from([READER.to_string()]),
             suspension_reader_audience: PLATFORM_AUD.into(),
+            takedown_readers: HashSet::from([NODE.to_string()]),
             verifier: SessionVerifier {
                 issuer: ISS.into(),
                 audience: "arkavo".into(),
@@ -2873,5 +2975,241 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(h.takedown_list.taken_down(POLICY).is_some());
+    }
+
+    // ---- Takedown reader (catalog node) ----
+
+    async fn put_direct(h: &Harness, policy: &str) {
+        let (status, _, _) = call(
+            &h.app,
+            "PUT",
+            &takedown_uri(policy),
+            Some(&token(MODERATOR)),
+            Some(json!({"reason": "private moderator note"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_listed_service_reader_gets_the_complete_active_list() {
+        let h = harness(20);
+        let later = "ffffffff-0000-4000-8000-000000000000";
+        let earlier = "00000000-aaaa-4000-8000-000000000000";
+        let lifted = "77777777-7777-4777-8777-777777777777";
+        put_direct(&h, later).await;
+        put_direct(&h, earlier).await;
+        put_direct(&h, lifted).await;
+        call(
+            &h.app,
+            "DELETE",
+            &takedown_uri(lifted),
+            Some(&token(MODERATOR)),
+            Some(json!({"reason": "appeal"})),
+        )
+        .await;
+        let (status, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["complete"], true);
+        let items = body["takedowns"].as_array().unwrap();
+        // Sorted by policyId; the lifted one is absent.
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|t| t["policyId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![earlier, later]);
+        for t in items {
+            let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+            assert_eq!(keys, vec!["decidedAt", "policyId"], "{t}");
+            assert!(t["decidedAt"].is_i64());
+        }
+        let text = body.to_string();
+        for leak in [
+            "history",
+            "\"by\"",
+            "reason\"",
+            MODERATOR,
+            "private moderator note",
+        ] {
+            assert!(!text.contains(leak), "{leak} in {text}");
+        }
+        // The default state is active too.
+        let (status, _, same) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(same, body);
+    }
+
+    #[tokio::test]
+    async fn the_reader_list_comes_from_the_store_not_the_cache() {
+        let h = harness(20);
+        // Written by another instance: in the table, not in this one's map.
+        let item = takedown::Takedown::taken_down(None, POLICY, "m", 5, "r", None);
+        h.takedown_store.put(&item, None).await.unwrap();
+        assert!(h.takedown_list.taken_down(POLICY).is_none());
+        let (_, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        assert_eq!(
+            body["takedowns"],
+            json!([{"policyId": POLICY, "decidedAt": 5}])
+        );
+    }
+
+    #[tokio::test]
+    async fn only_listed_service_clients_read_takedowns() {
+        let h = harness(20);
+        let uri = "/moderation/v1/takedowns?state=active";
+        // Listed for suspensions, not takedowns.
+        let (status, _, body) = call(&h.app, "GET", uri, Some(&service_token(READER)), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.get("takedowns").is_none());
+        // A token minted for another resource server is not this server's.
+        let other_aud = service_token_for(NODE, &[NODE, "https://other.example"]);
+        assert_eq!(
+            call(&h.app, "GET", uri, Some(&other_aud), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // A person who is not a moderator.
+        assert_eq!(
+            call(&h.app, "GET", uri, Some(&token(VIEWER)), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&h.app, "GET", uri, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reader_cannot_list_lifted_takedowns_or_write() {
+        let h = harness(20);
+        let node = service_token(NODE);
+        let (status, _, _) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=lifted",
+            Some(&node),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for method in ["PUT", "DELETE"] {
+            let (status, _, _) = call(
+                &h.app,
+                method,
+                &takedown_uri(POLICY),
+                Some(&node),
+                Some(json!({"reason": "r"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+        }
+        assert!(h.takedown_store.items.lock().unwrap().is_empty());
+        // Moderators keep the full response.
+        put_direct(&h, POLICY).await;
+        let (_, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&token(MODERATOR)),
+            None,
+        )
+        .await;
+        assert!(body.get("complete").is_none());
+        assert_eq!(body["takedowns"][0]["history"][0]["by"], MODERATOR);
+    }
+
+    #[tokio::test]
+    async fn a_reader_gets_503_never_a_partial_list() {
+        let h = harness(20);
+        put_direct(&h, POLICY).await;
+        *h.takedown_store.fail.lock().unwrap() = true;
+        let (status, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.get("takedowns").is_none());
+        assert!(body.get("complete").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_report_takedown_carries_its_payload_hash_and_reasons() {
+        let h = harness(20);
+        let mut p = payload(REPORT_ID);
+        p["policyId"] = json!(POLICY);
+        p["reasons"] = json!(["copyright", "spam"]);
+        call(
+            &h.app,
+            "POST",
+            "/moderation/v1/reports",
+            Some(&token(VIEWER)),
+            Some(p),
+        )
+        .await;
+        let id = REPORT_ID.to_lowercase();
+        let (status, _, _) = call(
+            &h.app,
+            "PATCH",
+            &format!("/moderation/v1/reports/{id}"),
+            Some(&token(MODERATOR)),
+            Some(json!({"status": "actioned", "actions": ["takedown"], "note": "private"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
+        assert_eq!(item.payload_hash.as_deref(), Some(PAYLOAD_HASH));
+        assert_eq!(
+            item.report_reasons,
+            Some(vec![
+                crate::modules::moderation::report::Reason::Copyright,
+                crate::modules::moderation::report::Reason::Spam
+            ])
+        );
+        let (_, _, body) = call(
+            &h.app,
+            "GET",
+            "/moderation/v1/takedowns?state=active",
+            Some(&service_token(NODE)),
+            None,
+        )
+        .await;
+        assert_eq!(
+            body,
+            json!({"complete": true, "takedowns": [{
+                "policyId": POLICY,
+                "decidedAt": item.since,
+                "reportId": id,
+                "payloadHash": PAYLOAD_HASH,
+                "reportReasons": ["copyright", "spam"]
+            }]})
+        );
+        // A direct re-takedown has neither: latest wins.
+        put_direct(&h, POLICY).await;
+        let (item, _) = h.takedown_store.items.lock().unwrap()[POLICY].clone();
+        assert_eq!((item.payload_hash, item.report_reasons), (None, None));
     }
 }

@@ -286,6 +286,7 @@ export MODERATION_REPORTS_TABLE=prod-moderation-reports  # DynamoDB table (repor
 export MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may GET suspensions (platform publishing_status); their token aud must also contain MEDIA_PLATFORM_AUDIENCE
 export MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local; production uses AWS DynamoDB via arks-prod (docs/moderation.md)
 export MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns  # with MODERATION_INTAKE=on: takedowns by TDF policy uuid, refused at FairPlay key release; unset -> off (no check). First load must succeed or arks does not start
+export MODERATION_TAKEDOWN_READER_IDS=catalog-node      # service clients that may GET the active takedown list (same token rules as suspension readers, aud must contain MEDIA_PLATFORM_AUDIENCE); empty -> none
 export TAKEDOWN_REFRESH_SECS=30                        # full-table scan interval (>= 1); a failure keeps the last list
 export TAKEDOWN_STALE_ALARM_SECS=300                   # failed refreshes past this age log ERROR "takedown list stale" (the alarm)
 
@@ -401,7 +402,7 @@ The server implements a TDF3-based DRM system for HLS/DASH streaming media. Each
 - `GET /moderation/v1/suspensions/:subject` - Platform reads an account's publishing suspension (service CWT; 200 `suspended` true/false, never 404; 503 when the intake is off)
 - `DELETE /moderation/v1/suspensions/:subject` - Moderator lifts a suspension (`{"reason"}` required; recorded, never deleted; never their own account)
 - `PUT|DELETE /moderation/v1/takedowns/:policyUuid` - Moderator takes a TDF policy uuid down (`{reason, reportId?}`) or lifts it (`{reason}`); lowercase canonical uuid; one item per uuid, `scope` always `all`, never deleted, history appended (`MODERATION_TAKEDOWNS_TABLE` set)
-- `GET /moderation/v1/takedowns?state=active|lifted` - Moderator lists takedowns
+- `GET /moderation/v1/takedowns?state=active|lifted` - Moderator lists takedowns (full items). A listed takedown reader (service CWT, `MODERATION_TAKEDOWN_READER_IDS`) may list `active` only and gets `{"complete":true,"takedowns":[{policyId, decidedAt, reportId?, payloadHash?, reportReasons?}]}` sorted by `policyId`, from a fresh scan (503 rather than a partial list; lifts are inferred from absence); PUT/DELETE/`lifted` are 403 for it
 - Reports take an optional `policyId` (lowercase uuid; may be the only target); actioning one with `takedown` also takes the uuid down. `fromCreator` (unverified: reporter's `sub` equals `blockedPublicID`) is stored and filterable with `GET /moderation/v1/reports?fromCreator=true`; it triggers nothing
 
 **Owner KAS Endpoints** (`OWNER_KAS=on`, see `docs/owner-kas.md`): a relay, never an access decision

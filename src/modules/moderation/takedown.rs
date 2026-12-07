@@ -5,6 +5,7 @@
 //! memory, refreshed by a full scan every `TAKEDOWN_REFRESH_SECS`, so key
 //! release checks a takedown with no I/O. See `docs/moderation.md`.
 
+use super::report::Reason;
 use super::store::StoreError;
 use async_trait::async_trait;
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -27,7 +28,7 @@ const WRITE_ATTEMPTS: usize = 3;
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The active items, within [`SCAN_TIMEOUT`].
-async fn scan_active(store: &dyn TakedownStore) -> Result<Vec<Takedown>, StoreError> {
+pub async fn scan_active(store: &dyn TakedownStore) -> Result<Vec<Takedown>, StoreError> {
     tokio::time::timeout(SCAN_TIMEOUT, store.scan(Some(State::Active)))
         .await
         .unwrap_or_else(|_| Err(StoreError::Unavailable("scan timed out".into())))
@@ -94,8 +95,36 @@ pub struct Takedown {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
+    /// The latest takedown's report's `payloadHash`, when a report action
+    /// took it down and the report had one. Direct takedowns have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_hash: Option<String>,
+    /// The latest takedown's report's reason codes, as the report stores
+    /// them, when a report action took it down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_reasons: Option<Vec<Reason>>,
     #[serde(default)]
     pub history: Vec<HistoryEntry>,
+}
+
+/// What decided a takedown. `reportId`, `payloadHash` and `reportReasons`
+/// on the item always describe the latest takedown, so a re-takedown
+/// replaces all three (latest wins, absence included).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub report_id: Option<String>,
+    pub payload_hash: Option<String>,
+    pub report_reasons: Option<Vec<Reason>>,
+}
+
+impl Origin {
+    /// A moderator's direct takedown, naming at most a report ID.
+    pub fn direct(report_id: Option<&str>) -> Self {
+        Self {
+            report_id: report_id.map(str::to_string),
+            ..Self::default()
+        }
+    }
 }
 
 impl Takedown {
@@ -103,9 +132,8 @@ impl Takedown {
         self.state == State::Active
     }
 
-    /// The item after a moderator takes the uuid down. Taking down an active
-    /// item again is idempotent: it stays active from its first `since` and
-    /// the new takedown is appended to its history.
+    /// [`Self::taken_down_by`] for a direct takedown naming at most a report.
+    #[cfg(test)]
     pub fn taken_down(
         existing: Option<Takedown>,
         policy_uuid: &str,
@@ -114,12 +142,33 @@ impl Takedown {
         reason: &str,
         report_id: Option<&str>,
     ) -> Takedown {
+        Self::taken_down_by(
+            existing,
+            policy_uuid,
+            by,
+            at,
+            reason,
+            &Origin::direct(report_id),
+        )
+    }
+
+    /// The item after a moderator takes the uuid down. Taking down an active
+    /// item again is idempotent: it stays active from its first `since` and
+    /// the new takedown is appended to its history.
+    pub fn taken_down_by(
+        existing: Option<Takedown>,
+        policy_uuid: &str,
+        by: &str,
+        at: i64,
+        reason: &str,
+        origin: &Origin,
+    ) -> Takedown {
         let entry = HistoryEntry {
             action: HistoryAction::Takedown,
             by: by.to_string(),
             at,
             reason: reason.to_string(),
-            report_id: report_id.map(str::to_string),
+            report_id: origin.report_id.clone(),
             scope: SCOPE_ALL.to_string(),
         };
         let mut t = existing.unwrap_or_else(|| Takedown {
@@ -129,6 +178,8 @@ impl Takedown {
             since: at,
             reason: String::new(),
             report_id: None,
+            payload_hash: None,
+            report_reasons: None,
             history: Vec::new(),
         });
         if !t.is_active() {
@@ -138,7 +189,9 @@ impl Takedown {
         // A moderator's takedown overrides any narrower scope.
         t.scope = SCOPE_ALL.to_string();
         t.reason = reason.to_string();
-        t.report_id = report_id.map(str::to_string);
+        t.report_id = origin.report_id.clone();
+        t.payload_hash = origin.payload_hash.clone();
+        t.report_reasons = origin.report_reasons.clone();
         t.history.push(entry);
         t
     }
@@ -196,17 +249,31 @@ pub async fn take_down(
     reason: &str,
     report_id: Option<&str>,
 ) -> Result<Takedown, StoreError> {
+    take_down_by(
+        store,
+        policy_uuid,
+        by,
+        at,
+        reason,
+        &Origin::direct(report_id),
+    )
+    .await
+}
+
+/// [`take_down`] with everything known about what decided it.
+pub async fn take_down_by(
+    store: &dyn TakedownStore,
+    policy_uuid: &str,
+    by: &str,
+    at: i64,
+    reason: &str,
+    origin: &Origin,
+) -> Result<Takedown, StoreError> {
     for _ in 0..WRITE_ATTEMPTS {
         let loaded = store.get(policy_uuid).await?;
         let version = loaded.as_ref().map(|(_, v)| *v);
-        let next = Takedown::taken_down(
-            loaded.map(|(t, _)| t),
-            policy_uuid,
-            by,
-            at,
-            reason,
-            report_id,
-        );
+        let next =
+            Takedown::taken_down_by(loaded.map(|(t, _)| t), policy_uuid, by, at, reason, origin);
         match store.put(&next, version).await {
             Ok(()) => return Ok(next),
             Err(StoreError::StatusChanged) => continue,
@@ -640,6 +707,43 @@ mod tests {
         assert_eq!(store.items.lock().unwrap()[U].1, 4);
     }
 
+    #[test]
+    fn report_details_describe_the_latest_takedown() {
+        let from_report = Origin {
+            report_id: Some("r1".into()),
+            payload_hash: Some("ab".repeat(32)),
+            report_reasons: Some(vec![Reason::Copyright, Reason::Spam]),
+        };
+        let t = Takedown::taken_down_by(None, U, "m", 1, "r", &from_report);
+        assert_eq!(t.payload_hash, from_report.payload_hash);
+        assert_eq!(t.report_reasons, from_report.report_reasons);
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(
+            json["reportReasons"],
+            serde_json::json!(["copyright", "spam"])
+        );
+        // A later report replaces them.
+        let later = Origin {
+            report_id: Some("r2".into()),
+            payload_hash: None,
+            report_reasons: Some(vec![Reason::Violence]),
+        };
+        let t = Takedown::taken_down_by(Some(t), U, "m", 2, "r", &later);
+        assert_eq!(t.report_id.as_deref(), Some("r2"));
+        assert_eq!(t.payload_hash, None);
+        assert_eq!(t.report_reasons, Some(vec![Reason::Violence]));
+        // A direct takedown has neither.
+        let t = Takedown::taken_down(Some(t), U, "m", 3, "r", None);
+        assert_eq!(
+            (t.report_id, t.payload_hash, t.report_reasons),
+            (None, None, None)
+        );
+        // Items stored before these fields still read.
+        let mut v = serde_json::to_value(Takedown::taken_down(None, U, "m", 1, "r", None)).unwrap();
+        v.as_object_mut().unwrap().remove("payloadHash");
+        assert!(serde_json::from_value::<Takedown>(v).is_ok());
+    }
+
     #[tokio::test]
     async fn a_stale_version_is_refused_by_the_store() {
         let store = MemoryTakedownStore::default();
@@ -786,7 +890,16 @@ mod dynamodb_local {
         assert_eq!(store.put(&t, None).await, Err(StoreError::StatusChanged));
         assert_eq!(store.put(&t, Some(5)).await, Err(StoreError::StatusChanged));
         take_down(&store, a, "m2", 20, "again", None).await.unwrap();
-        take_down(&store, b, "m1", 30, "other", None).await.unwrap();
+        let origin = Origin {
+            report_id: Some("r2".into()),
+            payload_hash: Some("ab".repeat(32)),
+            report_reasons: Some(vec![Reason::Copyright]),
+        };
+        let from_report = take_down_by(&store, b, "m1", 30, "other", &origin)
+            .await
+            .unwrap();
+        assert_eq!(store.get(b).await.unwrap().unwrap().0, from_report);
+        assert_eq!(from_report.payload_hash, origin.payload_hash);
         assert!(matches!(
             lift(&store, b, "m1", 40, "appeal").await.unwrap(),
             LiftOutcome::Lifted(_)
