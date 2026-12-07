@@ -273,6 +273,7 @@ export CHAIN_RPC_URL=ws://chain.arkavo.net          # Optional, disables chain v
 export OPENTDF_PLATFORM_URL=https://platform.svc:8443  # Upstream platform base URL
 export KAS_PROXY_MODE=connect                          # off | connect | rest | both
 export AUTHZ_PROXY=on                                  # Forward /authorization.v2.* to platform (independent of KAS_PROXY_MODE)
+export AUTHZ_PROXY_SERVICE_CLIENT_IDS=catalog-node     # Service clients allowed GetDecisionMultiResource (entity chain); persons get GetDecision about themselves only; empty = none (docs/platform-proxy.md)
 
 # NanoTDF /ws token audience
 export NTDF_EXPECTED_AUDIENCE=https://platform.arkavo.net  # Exact-match `aud` on /ws CWTs; default shown
