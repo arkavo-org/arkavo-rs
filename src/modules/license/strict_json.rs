@@ -109,4 +109,25 @@ mod tests {
             assert!(!has_unique_keys(bad.as_bytes()), "{bad}");
         }
     }
+
+    /// RUSTSEC-2026-0650: a deeply nested raw-value payload is an error, not a
+    /// stack overflow, on a stack the size of a tokio worker's.
+    #[test]
+    fn a_nested_raw_value_payload_is_refused_without_overflow() {
+        let mut nested = "1".to_string();
+        for _ in 0..80 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || serde_json::from_str::<serde_json::Value>(&nested).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed);
+        assert!(!has_unique_keys(b"[[[[1]]]]x"));
+    }
 }
