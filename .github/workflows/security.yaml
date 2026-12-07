@@ -4,7 +4,7 @@ name: Security
 # (hosting: 30 days for high). Tracked in #135.
 #
 # osv-scanner reads Cargo.lock and matches it against OSV, which carries RustSec
-# advisories, NVD CVEs and GitHub advisories. The gate fails on CRITICAL/HIGH
+# advisories, NVD CVEs and GitHub advisories. The gate fails on CRITICAL, HIGH and unrated
 # findings that are not waived in osv-scanner.toml; waivers last 30 days at most.
 # A failing run on a release tag is the gate evidence; protect release tags or
 # check the run before publishing the release.
@@ -38,6 +38,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The gate reads every committed version of osv-scanner.toml (--history).
+          fetch-depth: 0
 
       - name: Resolve Cargo.lock
         run: |
@@ -62,8 +64,28 @@ jobs:
             --output-file=osv-results.json
             --all-packages
 
-      - name: Gate on CRITICAL and HIGH findings
-        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30
+      # The same scan with no waivers, so the gate can check that every "Unrated."
+      # waiver still covers an unrated finding. osv-scanner reads osv-scanner.toml
+      # beside the lockfile on its own, so pass an empty config explicitly.
+      - name: Empty waiver config for the unwaived scan
+        run: ': > osv-no-waivers.toml'
+
+      - name: Scan the lockfile without waivers
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --lockfile=Cargo.lock
+            --config=osv-no-waivers.toml
+            --format=json
+            --output-file=osv-unwaived.json
+            --all-packages
+
+      - name: Test the gate
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      - name: Gate on CRITICAL, HIGH and unrated findings
+        run: python3 -I .github/scripts/osv_gate.py osv-results.json --config osv-scanner.toml --max-waiver-days 30 --history --unwaived osv-unwaived.json
 
       - name: Keep the scan results
         if: ${{ !cancelled() }}
@@ -72,6 +94,7 @@ jobs:
           name: osv-scan-results
           path: |
             osv-results.json
+            osv-unwaived.json
             Cargo.lock
           if-no-files-found: ignore
 

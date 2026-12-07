@@ -5,12 +5,22 @@ Usage: osv_gate.py RESULTS.json [--config osv-scanner.toml] [--max-waiver-days N
 
 Policy (C2PA Generator Product Security Requirements, O.3/O.4 Level 1):
   * Any finding rated CRITICAL (CVSS >= 9.0) or HIGH (CVSS >= 7.0) fails the gate.
-    Lower severities are printed but do not fail it.
-  * A finding with no usable rating is printed as a warning and does not fail the gate.
+    MEDIUM and LOW are printed but do not fail it.
+  * A finding with no usable rating also fails the gate (new advisories are often
+    published before anyone scores them), except an informational "unmaintained"
+    notice, which is printed as a warning, as cargo audit and cargo-deny do.
   * Waivers live in osv-scanner.toml. osv-scanner drops a waived finding from its
-    results until `ignoreUntil` passes, so an expired waiver fails the gate again
-    with no extra logic here. This script also lints the waiver file, because
-    osv-scanner treats an entry without `ignoreUntil` as permanent.
+    results until `ignoreUntil` passes. This script lints the waiver file, because
+    osv-scanner treats an entry without `ignoreUntil` as permanent, and fails on an
+    expired waiver even when its finding is gone, so the file never keeps stale entries.
+  * A waiver for a rated finding ends at most N days after detection and cannot be
+    renewed. A waiver for an unrated finding (reason starts "Unrated.") ends at most
+    7 days after detection and cannot be renewed; past that only a named exception
+    ("Exception <short-name> approved YYYY-MM-DD: <issue comment URL>", the owner's
+    approval per advisory) is accepted, ending at most 30 days after its approval.
+    With --history the earliest detection date ever committed for an id governs, and
+    the earliest approval date committed for each decision link, so a later date
+    renews nothing; an exception is extended only by a new decision (a new link).
 
 Exit status: 0 pass, 1 gate failed, 2 bad input (missing results, nothing scanned,
 or a waiver that breaks policy).
@@ -21,11 +31,14 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tomllib
 
 CRITICAL_MIN = 9.0
 HIGH_MIN = 7.0
+# UNKNOWN: no CVSS score and no text rating.
+FAILING_LEVELS = ("CRITICAL", "HIGH", "UNKNOWN")
 LABEL_RANK = {"UNKNOWN": 0, "LOW": 1, "MODERATE": 2, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 DETECTED_RE = re.compile(r"\bdetected:?\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
 
@@ -38,6 +51,16 @@ def level_from_score(score):
     if score >= 4.0:
         return "MEDIUM"
     return "LOW"
+
+
+def unmaintained(group, vulns_by_id):
+    """True when every advisory in the group is an informational "unmaintained" notice."""
+    ids = group.get("ids", [])
+    return bool(ids) and all(
+        any(((a.get("database_specific") or {}).get("informational")) == "unmaintained"
+            for a in (vulns_by_id.get(vid) or {}).get("affected") or [])
+        for vid in ids
+    )
 
 
 def group_level(group, vulns_by_id):
@@ -74,6 +97,8 @@ def collect(results_path):
             vulns_by_id = {v.get("id"): v for v in pkg.get("vulnerabilities") or []}
             for group in pkg.get("groups") or []:
                 level, score = group_level(group, vulns_by_id)
+                if level == "UNKNOWN" and unmaintained(group, vulns_by_id):
+                    level = "UNMAINTAINED"
                 findings.append({
                     "level": level,
                     "score": score,
@@ -84,12 +109,121 @@ def collect(results_path):
     return findings, scanned
 
 
-def lint_waivers(config_path, max_days):
-    """Return a list of policy violations in the waiver file."""
+UNRATED_DAYS = 7
+EXCEPTION_DAYS = 30
+# A named exception, approved by the owner per advisory and recorded in a private issue;
+# the public file carries only the tag and the bare link to the decision.
+EXCEPTION_RE = re.compile(
+    r"\bException ([a-z0-9][a-z0-9-]{0,62}) approved (\d{4}-\d{2}-\d{2}): "
+    r"(https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\d+#issuecomment-\d+)(?=[\s.;]|$)"
+)
+
+
+def waiver_kind(reason):
+    """"exception", "unrated" or "rated". Exceptions are for unrated advisories only."""
+    if reason.startswith("Unrated."):
+        return "exception" if EXCEPTION_RE.search(reason) else "unrated"
+    return "rated"
+
+
+def load_waivers(config_path):
     if not config_path or not os.path.exists(config_path):
-        return []
+        return {}
     with open(config_path, "rb") as fh:
-        config = tomllib.load(fh)
+        return tomllib.load(fh)
+
+
+def history_texts(config_path):
+    """Every committed version of the waiver file. Needs the full history
+    (checkout fetch-depth 0).
+
+    A waiver cannot be renewed by writing a later date: the earliest detection date
+    ever committed for an id governs, and so does the earliest approval date ever
+    committed for an exception's decision link.
+    """
+    try:
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise RuntimeError(f"cannot read the history of {config_path}: {e}")
+    if shallow != "false":
+        # A truncated history would hide earlier dates and let a waiver be renewed.
+        raise RuntimeError(
+            f"cannot read the history of {config_path}: the clone is shallow "
+            "(check out with fetch-depth: 0)"
+        )
+    try:
+        revs = subprocess.run(
+            ["git", "log", "--format=%H", "--", config_path],
+            capture_output=True, text=True, check=True,
+        ).stdout.split()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise RuntimeError(f"cannot read the history of {config_path}: {e}")
+    texts = []
+    for rev in revs:
+        shown = subprocess.run(
+            ["git", "show", f"{rev}:{config_path}"], capture_output=True, text=True
+        )
+        if shown.returncode == 0:
+            texts.append(shown.stdout)
+    return texts
+
+
+def earliest_detections(texts):
+    earliest = {}
+    for text in texts:
+        try:
+            config = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        for entry in config.get("IgnoredVulns", []):
+            match = DETECTED_RE.search(str(entry.get("reason", "")))
+            vid = entry.get("id")
+            if not (vid and match):
+                continue
+            try:
+                d = dt.date.fromisoformat(match.group(1))
+            except ValueError:
+                continue
+            earliest[vid] = min(d, earliest.get(vid, d))
+    return earliest
+
+
+def earliest_approvals(texts):
+    """Earliest approval date per (advisory id, decision link) in committed versions."""
+    earliest = {}
+    for text in texts:
+        try:
+            config = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            continue
+        for entry in config.get("IgnoredVulns", []):
+            reason = str(entry.get("reason", ""))
+            m = EXCEPTION_RE.search(reason) if reason.startswith("Unrated.") else None
+            vid = entry.get("id")
+            if not (vid and m):
+                continue
+            try:
+                d = dt.date.fromisoformat(m.group(2))
+            except ValueError:
+                continue
+            key = (vid, m.group(3))
+            earliest[key] = min(d, earliest.get(key, d))
+    return earliest
+
+
+def lint_waivers(config_path, max_days, history=None, approvals=None):
+    """Return a list of policy violations in the waiver file.
+
+    `history` maps advisory id to the earliest detection date committed before;
+    `approvals` maps (id, decision link) to the earliest approval date committed before.
+    An exception is extended only by a new decision (a new link), never by a new date.
+    """
+    config = load_waivers(config_path)
+    history = history or {}
+    approvals = approvals or {}
     problems = []
     today = dt.date.today()
     # A [[PackageOverrides]] entry that ignores a package or its vulnerabilities has no
@@ -99,12 +233,16 @@ def lint_waivers(config_path, max_days):
         name = entry.get("name", "<no name>")
         if entry.get("ignore") is True or (entry.get("vulnerability") or {}).get("ignore") is True:
             problems.append(f"PackageOverrides for {name}: ignoring a package or its vulnerabilities is not allowed; use a dated [[IgnoredVulns]] waiver")
+    seen = set()
     for entry in config.get("IgnoredVulns", []):
         vid = entry.get("id", "<no id>")
         until = entry.get("ignoreUntil")
-        reason = entry.get("reason", "")
+        reason = str(entry.get("reason", ""))
         if not entry.get("id"):
             problems.append("a waiver has no id")
+        if vid in seen:
+            problems.append(f"{vid}: more than one waiver")
+        seen.add(vid)
         if isinstance(until, dt.datetime):
             until = until.date()
         if not isinstance(until, dt.date):
@@ -117,15 +255,77 @@ def lint_waivers(config_path, max_days):
         detected = dt.date.fromisoformat(match.group(1))
         if detected > today:
             problems.append(f"{vid}: detection date {detected} is in the future")
-        # Both bounds: a mistyped year in both dates would otherwise pass the first check.
-        if until > today + dt.timedelta(days=max_days):
-            problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days from today")
-        if until > detected + dt.timedelta(days=max_days):
+        first = min(detected, history.get(vid, detected))
+        if first < detected:
             problems.append(
-                f"{vid}: ignoreUntil {until} is more than {max_days} days after detection {detected}"
+                f"{vid}: detected {first} in an earlier version of {config_path}; "
+                f"keep that date (a waiver is not renewed by a later one)"
             )
         if until <= today:
-            print(f"::notice::Waiver for {vid} expired on {until}; remove it from {config_path}.")
+            problems.append(f"{vid}: waiver expired on {until}; fix the dependency or remove the entry")
+        if until > today + dt.timedelta(days=max_days):
+            problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days from today")
+        kind = waiver_kind(reason)
+        if kind == "rated" and "Exception" in reason:
+            problems.append(f"{vid}: an exception applies only to an Unrated waiver")
+        if kind == "unrated" and re.search(r"\bException\b", reason):
+            problems.append(
+                f'{vid}: malformed exception; use "Exception <short-name> approved YYYY-MM-DD: <issue comment URL>"'
+            )
+        if kind == "exception":
+            m = EXCEPTION_RE.search(reason)
+            approved = dt.date.fromisoformat(m.group(2))
+            earlier = approvals.get((vid, m.group(3)), approved)
+            if earlier < approved:
+                problems.append(
+                    f"{vid}: this decision was recorded as approved {earlier}; keep that date "
+                    "(an exception is extended only by a new decision with its own link)"
+                )
+                approved = earlier
+            if approved > today:
+                problems.append(f"{vid}: exception approval date {approved} is in the future")
+            if approved < first:
+                problems.append(f"{vid}: exception approved {approved}, before detection {first}")
+            if until > approved + dt.timedelta(days=EXCEPTION_DAYS):
+                problems.append(
+                    f"{vid}: ignoreUntil {until} is more than {EXCEPTION_DAYS} days after the exception's approval {approved}"
+                )
+        elif kind == "unrated":
+            if until > first + dt.timedelta(days=UNRATED_DAYS):
+                problems.append(
+                    f"{vid}: ignoreUntil {until} is more than {UNRATED_DAYS} days after detection {first}; "
+                    "fix it, or record a named exception approved by the owner"
+                )
+        elif until > first + dt.timedelta(days=max_days):
+            problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days after detection {first}")
+    return problems
+
+
+def check_unrated_waivers(config_path, unwaived_path):
+    """Unrated waivers and exceptions must still match an unrated finding.
+
+    osv-scanner drops waived findings from the gated results, so only the scan without
+    waivers shows whether an advisory has gained a rating (or a newer alias that has one).
+    """
+    config = load_waivers(config_path)
+    ids = [
+        e["id"] for e in config.get("IgnoredVulns", [])
+        if e.get("id") and waiver_kind(str(e.get("reason", ""))) != "rated"
+    ]
+    if not ids:
+        return []
+    if not os.path.exists(unwaived_path) or os.path.getsize(unwaived_path) == 0:
+        return [f"no unwaived scan results at {unwaived_path}; cannot check Unrated waivers"]
+    findings, _ = collect(unwaived_path)
+    problems = []
+    for vid in ids:
+        levels = {f["level"] for f in findings if vid in f["ids"].split(", ")}
+        rated = levels - {"UNKNOWN", "UNMAINTAINED"}
+        if rated:
+            problems.append(
+                f"{vid}: waived as unrated but now rated {', '.join(sorted(rated))}; "
+                "rewrite the waiver under that rating's rule"
+            )
     return problems
 
 
@@ -134,9 +334,31 @@ def main():
     parser.add_argument("results")
     parser.add_argument("--config", default="osv-scanner.toml")
     parser.add_argument("--max-waiver-days", type=int, default=90)
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="read every committed version of the waiver file (git, full history) so the "
+        "earliest detection date of each advisory governs",
+    )
+    parser.add_argument(
+        "--unwaived",
+        help="osv-scanner results from a scan without waivers; checks that every "
+        "Unrated waiver still covers an unrated finding",
+    )
     args = parser.parse_args()
 
-    problems = lint_waivers(args.config, args.max_waiver_days)
+    history, approvals = {}, {}
+    if args.history:
+        try:
+            texts = history_texts(args.config)
+            history = earliest_detections(texts)
+            approvals = earliest_approvals(texts)
+        except RuntimeError as e:
+            print(f"::error file={args.config}::{e}")
+            return 2
+    problems = lint_waivers(args.config, args.max_waiver_days, history, approvals)
+    if args.unwaived and not problems:
+        problems = check_unrated_waivers(args.config, args.unwaived)
     for problem in problems:
         print(f"::error file={args.config}::{problem}")
     if problems:
@@ -150,12 +372,14 @@ def main():
         print("::error::osv-scanner listed no packages. The lockfile was not parsed, so nothing was checked.")
         return 2
 
-    failing = [f for f in findings if f["level"] in ("CRITICAL", "HIGH")]
+    failing = [f for f in findings if f["level"] in FAILING_LEVELS]
     unrated = [f for f in findings if f["level"] == "UNKNOWN"]
-    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}
+    notices = [f for f in findings if f["level"] == "UNMAINTAINED"]
+    order = {"CRITICAL": 0, "HIGH": 1, "UNKNOWN": 2, "MEDIUM": 3, "LOW": 4, "UNMAINTAINED": 5}
     lines = [
         f"Packages scanned: {scanned}. Findings: {len(findings)} "
-        f"({len(failing)} CRITICAL/HIGH, {len(unrated)} unrated).",
+        f"({len(failing)} failing: CRITICAL, HIGH or unrated; {len(unrated)} unrated; "
+        f"{len(notices)} unmaintained notices).",
     ]
     if findings:
         lines += ["", "| Severity | CVSS | Advisories | Package |", "| --- | --- | --- | --- |"]
@@ -168,10 +392,13 @@ def main():
         with open(summary, "a", encoding="utf-8") as fh:
             fh.write("## Vulnerability gate\n\n" + report + "\n")
 
-    for f in unrated:
-        print(f'::warning::{f["package"]} {f["ids"]} has no CVSS rating; review it by hand.')
+    for f in notices:
+        print(f'::warning::{f["package"]} {f["ids"]} is unmaintained; plan a replacement.')
     for f in failing:
-        print(f'::error::{f["level"]} {f["ids"]} in {f["package"]}: fix it, or add a dated waiver to {args.config}.')
+        if f["level"] == "UNKNOWN":
+            print(f'::error::{f["ids"]} in {f["package"]} has no rating: fix it, or add a dated waiver to {args.config}.')
+        else:
+            print(f'::error::{f["level"]} {f["ids"]} in {f["package"]}: fix it, or add a dated waiver to {args.config}.')
     return 1 if failing else 0
 
 

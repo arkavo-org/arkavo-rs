@@ -1,0 +1,281 @@
+"""Tests for osv_gate.py: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py'"""
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+import sys
+import subprocess
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import osv_gate  # noqa: E402
+
+TODAY = dt.date.today()
+
+
+def results(*groups, unmaintained=()):
+    """osv-scanner JSON with one package carrying the given (ids, max_severity) groups."""
+    vulns, grps = [], []
+    for ids, score in groups:
+        for i in ids:
+            v = {"id": i}
+            if i in unmaintained:
+                v["affected"] = [{"database_specific": {"informational": "unmaintained"}}]
+            vulns.append(v)
+        grps.append({"ids": list(ids), "max_severity": score})
+    clean = {"package": {"name": "clean", "version": "1.0.0"}}
+    pkg = {"package": {"name": "demo", "version": "1.0.0"}, "vulnerabilities": vulns, "groups": grps}
+    return {"results": [{"source": {"path": "Cargo.lock"}, "packages": [clean, pkg] if groups else [clean]}]}
+
+
+LINK = "https://github.com/example-org/example-repo/issues/45#issuecomment-123"
+
+
+def waiver(vid, until, detected, unrated=False, exception=None):
+    """A waiver line; `exception` is (short name, approval date)."""
+    reason = f"Detected {detected.isoformat()}. test"
+    if unrated or exception:
+        reason = "Unrated. " + reason
+    if exception:
+        name, approved = exception
+        reason += f" Exception {name} approved {approved.isoformat()}: {LINK}"
+    return f'[[IgnoredVulns]]\nid = "{vid}"\nignoreUntil = {until.isoformat()}\nreason = "{reason}"\n'
+
+
+def days(n):
+    return TODAY + dt.timedelta(days=n)
+
+
+class GateTest(unittest.TestCase):
+    def lint(self, config, history=None, approvals=None):
+        with tempfile.TemporaryDirectory() as d:
+            cp = os.path.join(d, "osv-scanner.toml")
+            with open(cp, "w") as fh:
+                fh.write(config)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return osv_gate.lint_waivers(cp, 30, history, approvals)
+
+    def run_gate(self, data, config="", unwaived=None):
+        with tempfile.TemporaryDirectory() as d:
+            rp, cp = os.path.join(d, "r.json"), os.path.join(d, "osv-scanner.toml")
+            with open(rp, "w") as fh:
+                json.dump(data, fh)
+            with open(cp, "w") as fh:
+                fh.write(config)
+            argv = ["osv_gate.py", rp, "--config", cp, "--max-waiver-days", "30"]
+            if unwaived is not None:
+                up = os.path.join(d, "unwaived.json")
+                with open(up, "w") as fh:
+                    json.dump(unwaived, fh)
+                argv += ["--unwaived", up]
+            out = io.StringIO()
+            old = sys.argv
+            sys.argv = argv
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = osv_gate.main()
+            finally:
+                sys.argv = old
+            return code, out.getvalue()
+
+    def test_clean_passes(self):
+        self.assertEqual(self.run_gate(results())[0], 0)
+
+    def test_medium_passes(self):
+        self.assertEqual(self.run_gate(results((["RUSTSEC-0000-0001"], "5.9")))[0], 0)
+
+    def test_high_fails(self):
+        self.assertEqual(self.run_gate(results((["RUSTSEC-0000-0001"], "7.5")))[0], 1)
+
+    def test_unrated_fails(self):
+        for score in ("", "0", "nan"):
+            code, out = self.run_gate(results((["RUSTSEC-0000-0002"], score)))
+            self.assertEqual(code, 1, score)
+            self.assertIn("::error::RUSTSEC-0000-0002 in demo@1.0.0 has no rating", out)
+
+    def test_unrated_with_text_rating_uses_it(self):
+        data = results((["GHSA-xxxx"], ""))
+        data["results"][0]["packages"][1]["vulnerabilities"][0]["database_specific"] = {"severity": "LOW"}
+        self.assertEqual(self.run_gate(data)[0], 0)
+
+    def test_waived_passes(self):
+        # osv-scanner drops a waived finding from its results; the waiver itself is valid.
+        config = waiver("RUSTSEC-0000-0002", TODAY + dt.timedelta(days=10), TODAY)
+        self.assertEqual(self.run_gate(results(), config)[0], 0)
+
+    def test_expired_waiver_fails(self):
+        config = waiver("RUSTSEC-0000-0002", TODAY, TODAY - dt.timedelta(days=30))
+        code, out = self.run_gate(results(), config)
+        self.assertEqual(code, 2)
+        self.assertIn("waiver expired", out)
+
+    def test_waiver_too_long_fails(self):
+        config = waiver("RUSTSEC-0000-0002", TODAY + dt.timedelta(days=31), TODAY)
+        self.assertEqual(self.run_gate(results(), config)[0], 2)
+
+    def test_unmaintained_is_a_warning(self):
+        code, out = self.run_gate(results((["RUSTSEC-0000-0003"], ""), unmaintained={"RUSTSEC-0000-0003"}))
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::demo@1.0.0 RUSTSEC-0000-0003 is unmaintained", out)
+
+    def test_unmaintained_alias_with_a_vulnerability_fails(self):
+        data = results((["RUSTSEC-0000-0003", "GHSA-yyyy"], ""), unmaintained={"RUSTSEC-0000-0003"})
+        self.assertEqual(self.run_gate(data)[0], 1)
+
+    def test_rated_unmaintained_keeps_its_rating(self):
+        data = results((["RUSTSEC-0000-0003"], "8.1"), unmaintained={"RUSTSEC-0000-0003"})
+        self.assertEqual(self.run_gate(data)[0], 1)
+
+    def test_unrated_waiver_within_7_days_passes(self):
+        config = waiver("RUSTSEC-0000-0002", days(7), TODAY, unrated=True)
+        self.assertEqual(self.run_gate(results(), config)[0], 0)
+
+    def test_unrated_waiver_past_7_days_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(8), TODAY, unrated=True)
+        code, out = self.run_gate(results(), config)
+        self.assertEqual(code, 2)
+        self.assertIn("more than 7 days after detection", out)
+
+    def test_unrated_waiver_cannot_be_renewed_by_a_later_detection_date(self):
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY, unrated=True)
+        history = osv_gate.earliest_detections([
+            waiver("RUSTSEC-0000-0002", days(-3), days(-10), unrated=True),
+        ])
+        problems = self.lint(config, history)
+        self.assertTrue(any("detected " + days(-10).isoformat() in p for p in problems), problems)
+        self.assertTrue(any("more than 7 days" in p for p in problems), problems)
+
+    def test_history_keeps_the_earliest_date_per_id(self):
+        texts = [
+            waiver("RUSTSEC-0000-0002", days(5), days(-2), unrated=True),
+            waiver("RUSTSEC-0000-0002", days(1), days(-6), unrated=True)
+            + waiver("RUSTSEC-0000-0009", days(1), days(-1)),
+            "not toml [[",
+        ]
+        self.assertEqual(
+            osv_gate.earliest_detections(texts),
+            {"RUSTSEC-0000-0002": days(-6), "RUSTSEC-0000-0009": days(-1)},
+        )
+
+    def test_named_exception_past_7_days_passes(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), days(-10), exception=("dalek-avx512", days(-1)))
+        self.assertEqual(self.lint(config), [])
+
+    def test_exception_cannot_be_renewed_by_a_later_approval_date(self):
+        old = waiver("RUSTSEC-0000-0002", days(1), days(-40), exception=("x", days(-29)))
+        new = waiver("RUSTSEC-0000-0002", days(20), days(-40), exception=("x", days(-1)))
+        approvals = osv_gate.earliest_approvals([old])
+        problems = self.lint(new, approvals=approvals)
+        self.assertTrue(any("recorded as approved" in p for p in problems), problems)
+        self.assertTrue(any("30 days after the exception's approval" in p for p in problems), problems)
+
+    def test_a_new_decision_link_may_extend_an_exception(self):
+        old = waiver("RUSTSEC-0000-0002", days(1), days(-40), exception=("x", days(-29)))
+        new = waiver("RUSTSEC-0000-0002", days(20), days(-40), exception=("x", days(-1)))
+        new = new.replace("issuecomment-123", "issuecomment-456")
+        approvals = osv_gate.earliest_approvals([old])
+        self.assertEqual(self.lint(new, approvals=approvals), [])
+
+    def test_history_refuses_a_shallow_clone(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            src = os.path.join(d, "src")
+            os.mkdir(src)
+            run("init", "-q", src)
+            for i in range(2):
+                with open(os.path.join(src, "osv-scanner.toml"), "w") as fh:
+                    fh.write(f"# {i}\n")
+                run("-C", src, "add", "osv-scanner.toml")
+                run("-C", src, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", str(i))
+            clone = os.path.join(d, "clone")
+            run("clone", "-q", "--depth", "1", "file://" + src, clone)
+            cwd = os.getcwd()
+            os.chdir(clone)
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    osv_gate.history_texts("osv-scanner.toml")
+                self.assertIn("shallow", str(ctx.exception))
+                os.chdir(src)
+                self.assertEqual(len(osv_gate.history_texts("osv-scanner.toml")), 2)
+            finally:
+                os.chdir(cwd)
+
+    def test_exception_ends_at_most_30_days_after_approval(self):
+        config = waiver("RUSTSEC-0000-0002", days(30), days(-10), exception=("dalek-avx512", days(-1)))
+        problems = self.lint(config)
+        self.assertTrue(any("30 days after the exception's approval" in p for p in problems), problems)
+
+    def test_exception_approved_in_the_future_or_before_detection_fails(self):
+        future = waiver("RUSTSEC-0000-0002", days(10), days(-10), exception=("x", days(1)))
+        early = waiver("RUSTSEC-0000-0002", days(10), days(-10), exception=("x", days(-11)))
+        self.assertTrue(any("in the future" in p for p in self.lint(future)))
+        self.assertTrue(any("before detection" in p for p in self.lint(early)))
+
+    def test_malformed_exception_is_refused(self):
+        bad = ('[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nignoreUntil = ' + days(10).isoformat()
+               + '\nreason = "Unrated. Detected ' + days(-10).isoformat()
+               + '. Exception approved by owner."\n')
+        problems = self.lint(bad)
+        self.assertTrue(any("malformed exception" in p for p in problems), problems)
+
+    def test_exception_on_a_rated_waiver_is_refused(self):
+        bad = ('[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nignoreUntil = ' + days(10).isoformat()
+               + '\nreason = "Detected ' + TODAY.isoformat() + '. Exception x approved '
+               + TODAY.isoformat() + ': ' + LINK + '"\n')
+        self.assertTrue(any("only to an Unrated" in p for p in self.lint(bad)))
+
+    def test_a_second_waiver_for_the_same_id_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(3), TODAY, unrated=True) * 2
+        self.assertTrue(any("more than one waiver" in p for p in self.lint(config)))
+
+    def test_exception_that_gained_a_rating_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(10), days(-10), exception=("x", TODAY))
+        unwaived = results((["RUSTSEC-0000-0002"], "7.5"))
+        code, out = self.run_gate(results(), config, unwaived)
+        self.assertEqual(code, 2)
+        self.assertIn("now rated HIGH", out)
+
+    def test_expired_unrated_waiver_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(-1), days(-5), unrated=True)
+        code, out = self.run_gate(results(), config)
+        self.assertEqual(code, 2)
+        self.assertIn("waiver expired", out)
+
+    def test_unrated_waiver_still_unrated_passes(self):
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY, unrated=True)
+        unwaived = results((["RUSTSEC-0000-0002"], ""))
+        self.assertEqual(self.run_gate(results(), config, unwaived)[0], 0)
+
+    def test_unrated_waiver_that_gained_a_rating_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY, unrated=True)
+        unwaived = results((["RUSTSEC-0000-0002", "GHSA-zzzz"], "8.2"))
+        code, out = self.run_gate(results(), config, unwaived)
+        self.assertEqual(code, 2)
+        self.assertIn("now rated HIGH", out)
+
+    def test_unrated_waiver_needs_the_unwaived_scan_when_asked(self):
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY, unrated=True)
+        with tempfile.TemporaryDirectory() as d:
+            rp, cp = os.path.join(d, "r.json"), os.path.join(d, "c.toml")
+            with open(rp, "w") as fh:
+                json.dump(results(), fh)
+            with open(cp, "w") as fh:
+                fh.write(config)
+            old = sys.argv
+            sys.argv = ["osv_gate.py", rp, "--config", cp, "--max-waiver-days", "30",
+                        "--unwaived", os.path.join(d, "missing.json")]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(osv_gate.main(), 2)
+            finally:
+                sys.argv = old
+
+    def test_waiver_without_expiry_fails(self):
+        config = '[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nreason = "Detected 2026-12-07. x"\n'
+        self.assertEqual(self.run_gate(results(), config)[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
