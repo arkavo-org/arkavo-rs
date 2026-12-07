@@ -17,6 +17,8 @@ use axum::{
 use base64::Engine;
 use chrono::Utc;
 use nanotdf::{error, info, warn};
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1022,7 +1024,7 @@ mod license_pipeline_tests {
     pub(super) fn rewrap_state_with_rsa() -> Arc<RewrapState> {
         let rsa = RsaPrivateKey::from_pkcs8_pem(key_pem()).unwrap();
         Arc::new(RewrapState {
-            kas_ec_private_key: p256::SecretKey::random(&mut rand_core::OsRng),
+            kas_ec_private_key: p256::SecretKey::generate(),
             kas_ec_public_key_pem: String::new(),
             kas_rsa_private_key: Some(rsa),
             kas_rsa_public_key_pem: None,
@@ -2037,7 +2039,7 @@ mod session_auth_tests {
         let redis = redis::Client::open(redis_url).unwrap();
         MediaApiState {
             rewrap_state: Arc::new(RewrapState {
-                kas_ec_private_key: p256::SecretKey::random(&mut rand_core::OsRng),
+                kas_ec_private_key: p256::SecretKey::generate(),
                 kas_ec_public_key_pem: String::new(),
                 kas_rsa_private_key: None,
                 kas_rsa_public_key_pem: None,

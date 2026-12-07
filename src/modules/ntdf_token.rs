@@ -15,6 +15,8 @@ use nanotdf::{debug, info, warn};
 use opentdf_protocol::binary::BinaryRead;
 use opentdf_protocol::binary::BinaryWrite;
 use opentdf_protocol::nanotdf::{HKDF_SALT, Header};
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
 use std::io::{Cursor, Read};
@@ -507,7 +509,7 @@ mod tests {
 
     #[test]
     fn test_invalid_header_format() {
-        let kas_key = SecretKey::random(&mut rand_core::OsRng);
+        let kas_key = SecretKey::generate();
         let result = validate_ntdf_token("Bearer xyz", &kas_key, "https://test.com");
         assert!(matches!(result, Err(NtdfTokenError::InvalidHeaderFormat)));
     }

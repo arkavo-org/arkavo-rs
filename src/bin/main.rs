@@ -3,6 +3,7 @@ mod schemas;
 
 // Import modules from library
 use nanotdf::{chain, media_metrics, session_manager};
+use p256::elliptic_curve::Generate;
 
 // Include modules from parent src/modules directory
 #[path = "../modules/mod.rs"]
@@ -39,7 +40,7 @@ use jsonwebtoken::{DecodingKey, Validation, decode};
 use nanotdf::{BinaryParser, PolicyType, ProtocolEnum, ResourceLocator};
 use nanotdf::{error, info, warn};
 use p256::ecdh::EphemeralSecret;
-use p256::{PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{PublicKey, SecretKey, elliptic_curve::sec1::ToSec1Point};
 use rand_core::{OsRng, RngCore};
 use redis::AsyncCommands;
 use redis::Client as RedisClient;
@@ -2742,7 +2743,7 @@ async fn handle_cbor_key_exchange(
     };
 
     // Generate ephemeral key pair
-    let server_ephemeral_secret = EphemeralSecret::random(&mut OsRng);
+    let server_ephemeral_secret = EphemeralSecret::generate();
     let server_ephemeral_public = PublicKey::from(&server_ephemeral_secret);
 
     // Perform ECDH
@@ -2767,7 +2768,7 @@ async fn handle_cbor_key_exchange(
     // Build response
     let response = CborResponse::KeyExchangeResponse {
         kas_public_key: server_ephemeral_public
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec(),
         session_salt: session_salt.to_vec(),
@@ -2853,7 +2854,7 @@ async fn handle_public_key(
         }
     };
     // Generate an ephemeral private key
-    let server_private_key = EphemeralSecret::random(&mut OsRng);
+    let server_private_key = EphemeralSecret::generate();
     let server_public_key = PublicKey::from(&server_private_key);
     // Perform the key agreement
     let shared_secret = server_private_key.diffie_hellman(&client_public_key);
@@ -2874,7 +2875,7 @@ async fn handle_public_key(
     }
     // println!("Session Salt: {}", hex::encode(salt));
     // Convert to compressed representation
-    let compressed_public_key = server_public_key.to_encoded_point(true);
+    let compressed_public_key = server_public_key.to_sec1_point(true);
     let compressed_public_key_bytes = compressed_public_key.as_bytes();
     // Send server_public_key as publicKey message
     let mut response_data = Vec::new();
@@ -3164,7 +3165,7 @@ fn init_kas_keys(key_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Derive the public key from the private key
     let kas_public_key = kas_private_key.public_key();
     // Get the compressed representation of the public key
-    let kas_public_key_compressed = kas_public_key.to_encoded_point(true);
+    let kas_public_key_compressed = kas_public_key.to_sec1_point(true);
     let kas_public_key_bytes = kas_public_key_compressed.as_bytes().to_vec();
     // Ensure the public key is 33 bytes
     assert_eq!(
@@ -3704,35 +3705,25 @@ mod tls_version_tests {
 mod tests {
     use std::error::Error;
 
-    use p256::NistP256;
-    use p256::elliptic_curve::ScalarPrimitive;
-    use p256::elliptic_curve::{CurveArithmetic, NonZeroScalar};
-
     use super::*;
 
     #[tokio::test]
     async fn test_ephemeral_key_pair_and_custom_ecdh() {
-        // Generate an ephemeral server key pair
-        let server_private_key = EphemeralSecret::random(&mut OsRng);
-
-        // Generate an ephemeral client key pair
-        let client_private_key = EphemeralSecret::random(&mut OsRng);
+        // A server key pair, and an ephemeral client key pair
+        let secret_key = SecretKey::generate();
+        let client_private_key = EphemeralSecret::generate();
         let client_public_key = PublicKey::from(&client_private_key);
         // Serialize the client public key
-        let client_public_key_compressed = client_public_key.to_encoded_point(true);
+        let client_public_key_compressed = client_public_key.to_sec1_point(true);
         let client_public_key_bytes = client_public_key_compressed.as_bytes().to_vec();
 
-        // Perform key agreement with the server's private key and the other party's (client's) public key
-        let shared_secret = server_private_key.diffie_hellman(&client_public_key);
+        // The library's key agreement, from the server's side
+        let shared_secret = p256::ecdh::diffie_hellman(
+            secret_key.to_nonzero_scalar(),
+            client_public_key.as_affine(),
+        );
+        let key_agreement_secret = hex::encode(shared_secret.raw_secret_bytes());
 
-        // Convert the shared_secret into bytes
-        let shared_secret_bytes = shared_secret.raw_secret_bytes().to_vec();
-        let key_agreement_secret = hex::encode(shared_secret_bytes);
-        // println!("Key agreement secret: {}", key_agreement_secret);
-
-        let debug_server_private_key: DebugEphemeralSecret<NistP256> =
-            unsafe { std::mem::transmute(server_private_key) };
-        let secret_key = SecretKey::new(ScalarPrimitive::from(debug_server_private_key.scalar));
         // Deserialize the public key of client
         let public_key = PublicKey::from_sec1_bytes(&client_public_key_bytes)
             .expect("Error deserializing client public key");
@@ -3782,7 +3773,7 @@ mod tests {
         let server_secret_key = server_secret_key.unwrap();
 
         let server_public_key = server_secret_key.public_key();
-        let compressed_public_key = server_public_key.to_encoded_point(true);
+        let compressed_public_key = server_public_key.to_sec1_point(true);
         let compressed_public_key_bytes = compressed_public_key.as_bytes();
         // println!("KAS Public Key Hex: {}", hex::encode(compressed_public_key_bytes));
         assert_eq!(hex::encode(compressed_public_key_bytes), server_public);
@@ -3790,11 +3781,5 @@ mod tests {
         let result = custom_ecdh(&server_secret_key, &client_public_key).unwrap();
         assert_eq!(hex::encode(result), expected_shared_secret);
         Ok(())
-    }
-    pub struct DebugEphemeralSecret<C>
-    where
-        C: CurveArithmetic,
-    {
-        pub scalar: NonZeroScalar<C>,
     }
 }

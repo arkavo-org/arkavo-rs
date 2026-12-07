@@ -13,6 +13,8 @@ use axum::{
 };
 use c2pa::assertions::{Action, Actions, DigitalSourceType, SoftwareAgent, c2pa_action};
 use c2pa::{Builder, ClaimGeneratorInfo, Context, HashRange, Reader, SigningAlg};
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 
 use super::c2pa_kms::{
     CONNECT_ATTEMPTS, CONNECT_FIRST_RETRY, DigestSigner, KmsKey, RemoteKeySigner,
@@ -2327,7 +2329,7 @@ mod tests {
     fn test_signing_key_accepts_sec1_and_pkcs8() {
         use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
-        let key = p256::SecretKey::random(&mut rand_core::OsRng);
+        let key = p256::SecretKey::generate();
         let sec1 = key.to_sec1_pem(LineEnding::LF).unwrap();
         let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         assert!(sec1.starts_with("-----BEGIN EC PRIVATE KEY-----"));

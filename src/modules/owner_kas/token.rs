@@ -345,7 +345,7 @@ pub(crate) mod test_support {
         /// The token as identity mints it: unpadded base64url.
         pub fn token(&self) -> String {
             let int = |n: i64| Value::Integer(n.into());
-            let point = self.request_key.verifying_key().to_encoded_point(false);
+            let point = self.request_key.verifying_key().to_sec1_point(false);
             let cnf = Value::Map(vec![(
                 int(1),
                 Value::Map(vec![

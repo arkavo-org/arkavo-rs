@@ -15,6 +15,8 @@
 //! | c2pa-cpl-record | no | Conforming Products List record UUID |
 
 use crate::modules::c2pa_kms::DigestSigner;
+#[cfg(test)]
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::DecodePublicKey;
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256,
@@ -310,7 +312,7 @@ mod tests {
     const RECORD: &str = "0f6b6c1e-6a3e-4d55-9b1b-2c4c8f0f7a11";
 
     fn request() -> (String, Vec<u8>) {
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let key = p256::ecdsa::SigningKey::generate();
         let spki = key
             .verifying_key()
             .to_public_key_der()
@@ -457,7 +459,7 @@ mod tests {
 
     #[test]
     fn rejects_a_bad_subject_or_key() {
-        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let key = p256::ecdsa::SigningKey::generate();
         let spki = key.verifying_key().to_public_key_der().unwrap();
         let signer: Arc<dyn DigestSigner> = Arc::new(LocalKey(key));
         let record = RECORD.parse().unwrap();

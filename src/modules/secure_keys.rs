@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use p256::SecretKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use secrecy::{ExposeSecret, Secret};
 use std::fmt;
 
@@ -82,7 +82,7 @@ impl SecureEcPrivateKey {
             .map_err(|e| KeyError::CryptoError(e.to_string()))?;
 
         let public_key = secret_key.public_key();
-        let compressed = public_key.to_encoded_point(true);
+        let compressed = public_key.to_sec1_point(true);
 
         Ok(compressed.as_bytes().to_vec())
     }

@@ -14,8 +14,8 @@ use nanotdf::{error, info, warn};
 use opentdf_kas::{
     NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek, rewrap_dek_simple,
 };
+use p256::elliptic_curve::Generate;
 use p256::{PublicKey as P256PublicKey, SecretKey, ecdh::EphemeralSecret};
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -410,7 +410,7 @@ pub async fn rewrap_handler(
     let client_public_key = parse_pem_public_key(&unsigned_request.client_public_key)?;
 
     // 4. Generate ephemeral session key pair
-    let session_private_key = EphemeralSecret::random(&mut OsRng);
+    let session_private_key = EphemeralSecret::generate();
     let session_public_key = P256PublicKey::from(&session_private_key);
     let session_public_key_pem = public_key_to_pem(&session_public_key)?;
 

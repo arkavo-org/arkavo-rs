@@ -43,8 +43,3 @@
 #   reason = "Unrated. Detected 2026-01-02. <why>. <what lifts it>. Exception <short-name> approved 2026-01-09: <issue comment URL>"
 
 # Unrated advisories with no fixed release for the version in use.
-
-[[IgnoredVulns]]
-id = "RUSTSEC-2026-0387"
-ignoreUntil = 2026-12-14
-reason = "Unrated. Detected 2026-12-07. crypto-bigint 0.5.5 via elliptic-curve 0.13 (p256, p384, ecdsa); fixed only in 0.7.6+, which needs the RustCrypto 0.14 curve stack. Exposure reviewed; analysis in the private security record. Lifted by moving arks to p256/p384 0.14."
