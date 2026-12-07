@@ -1001,10 +1001,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         dynamodb.clone(),
                         t.table.clone(),
                     ));
+                let saved = t.saved_list_path.clone().map(|path| {
+                    Arc::new(moderation::takedown_saved::SavedList::new(
+                        path,
+                        std::time::Duration::from_secs(t.saved_list_max_age_secs),
+                    ))
+                });
                 let list = moderation::takedown::start(
                     store.clone(),
                     std::time::Duration::from_secs(t.refresh_secs),
                     std::time::Duration::from_secs(t.stale_alarm_secs),
+                    saved,
                 )
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -1012,6 +1019,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "Takedowns enabled, table={}, refresh={}s, stale alarm after {}s: key release refuses taken-down policy uuids",
                     t.table, t.refresh_secs, t.stale_alarm_secs
                 );
+                match &t.saved_list_path {
+                    Some(p) => info!(
+                        "Takedown list saved to {} after each read; arks starts from it when the first read fails and it is under {}s old",
+                        p.display(),
+                        t.saved_list_max_age_secs
+                    ),
+                    None => info!(
+                        "No saved takedown list (TAKEDOWN_SAVED_LIST_PATH unset): arks does not start when the first read fails"
+                    ),
+                }
                 Some(moderation::api::Takedowns {
                     store,
                     list,
