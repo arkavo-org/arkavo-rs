@@ -410,6 +410,16 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
     return problems
 
 
+NOT_A_RATING = {"UNKNOWN", "UNMAINTAINED"}
+
+
+def ratings(levels):
+    """The ratings among an advisory's levels. An advisory is rated when any source
+    rates it (any level other than UNKNOWN or UNMAINTAINED); it is unrated when it
+    has an UNKNOWN finding and no rating."""
+    return levels - NOT_A_RATING
+
+
 def check_waiver_ratings(config_path, unwaived_path, key=None):
     """Every waiver's kind must match its advisory's rating in a scan without waivers.
 
@@ -438,14 +448,14 @@ def check_waiver_ratings(config_path, unwaived_path, key=None):
             f["level"] for f in findings
             if any(key(i) == key(vid) for i in f["ids"].split(", "))
         }
+        rated = ratings(levels)
         if kind != "rated":
-            rated = levels - {"UNKNOWN", "UNMAINTAINED"}
             if rated:
                 problems.append(
                     f"{vid}: waived as unrated but now rated {', '.join(sorted(rated))}; "
                     "rewrite the waiver under that rating's rule"
                 )
-        elif "UNKNOWN" in levels and not levels & {"CRITICAL", "HIGH"}:
+        elif "UNKNOWN" in levels and not rated:
             problems.append(
                 f"{vid}: the advisory is unrated; start the reason with \"Unrated.\" "
                 f"(at most {UNRATED_DAYS} days after detection, then only a named exception)"

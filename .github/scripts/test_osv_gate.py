@@ -444,6 +444,37 @@ class GateTest(unittest.TestCase):
             fh.write(config)
         return cp
 
+    # One definition of "rated" for both kinds of waiver: an advisory is rated when
+    # any source rates it. Each row: the levels the unwaived scan reports for one
+    # advisory, then the exit code for an Unrated waiver and for a rated waiver.
+
+    RATING_ROWS = [
+        (("MEDIUM", "UNKNOWN"), 2, 0),
+        (("HIGH", "UNKNOWN"), 2, 0),
+        (("UNKNOWN",), 0, 2),
+        (("MEDIUM",), 2, 0),
+        (("LOW", "UNKNOWN"), 2, 0),
+        (("UNMAINTAINED", "UNKNOWN"), 0, 2),
+    ]
+
+    def test_both_kinds_of_waiver_use_one_definition_of_rated(self):
+        score = {"HIGH": "7.5", "MEDIUM": "5.0", "LOW": "2.0", "UNKNOWN": "0", "UNMAINTAINED": "0"}
+        for levels, unrated_code, rated_code in self.RATING_ROWS:
+            # One advisory reported in several packages, one level each.
+            data = {"results": [{"source": {"path": "Cargo.lock"}, "packages": [
+                {"package": {"name": f"p{i}", "version": "1.0.0"},
+                 "vulnerabilities": [dict({"id": "RUSTSEC-0000-0002"}, **(
+                     {"affected": [{"database_specific": {"informational": "unmaintained"}}]}
+                     if level == "UNMAINTAINED" else {}))],
+                 "groups": [{"ids": ["RUSTSEC-0000-0002"], "max_severity": score[level]}]}
+                for i, level in enumerate(levels)
+            ]}]}
+            for unrated, expected in ((True, unrated_code), (False, rated_code)):
+                with self.subTest(levels=levels, unrated=unrated):
+                    config = waiver("RUSTSEC-0000-0002", days(5), TODAY, unrated=unrated)
+                    code, out = self.run_gate(results(), config, unwaived=data)
+                    self.assertEqual(code, expected, out)
+
     def test_waiver_without_expiry_fails(self):
         config = '[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nreason = "Detected 2026-12-07. x"\n'
         self.assertEqual(self.run_gate(results(), config)[0], 2)
