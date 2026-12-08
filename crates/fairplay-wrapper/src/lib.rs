@@ -100,13 +100,13 @@ pub unsafe fn prepare_sdk_env(credentials_path: &std::path::Path) {
 /// and checks them all. The SDK keeps what it loads here, so its own read at
 /// the first licence request keeps this set.
 pub fn load_credentials(credentials_path: &std::path::Path) -> Result<(), FairPlayError> {
-    let Some(certs) = std::env::var_os("FPS_CERT_PATH").map(PathBuf::from) else {
+    let Some(json_path) = std::env::var_os("FPS_CERT_PATH").map(PathBuf::from) else {
         return Err(FairPlayError::Credentials(format!(
             "no certificates.json or test_certificates.json in {}",
             credentials_path.display()
         )));
     };
-    check_named_files(&certs).map_err(FairPlayError::Credentials)?;
+    check_named_files(&json_path).map_err(FairPlayError::Credentials)?;
     let read = std::panic::catch_unwind(
         fpssdk::base::structures::base_fps_structures::Base::readCertificates,
     );
@@ -114,33 +114,34 @@ pub fn load_credentials(credentials_path: &std::path::Path) -> Result<(), FairPl
         Ok(Ok(())) => Ok(()),
         Ok(Err(status)) => Err(FairPlayError::Credentials(format!(
             "the FairPlay SDK refused the files {} names (status {})",
-            certs.display(),
+            json_path.display(),
             status as i32
         ))),
         Err(_) => Err(FairPlayError::Credentials(format!(
             "the FairPlay SDK failed reading the files {} names",
-            certs.display()
+            json_path.display()
         ))),
     }
 }
 
-/// Every file `certs` (a certificates JSON) names opens for reading. Names are
+/// Every file the certificates JSON at `json_path` names opens for reading. Names are
 /// relative to the JSON's directory unless absolute, as the SDK reads them;
 /// `ask` is a value, not a file. The message names the file, never contents.
-fn check_named_files(certs: &std::path::Path) -> Result<(), String> {
-    let text = std::fs::read(certs).map_err(|e| format!("cannot read {}: {e}", certs.display()))?;
+fn check_named_files(json_path: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read(json_path)
+        .map_err(|e| format!("cannot read {}: {e}", json_path.display()))?;
     let json: serde_json::Value = serde_json::from_slice(&text)
-        .map_err(|_| format!("{} is not valid JSON", certs.display()))?;
+        .map_err(|_| format!("{} is not valid JSON", json_path.display()))?;
     let entries = json["certificates"]
         .as_array()
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| format!("{} lists no certificates", certs.display()))?;
-    let dir = certs.parent().unwrap_or(std::path::Path::new(""));
+        .ok_or_else(|| format!("{} lists no certificates", json_path.display()))?;
+    let dir = json_path.parent().unwrap_or(std::path::Path::new(""));
     for entry in entries {
         let fields = entry.as_object().ok_or_else(|| {
             format!(
                 "{} has a certificate entry that is not an object",
-                certs.display()
+                json_path.display()
             )
         })?;
         for (key, value) in fields {
