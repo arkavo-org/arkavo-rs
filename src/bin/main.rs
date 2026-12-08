@@ -999,16 +999,25 @@ async fn run(
     // Resolve and pre-load FairPlay certificate from credentials directory.
     // Loading once at startup avoids per-request disk I/O in the cert handler.
     let fairplay_certificate_data = {
-        let credentials_dir = std::env::var("FAIRPLAY_CREDENTIALS_PATH").ok();
-        let cert_path = credentials_dir.as_ref().and_then(|dir| {
-            let certs_json_path = std::path::Path::new(dir).join("certificates.json");
-            let contents = std::fs::read_to_string(&certs_json_path).ok()?;
+        // The certificates JSON the SDK uses (`FPS_CERT_PATH`, which
+        // `prepare_sdk_env` sets to `certificates.json` or
+        // `test_certificates.json`), else `certificates.json`; names in it are
+        // relative to its directory, as the SDK reads them.
+        let certs_json_path = std::env::var_os("FPS_CERT_PATH")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("FAIRPLAY_CREDENTIALS_PATH")
+                    .map(|dir| std::path::Path::new(&dir).join("certificates.json"))
+            });
+        let cert_path = certs_json_path.as_ref().and_then(|certs_json_path| {
+            let dir = certs_json_path.parent()?;
+            let contents = std::fs::read_to_string(certs_json_path).ok()?;
             let parsed: serde_json::Value = serde_json::from_str(&contents).ok()?;
             parsed["certificates"]
                 .as_array()
                 .and_then(|certs| certs.first())
                 .and_then(|cert| cert["certificate"].as_str())
-                .map(|filename| std::path::Path::new(dir).join(filename))
+                .map(|filename| dir.join(filename))
                 .filter(|path| path.exists())
         });
 
@@ -1031,7 +1040,7 @@ async fn run(
     // missing certificate stops startup rather than failing every client.
     if fairplay_configured && fairplay_certificate_data.is_none() {
         return Err(
-            "FairPlay certificate: certificates.json in FAIRPLAY_CREDENTIALS_PATH names no readable certificate".into(),
+            "FairPlay certificate: the certificates JSON in FAIRPLAY_CREDENTIALS_PATH names no readable certificate".into(),
         );
     }
 
