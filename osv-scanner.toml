@@ -32,7 +32,8 @@
 #   * The gate checks every waiver against a scan without waivers. An Unrated
 #     waiver fails once its advisory is rated; rewrite it under that rating's
 #     rule. A waiver not marked Unrated fails while its advisory is unrated; mark
-#     it "Unrated." (the 7-day rule applies).
+#     it "Unrated." (the 7-day rule applies). An advisory is rated when any
+#     source rates it.
 #
 # Examples:
 #
