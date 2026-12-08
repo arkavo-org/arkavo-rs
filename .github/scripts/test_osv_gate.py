@@ -334,6 +334,12 @@ class GateTest(unittest.TestCase):
         problems = self.lint(bad)
         self.assertTrue(any("malformed exception" in p for p in problems), problems)
 
+    def test_a_rated_waiver_may_mention_a_word_containing_exception(self):
+        config = waiver("RUSTSEC-0000-0002", days(5), TODAY).replace(
+            '. test"', '. Only DecodeException paths reach it."')
+        self.assertIn("DecodeException", config)
+        self.assertEqual(self.lint(config), [])
+
     def test_exception_on_a_rated_waiver_is_refused(self):
         bad = ('[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nignoreUntil = ' + days(10).isoformat()
                + '\nreason = "Detected ' + TODAY.isoformat() + '. Exception x approved '

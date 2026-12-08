@@ -371,7 +371,7 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
         if until > today + dt.timedelta(days=max_days):
             problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days from today")
         kind = waiver_kind(reason)
-        if kind == "rated" and "Exception" in reason:
+        if kind == "rated" and re.search(r"\bException\b", reason):
             problems.append(f"{vid}: an exception applies only to an Unrated waiver")
         if kind == "unrated" and re.search(r"\bException\b", reason):
             problems.append(
