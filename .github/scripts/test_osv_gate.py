@@ -392,6 +392,58 @@ class GateTest(unittest.TestCase):
             finally:
                 sys.argv = old
 
+    # A waiver not marked Unrated for an advisory that is unrated: the 7-day rule
+    # must not be skipped by leaving out the prefix.
+
+    def test_a_rated_waiver_for_an_unrated_advisory_fails(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), TODAY)
+        code, out = self.run_gate(results(), config, unwaived=results((["RUSTSEC-0000-0002"], "0")))
+        self.assertEqual(code, 2, out)
+        self.assertIn('the advisory is unrated; start the reason with "Unrated."', out)
+
+    def test_a_rated_waiver_under_an_alias_of_an_unrated_advisory_fails(self):
+        config = waiver("GHSA-aaaa-bbbb-cccc", days(20), TODAY)
+        unwaived = results((["RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc"], "0"))
+        code, out = self.run_gate(results(), config, unwaived=unwaived)
+        self.assertEqual(code, 2, out)
+        self.assertIn("the advisory is unrated", out)
+
+    def test_a_rated_waiver_for_a_high_advisory_passes(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), TODAY)
+        code, out = self.run_gate(results(), config, unwaived=results((["RUSTSEC-0000-0002"], "7.5")))
+        self.assertEqual(code, 0, out)
+
+    def test_a_rated_waiver_whose_advisory_is_gone_is_left_to_expiry(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), TODAY)
+        code, out = self.run_gate(results(), config, unwaived=results((["RUSTSEC-0000-0009"], "7.5")))
+        self.assertNotIn("RUSTSEC-0000-0002:", out)
+        self.assertEqual(code, 0, out)
+
+    def test_a_waiver_for_a_medium_or_unmaintained_finding_is_harmless(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), TODAY) + waiver("RUSTSEC-0000-0003", days(20), TODAY)
+        unwaived = results(
+            (["RUSTSEC-0000-0002"], "5.0"), (["RUSTSEC-0000-0003"], "0"),
+            unmaintained=("RUSTSEC-0000-0003",),
+        )
+        code, out = self.run_gate(results(), config, unwaived=unwaived)
+        self.assertEqual(code, 0, out)
+
+    def test_a_rated_waiver_needs_the_unwaived_scan_when_asked(self):
+        config = waiver("RUSTSEC-0000-0002", days(20), TODAY)
+        with tempfile.TemporaryDirectory() as d:
+            up = os.path.join(d, "empty.json")
+            open(up, "w").close()
+            code, out = self.run_gate(results(), config, unwaived=None)
+            self.assertEqual(code, 0, out)  # without --unwaived nothing is checked
+            self.assertEqual(osv_gate.check_waiver_ratings(self._cfg(d, config), up),
+                             [f"no unwaived scan results at {up}; cannot check the waivers' ratings"])
+
+    def _cfg(self, d, config):
+        cp = os.path.join(d, "c.toml")
+        with open(cp, "w") as fh:
+            fh.write(config)
+        return cp
+
     def test_waiver_without_expiry_fails(self):
         config = '[[IgnoredVulns]]\nid = "RUSTSEC-0000-0002"\nreason = "Detected 2026-12-07. x"\n'
         self.assertEqual(self.run_gate(results(), config)[0], 2)
