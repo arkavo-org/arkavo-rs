@@ -647,6 +647,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First, while this is the only thread: the FairPlay SDK reads its paths
     // from the environment, and setting it once threads exist (the stderr
     // scrubber's, tokio's, the resolver's) races their getenv.
+    // Read before `prepare_sdk_env`, which sets it to the sample credentials
+    // when unset: only credentials the operator named must load at startup.
+    let fairplay_configured = cfg!(feature = "fairplay")
+        && std::env::var_os("FAIRPLAY_CREDENTIALS_PATH").is_some_and(|v| !v.is_empty());
     #[cfg(feature = "fairplay")]
     // SAFETY: no other thread exists yet.
     unsafe {
@@ -672,7 +676,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(unix))]
     let inherited = None;
-    let result = run(inherited);
+    let result = run(inherited, fairplay_configured);
     #[cfg(all(feature = "fairplay", unix))]
     {
         // Print the error ourselves, then drain the pipe before exiting
@@ -690,6 +694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run(
     inherited: Option<modules::listen_fds::Inherited>,
+    fairplay_configured: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging with default level if RUST_LOG not set
     // Force unbuffered output to stderr for immediate log visibility
@@ -743,6 +748,16 @@ async fn run(
     if preflight {
         modules::preflight::check_paths(std::env::vars())?;
         info!("preflight: loading the configuration as startup does");
+    }
+
+    // FairPlay credentials the operator named load now, as the first licence
+    // request would load them, so a missing or unreadable file stops startup
+    // (and `--preflight`) instead of failing every licence later.
+    #[cfg(feature = "fairplay")]
+    if fairplay_configured {
+        fairplay_wrapper::load_credentials(&fairplay_credentials_path())
+            .map_err(|e| format!("{e} (FAIRPLAY_CREDENTIALS_PATH is set)"))?;
+        info!("FairPlay credentials loaded");
     }
 
     // Load configuration
@@ -962,13 +977,16 @@ async fn run(
         use modules::fairplay::FairPlayHandler;
         use std::path::PathBuf;
 
-        if std::env::var_os("FAIRPLAY_CREDENTIALS_PATH").is_none() {
+        if !fairplay_configured {
             nanotdf::warn!("FAIRPLAY_CREDENTIALS_PATH not set, using default");
         }
         match FairPlayHandler::new(fairplay_credentials_path()) {
             Ok(handler) => {
                 nanotdf::info!("FairPlay handler initialized successfully");
                 Arc::new(handler)
+            }
+            Err(e) if fairplay_configured => {
+                return Err(format!("FairPlay handler: {e}").into());
             }
             Err(e) => {
                 nanotdf::error!("Failed to initialize FairPlay handler: {}", e);
@@ -981,16 +999,25 @@ async fn run(
     // Resolve and pre-load FairPlay certificate from credentials directory.
     // Loading once at startup avoids per-request disk I/O in the cert handler.
     let fairplay_certificate_data = {
-        let credentials_dir = std::env::var("FAIRPLAY_CREDENTIALS_PATH").ok();
-        let cert_path = credentials_dir.as_ref().and_then(|dir| {
-            let certs_json_path = std::path::Path::new(dir).join("certificates.json");
-            let contents = std::fs::read_to_string(&certs_json_path).ok()?;
+        // The certificates JSON the SDK uses (`FPS_CERT_PATH`, which
+        // `prepare_sdk_env` sets to `certificates.json` or
+        // `test_certificates.json`), else `certificates.json`; names in it are
+        // relative to its directory, as the SDK reads them.
+        let certs_json_path = std::env::var_os("FPS_CERT_PATH")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("FAIRPLAY_CREDENTIALS_PATH")
+                    .map(|dir| std::path::Path::new(&dir).join("certificates.json"))
+            });
+        let cert_path = certs_json_path.as_ref().and_then(|certs_json_path| {
+            let dir = certs_json_path.parent()?;
+            let contents = std::fs::read_to_string(certs_json_path).ok()?;
             let parsed: serde_json::Value = serde_json::from_str(&contents).ok()?;
             parsed["certificates"]
                 .as_array()
                 .and_then(|certs| certs.first())
                 .and_then(|cert| cert["certificate"].as_str())
-                .map(|filename| std::path::Path::new(dir).join(filename))
+                .map(|filename| dir.join(filename))
                 .filter(|path| path.exists())
         });
 
@@ -1009,6 +1036,13 @@ async fn run(
             }
         })
     };
+    // `GET /media/v1/certificate` serves it: with the credentials named, a
+    // missing certificate stops startup rather than failing every client.
+    if fairplay_configured && fairplay_certificate_data.is_none() {
+        return Err(
+            "FairPlay certificate: the certificates JSON in FAIRPLAY_CREDENTIALS_PATH names no readable certificate".into(),
+        );
+    }
 
     let license_authz = modules::license::config::license_authz_from_env(
         env::var("OPENTDF_PLATFORM_URL").ok().as_deref(),

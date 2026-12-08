@@ -29,6 +29,9 @@ fn issue_sample(name: &str, content_type: ContentType) -> Option<CkcResponse> {
     // SAFETY: test-only. Both tests prepare the same values once, and nothing
     // in this test binary reads the environment concurrently with it.
     ENV.call_once(|| unsafe { fairplay_wrapper::prepare_sdk_env(&ksm.join("credentials")) });
+    // As arks does at startup: every file the sample JSON names opens, and the
+    // SDK loads them.
+    fairplay_wrapper::load_credentials(&ksm.join("credentials")).expect("sample credentials load");
     let server = FairPlayKeyServer::new(ksm.join("credentials")).expect("credentials");
     let response = server
         .process_spc(SpcRequest {

@@ -108,6 +108,24 @@ export FAIRPLAY_CREDENTIALS_PATH=/path/to/credentials
 ./vendor/FairPlay_Streaming_Server_SDK_26/Development/Key_Server_Module/credentials
 ```
 
+**Loaded at startup.** With `FAIRPLAY_CREDENTIALS_PATH` set, arks loads the
+credentials before anything else, as the first licence request would, and
+refuses to start (and `arks --preflight` exits non-zero) when they don't load:
+
+- no `certificates.json` or `test_certificates.json` in the directory;
+- the JSON doesn't parse or lists no certificates;
+- a file it names (`certificate`, `1024-private-key`, `2048-private-key`,
+  `provisioning-data`) is missing, not a file, or unreadable by the account
+  arks runs as;
+- the SDK refuses the files (a key that doesn't parse, a certificate of the
+  wrong version);
+- the first entry's `certificate`, served at `GET /media/v1/certificate`,
+  can't be read.
+
+The error names the file and the reason, never its contents. Without
+`FAIRPLAY_CREDENTIALS_PATH` (development) arks starts as before and falls back
+to the SDK sample credentials; a failure then only disables FairPlay.
+
 ### Credentials Directory Structure
 
 The credentials directory must contain:
@@ -411,7 +429,9 @@ Analytics events published to NATS (`media.metrics.*`):
 
 ### SDK Initialization Fails
 
-**Symptom:** `Failed to initialize FairPlay handler`
+**Symptom:** arks exits at startup with `FairPlay credentials: …` (with
+`FAIRPLAY_CREDENTIALS_PATH` set), or logs `Failed to initialize FairPlay
+handler` (without it)
 
 **Causes:**
 - Credentials path incorrect or inaccessible
