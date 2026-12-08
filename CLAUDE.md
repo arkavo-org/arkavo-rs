@@ -257,7 +257,7 @@ export C2PA_TSA_URL=https://ts-c2pa.ssl.com           # Optional RFC 3161 TSA, o
 export C2PA_TSA_TRUST_ANCHORS_PATH=/path/to/C2PA-TSA-TRUST-LIST.pem  # Optional; TSA roots /c2pa/v1/validate trusts for timestamps only (docs/c2pa_video_drm.md "Timestamps")
 
 # FairPlay Streaming Configuration (optional, requires --features fairplay)
-export FAIRPLAY_CREDENTIALS_PATH=/path/to/fps/credentials
+export FAIRPLAY_CREDENTIALS_PATH=/path/to/fps/credentials  # when set, loaded at startup: a missing or unreadable file (or one the SDK refuses) stops startup and --preflight; see docs/fairplay.md
 # See "FairPlay SDK Installation" section above for library setup
 
 # Chain Validation Configuration (optional - blockchain-based session validation)

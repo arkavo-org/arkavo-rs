@@ -92,6 +92,73 @@ pub unsafe fn prepare_sdk_env(credentials_path: &std::path::Path) {
     }
 }
 
+/// Load the FairPlay credentials now, as the first licence request would, so a
+/// missing or unreadable file stops startup instead of failing every licence.
+///
+/// Call it after [`prepare_sdk_env`]. The certificates JSON is the one the SDK
+/// will use (`FPS_CERT_PATH`); each file it names must open, then the SDK reads
+/// and checks them all. The SDK keeps what it loads here, so its own read at
+/// the first licence request keeps this set.
+pub fn load_credentials(credentials_path: &std::path::Path) -> Result<(), FairPlayError> {
+    let Some(certs) = std::env::var_os("FPS_CERT_PATH").map(PathBuf::from) else {
+        return Err(FairPlayError::Credentials(format!(
+            "no certificates.json or test_certificates.json in {}",
+            credentials_path.display()
+        )));
+    };
+    check_named_files(&certs).map_err(FairPlayError::Credentials)?;
+    let read = std::panic::catch_unwind(
+        fpssdk::base::structures::base_fps_structures::Base::readCertificates,
+    );
+    match read {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(status)) => Err(FairPlayError::Credentials(format!(
+            "the FairPlay SDK refused the files {} names (status {})",
+            certs.display(),
+            status as i32
+        ))),
+        Err(_) => Err(FairPlayError::Credentials(format!(
+            "the FairPlay SDK failed reading the files {} names",
+            certs.display()
+        ))),
+    }
+}
+
+/// Every file `certs` (a certificates JSON) names opens for reading. Names are
+/// relative to the JSON's directory unless absolute, as the SDK reads them;
+/// `ask` is a value, not a file. The message names the file, never contents.
+fn check_named_files(certs: &std::path::Path) -> Result<(), String> {
+    let text = std::fs::read(certs).map_err(|e| format!("cannot read {}: {e}", certs.display()))?;
+    let json: serde_json::Value = serde_json::from_slice(&text)
+        .map_err(|_| format!("{} is not valid JSON", certs.display()))?;
+    let entries = json["certificates"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| format!("{} lists no certificates", certs.display()))?;
+    let dir = certs.parent().unwrap_or(std::path::Path::new(""));
+    for entry in entries {
+        let fields = entry.as_object().ok_or_else(|| {
+            format!(
+                "{} has a certificate entry that is not an object",
+                certs.display()
+            )
+        })?;
+        for (key, value) in fields {
+            if key == "ask" {
+                continue;
+            }
+            let Some(name) = value.as_str() else { continue };
+            let path = dir.join(name); // an absolute name replaces dir
+            match std::fs::File::open(&path).and_then(|f| f.metadata()) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return Err(format!("{} ({key}) is not a file", path.display())),
+                Err(e) => return Err(format!("cannot read {} ({key}): {e}", path.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl FairPlayKeyServer {
     /// Initialize FairPlay Key Server with credentials directory
     ///
@@ -400,6 +467,11 @@ pub enum FairPlayError {
     /// I/O error
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The credentials did not load at startup ([`load_credentials`]). Names
+    /// files only, never their contents.
+    #[error("FairPlay credentials: {0}")]
+    Credentials(String),
 }
 
 impl FairPlayError {
@@ -558,5 +630,107 @@ mod request_json_tests {
             assert!(!FairPlayError::SdkError(code).is_malformed_spc(), "{code}");
         }
         assert!(!FairPlayError::InvalidResponse.is_malformed_spc());
+    }
+}
+
+#[cfg(test)]
+mod credential_file_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A fresh directory with a certificates.json naming the bundle's four files.
+    fn creds(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("fairplay-wrapper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["cert.bin", "k1024.key", "k2048.key", "prov.bin"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            dir.join("certificates.json"),
+            r#"{"certificates":[{"certificate":"cert.bin","1024-private-key":"k1024.key",
+                "2048-private-key":"k2048.key","provisioning-data":"prov.bin"}]}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    fn check(dir: &Path) -> Result<(), String> {
+        check_named_files(&dir.join("certificates.json"))
+    }
+
+    #[test]
+    fn every_named_file_present_passes() {
+        let dir = creds("ok");
+        assert_eq!(check(&dir), Ok(()));
+    }
+
+    #[test]
+    fn a_missing_named_file_is_named() {
+        let dir = creds("missing");
+        std::fs::remove_file(dir.join("prov.bin")).unwrap();
+        let e = check(&dir).unwrap_err();
+        assert!(
+            e.contains("prov.bin") && e.contains("provisioning-data"),
+            "{e}"
+        );
+    }
+
+    /// The service account cannot read a file: the case the check is for.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_named_file_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = creds("unreadable");
+        let key = dir.join("k2048.key");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&key).is_ok() {
+            eprintln!("running as a user who reads mode 000 files; skipping");
+            return;
+        }
+        let e = check(&dir).unwrap_err();
+        assert!(
+            e.contains("k2048.key") && e.contains("2048-private-key"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_directory_in_place_of_a_file_is_refused() {
+        let dir = creds("dir");
+        std::fs::remove_file(dir.join("cert.bin")).unwrap();
+        std::fs::create_dir(dir.join("cert.bin")).unwrap();
+        let e = check(&dir).unwrap_err();
+        assert!(e.contains("cert.bin") && e.contains("not a file"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_json_is_refused() {
+        let dir = creds("json");
+        std::fs::write(dir.join("certificates.json"), b"{").unwrap();
+        assert!(check(&dir).unwrap_err().contains("not valid JSON"));
+        std::fs::write(dir.join("certificates.json"), br#"{"certificates":[]}"#).unwrap();
+        assert!(check(&dir).unwrap_err().contains("lists no certificates"));
+        std::fs::remove_file(dir.join("certificates.json")).unwrap();
+        assert!(check(&dir).unwrap_err().contains("cannot read"));
+    }
+
+    /// The legacy form's `ask` is the key itself, not a file name.
+    #[test]
+    fn ask_is_not_a_file_and_absolute_names_are_used_as_is() {
+        let dir = creds("legacy");
+        let abs = dir.join("k1024.key");
+        std::fs::write(
+            dir.join("certificates.json"),
+            format!(
+                r#"{{"certificates":[{{"certificate":"cert.bin","1024-private-key":{},"ask":"00112233445566778899aabbccddeeff"}}]}}"#,
+                serde_json::to_string(abs.to_str().unwrap()).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(check(&dir), Ok(()));
+        std::fs::remove_file(&abs).unwrap();
+        assert!(check(&dir).unwrap_err().contains("k1024.key"));
     }
 }
