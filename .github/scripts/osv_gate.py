@@ -353,7 +353,11 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
         if not match:
             problems.append(f'{vid}: reason must record the detection date as "Detected YYYY-MM-DD"')
             continue
-        detected = dt.date.fromisoformat(match.group(1))
+        try:
+            detected = dt.date.fromisoformat(match.group(1))
+        except ValueError:
+            problems.append(f"{vid}: detection date {match.group(1)} is not a real date")
+            continue
         if detected > today:
             problems.append(f"{vid}: detection date {detected} is in the future")
         first = min(detected, history.get(k, detected))
@@ -367,7 +371,7 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
         if until > today + dt.timedelta(days=max_days):
             problems.append(f"{vid}: ignoreUntil {until} is more than {max_days} days from today")
         kind = waiver_kind(reason)
-        if kind == "rated" and "Exception" in reason:
+        if kind == "rated" and re.search(r"\bException\b", reason):
             problems.append(f"{vid}: an exception applies only to an Unrated waiver")
         if kind == "unrated" and re.search(r"\bException\b", reason):
             problems.append(
@@ -375,7 +379,11 @@ def lint_waivers(config_path, max_days, history=None, approvals=None, key=None):
             )
         if kind == "exception":
             m = EXCEPTION_RE.search(reason)
-            approved = dt.date.fromisoformat(m.group(2))
+            try:
+                approved = dt.date.fromisoformat(m.group(2))
+            except ValueError:
+                problems.append(f"{vid}: exception approval date {m.group(2)} is not a real date")
+                continue
             earlier = approvals.get((k, m.group(3)), approved)
             if earlier < approved:
                 problems.append(

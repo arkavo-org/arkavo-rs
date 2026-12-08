@@ -13,20 +13,24 @@
 #     applies it to CRITICAL as well). osv-scanner treats an entry without
 #     `ignoreUntil` as permanent; the gate rejects it.
 #   * An expired waiver fails the gate, whether or not its finding is still there.
-#   * No waiver can be renewed. The earliest detection date ever committed for an
-#     advisory governs; writing a later date does not extend it. An advisory is
-#     its whole alias group (RUSTSEC, GHSA and CVE ids of one issue): a waiver
-#     under another alias shares the same history, and two aliases of one
-#     advisory cannot both be waived.
+#   * No waiver can be renewed by writing a later date. The earliest detection
+#     date ever committed for an advisory governs. The only extension is a named
+#     exception (below): each is a new owner decision with its own link and lasts
+#     at most 30 days from its approval. An advisory is its whole alias group
+#     (RUSTSEC, GHSA and CVE ids of one issue): a waiver under another alias
+#     shares the same history, and two aliases of one advisory cannot both be
+#     waived.
 #   * A waiver for a CRITICAL or HIGH finding ends at most 30 days after detection.
 #   * A waiver for an unrated finding starts its reason with "Unrated." and ends at
 #     most 7 days after detection. Past that, only a named exception approved by the
 #     owner for that advisory is accepted, written into the reason as
 #     "Exception <short-name> approved YYYY-MM-DD: <issue comment URL>" and ending at
 #     most 30 days after that approval. The earliest approval date committed for a
-#     decision link governs; only a new decision, with its own link, extends it. The gate checks each Unrated waiver against a
-#     scan without waivers and fails once its advisory is rated; rewrite the waiver
-#     under that rating's rule.
+#     decision link governs; only a new decision, with its own link, extends it.
+#     There is no ceiling from first detection: each extension is the owner's
+#     decision. The gate checks each Unrated waiver against a scan without
+#     waivers and fails once its advisory is rated; rewrite the waiver under that
+#     rating's rule.
 #
 # Examples:
 #
