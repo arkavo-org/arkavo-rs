@@ -239,6 +239,19 @@ class GateTest(unittest.TestCase):
             sets = osv_gate.scan_alias_sets(rp)
         self.assertEqual(sets, [{"RUSTSEC-0000-0002", "GHSA-aaaa-bbbb-cccc", "CVE-2026-0001"}])
 
+    def test_impossible_dates_are_reported_not_a_crash(self):
+        bad_detected = waiver("RUSTSEC-0000-0002", days(5), TODAY).replace(
+            f"Detected {TODAY.isoformat()}", "Detected 2026-02-30")
+        code, out = self.run_gate(results(), bad_detected)
+        self.assertEqual(code, 2, out)
+        self.assertIn("detection date 2026-02-30 is not a real date", out)
+        bad_approved = waiver(
+            "RUSTSEC-0000-0002", days(20), days(-10), exception=("x", days(-1))
+        ).replace(f"approved {days(-1).isoformat()}", "approved 2026-02-30")
+        code, out = self.run_gate(results(), bad_approved)
+        self.assertEqual(code, 2, out)
+        self.assertIn("exception approval date 2026-02-30 is not a real date", out)
+
     def test_a_non_string_id_is_reported_not_a_crash(self):
         config = '[[IgnoredVulns]]\nid = 123\nignoreUntil = %s\nreason = "Detected %s. x"\n' % (
             days(5).isoformat(), TODAY.isoformat())
