@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::modules::tls_mtc::MtcStore;
 use crate::modules::tls_profile;
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -27,15 +28,17 @@ pub fn alt_svc_header_value(port: u16) -> http::HeaderValue {
         .expect("alt-svc header value is always valid ASCII")
 }
 
-/// Build the QUIC rustls config: ALPN `h3`, 0-RTT disabled.
+/// Build the QUIC rustls config: ALPN `h3`, 0-RTT disabled. `mtc` is the
+/// additional Merkle Tree Certificate the TCP listener also serves, if any.
 fn build_h3_rustls_config(
     cert_path: &str,
     key_path: &str,
+    mtc: Option<Arc<MtcStore>>,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     let cert_chain = CertificateDer::pem_file_iter(cert_path)?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from_pem_file(key_path)?);
 
-    tls_profile::h3_server_config(cert_chain, key)
+    tls_profile::h3_server_config(cert_chain, key, mtc.map(|m| m as _))
 }
 
 /// Global cap on concurrent QUIC connections. With per-connection streams also
@@ -54,8 +57,9 @@ pub async fn run_h3_server(
     app: Router,
     cert_path: &str,
     key_path: &str,
+    mtc: Option<Arc<MtcStore>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let server_config = build_h3_rustls_config(cert_path, key_path)?;
+    let server_config = build_h3_rustls_config(cert_path, key_path, mtc)?;
     let mut quinn_config =
         quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_config)?));
     let transport = Arc::get_mut(&mut quinn_config.transport)
@@ -357,7 +361,7 @@ mod e2e_tests {
         let cert_s = cert_path.to_str().unwrap().to_string();
         let key_s = key_path.to_str().unwrap().to_string();
         tokio::spawn(async move {
-            let _ = run_h3_server(server_socket, test_app(), &cert_s, &key_s).await;
+            let _ = run_h3_server(server_socket, test_app(), &cert_s, &key_s, None).await;
         });
         // No fixed readiness sleep: the socket is already bound, so the kernel
         // buffers the client's handshake datagrams until the endpoint starts
