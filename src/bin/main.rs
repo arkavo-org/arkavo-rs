@@ -32,6 +32,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use crypto_profile_awslc4::rustls;
+#[cfg(test)]
 use crypto_profile_awslc4::rustls::ServerConfig;
 use crypto_profile_awslc4::rustls::pki_types::pem::PemObject;
 use flatbuffers::root;
@@ -820,11 +821,26 @@ async fn run(
         .expect("Failed to encode KAS public key");
 
     // Set up TLS if not disabled
+    // The optional additional Merkle Tree Certificate (docs/tls.md): loaded and
+    // checked here so a bad pair stops startup and `--preflight`.
+    let tls_mtc = match modules::tls_mtc::MtcPaths::from_env()? {
+        Some(_) if !settings.tls_enabled => {
+            return Err("TLS_MTC_CERT_PATH needs TLS (TLS_CERT_PATH and TLS_KEY_PATH)".into());
+        }
+        Some(paths) => Some(modules::tls_mtc::MtcStore::load(paths)?),
+        None => {
+            if settings.tls_enabled {
+                info!("TLS: no Merkle Tree Certificate (TLS_MTC_CERT_PATH is not set)");
+            }
+            None
+        }
+    };
     let tls_acceptor = if settings.tls_enabled {
         Some(load_tls_config(
             &settings.tls_cert_path,
             &settings.tls_key_path,
             settings.tls_allow_tls12,
+            tls_mtc.clone(),
         )?)
     } else {
         None
@@ -1530,6 +1546,12 @@ async fn run(
         return Ok(());
     }
 
+    // Merkle Tree Certificates live a week or less: pick up a renewed pair
+    // without a restart.
+    if let Some(store) = &tls_mtc {
+        store.spawn_reload();
+    }
+
     if inherited.is_some() && !settings.tls_enabled {
         return Err("LISTEN_FDS needs TLS (TLS_CERT_PATH and TLS_KEY_PATH)".into());
     }
@@ -1663,9 +1685,10 @@ async fn run(
         if let Some((h3_socket, h3_app)) = h3_listener {
             let h3_cert = settings.tls_cert_path.clone();
             let h3_key = settings.tls_key_path.clone();
+            let h3_mtc = tls_mtc.clone();
             tokio::spawn(async move {
                 if let Err(e) =
-                    modules::h3::run_h3_server(h3_socket, h3_app, &h3_cert, &h3_key).await
+                    modules::h3::run_h3_server(h3_socket, h3_app, &h3_cert, &h3_key, h3_mtc).await
                 {
                     error!("HTTP/3 server error: {}", e);
                 }
@@ -1871,8 +1894,9 @@ fn load_tls_config(
     cert_path: &str,
     key_path: &str,
     allow_tls12: bool,
+    mtc: Option<Arc<modules::tls_mtc::MtcStore>>,
 ) -> Result<TlsAcceptor, Box<dyn std::error::Error>> {
-    let config = load_rustls_config(cert_path, key_path, allow_tls12)?;
+    let config = load_rustls_config(cert_path, key_path, allow_tls12, mtc)?;
     let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
     Ok(acceptor)
 }
@@ -1881,6 +1905,7 @@ fn load_rustls_config(
     cert_path: &str,
     key_path: &str,
     allow_tls12: bool,
+    mtc: Option<Arc<modules::tls_mtc::MtcStore>>,
 ) -> Result<rustls::ServerConfig, Box<dyn std::error::Error>> {
     info!("Loading TLS configuration...");
     info!("Certificate path: {}", cert_path);
@@ -1902,7 +1927,12 @@ fn load_rustls_config(
     );
     info!("Private key loaded successfully");
 
-    let config = rustls_server_config(cert_chain, private_key, allow_tls12)?;
+    let config = modules::tls_profile::server_config(
+        cert_chain,
+        private_key,
+        allow_tls12,
+        mtc.map(|m| m as _),
+    )?;
     if allow_tls12 {
         warn!("TLS_ALLOW_TLS12=true: the listener accepts TLS 1.2 as well as TLS 1.3");
     } else {
@@ -1913,13 +1943,15 @@ fn load_rustls_config(
 
 /// The listener's TLS: TLS 1.3 only (`Profile::Preferred`, PQ-first), unless
 /// `allow_tls12` (the `TLS_ALLOW_TLS12` rollback) also admits TLS 1.2
-/// (`Profile::Fips1403`). See docs/tls.md.
+/// (`Profile::Fips1403`). See docs/tls.md. No Merkle Tree Certificate: the
+/// listener itself is built by `load_rustls_config`.
+#[cfg(test)]
 fn rustls_server_config(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     private_key: rustls::pki_types::PrivateKeyDer<'static>,
     allow_tls12: bool,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    modules::tls_profile::server_config(cert_chain, private_key, allow_tls12)
+    modules::tls_profile::server_config(cert_chain, private_key, allow_tls12, None)
 }
 
 // Old handle_websocket and handle_connection functions removed - replaced by handle_websocket_axum

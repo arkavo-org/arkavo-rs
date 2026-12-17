@@ -18,14 +18,24 @@
 
 pub use crypto_profile_awslc4 as crypto;
 
-#[cfg(any(test, feature = "http3"))]
 use std::sync::Arc;
 
 use crypto::rustls::ServerConfig;
 #[cfg(any(test, feature = "http3"))]
 use crypto::rustls::crypto::CryptoProvider;
 use crypto::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use crypto::rustls::server::{ResolvesServerCert, WantsServerCert};
+use crypto::rustls::sign::CertifiedKey;
+use crypto::rustls::{ConfigBuilder, ServerConfig as RustlsServerConfig};
 use crypto::{CryptoError, Options, Profile, Resolved, TlsError, fips, resolve, tls};
+
+/// A certificate served beside the classical one: given the classical chain
+/// and key, it supplies the resolver that chooses between the two for each
+/// handshake. `modules::tls_mtc::MtcStore` (the Merkle Tree Certificate) is the
+/// implementation; the trait keeps this file free of it for `arks-probe`.
+pub trait AdditionalCertificate: Send + Sync {
+    fn resolver(self: Arc<Self>, classical: Arc<CertifiedKey>) -> Arc<dyn ResolvesServerCert>;
+}
 
 /// Resolve the `crypto-profile` policy for this service.
 ///
@@ -61,17 +71,36 @@ pub fn install_default_provider() -> Result<(), CryptoError> {
     }
 }
 
-/// Build the inbound TCP (HTTPS / HTTP/2 / WebSocket) [`ServerConfig`].
+/// Installs the listener's certificate. Without an additional certificate this
+/// is `with_single_cert`, as before `TLS_MTC_*` existed. With one, the same
+/// classical chain and key sit behind its resolver, which answers with the
+/// additional certificate only for a client that asks for it (docs/tls.md).
+fn with_certificates(
+    builder: ConfigBuilder<RustlsServerConfig, WantsServerCert>,
+    cert_chain: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    additional: Option<Arc<dyn AdditionalCertificate>>,
+) -> Result<ServerConfig, crypto::rustls::Error> {
+    let Some(additional) = additional else {
+        return builder.with_single_cert(cert_chain, private_key);
+    };
+    // What `with_single_cert` does before it installs its own resolver.
+    let classical = CertifiedKey::from_der(cert_chain, private_key, builder.crypto_provider())?;
+    Ok(builder.with_cert_resolver(additional.resolver(Arc::new(classical))))
+}
+
+/// Build the inbound TCP (HTTPS / HTTP/2 / WebSocket) [`ServerConfig`]. `mtc` is
+/// the optional additional Merkle Tree Certificate (`TLS_MTC_*`).
 pub fn server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
     allow_tls12: bool,
+    mtc: Option<Arc<dyn AdditionalCertificate>>,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     fips::assert_fips_module()?;
     let resolved = resolve_policy(allow_tls12)?;
-    let mut config = tls::server_builder(&resolved.tls)?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
+    let builder = tls::server_builder(&resolved.tls)?.with_no_client_auth();
+    let mut config = with_certificates(builder, cert_chain, private_key, mtc)
         .map_err(|e| format!("Failed to create TLS config: {e}"))?;
     fips::assert_fips_server_config(&config)?;
 
@@ -82,17 +111,17 @@ pub fn server_config(
 }
 
 /// Build the inbound HTTP/3 (QUIC) [`ServerConfig`]: TLS 1.3 only, ALPN `h3`,
-/// 0-RTT disabled.
+/// 0-RTT disabled. `mtc` is the same store the TCP config was given.
 #[cfg(feature = "http3")]
 pub fn h3_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
+    mtc: Option<Arc<dyn AdditionalCertificate>>,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
     fips::assert_fips_module()?;
     let resolved = resolve_policy(false)?;
-    let mut config = tls::server_builder(&resolved.tls)?
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
+    let builder = tls::server_builder(&resolved.tls)?.with_no_client_auth();
+    let mut config = with_certificates(builder, cert_chain, private_key, mtc)
         .map_err(|e| format!("Failed to create HTTP/3 TLS config: {e}"))?;
     fips::assert_fips_server_config(&config)?;
 

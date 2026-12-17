@@ -130,7 +130,7 @@ mod tests {
             key_path.to_str().unwrap().to_string(),
         );
         tokio::spawn(async move {
-            let _ = super::super::h3::run_h3_server(socket, app, &c, &k).await;
+            let _ = super::super::h3::run_h3_server(socket, app, &c, &k, None).await;
         });
         (addr, ck.cert.der().clone())
     }
