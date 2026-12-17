@@ -792,7 +792,7 @@ mod tests {
         let Reload::Rejected(why) = store.reload() else {
             panic!("a certificate without its key must be refused");
         };
-        assert!(why.contains("is not the key of the certificate"), "{why}");
+        assert!(why.contains("is not the key of the certificate"));
         assert_eq!(store.reload(), Reload::Rejected(why));
         assert_eq!(served(&first.hint), first.leaf);
 
@@ -809,7 +809,7 @@ mod tests {
         let Reload::Rejected(why) = store.reload() else {
             panic!("a missing key file must be refused");
         };
-        assert!(why.starts_with("TLS_MTC_KEY_PATH"), "{why}");
+        assert!(why.starts_with("TLS_MTC_KEY_PATH"));
         assert_eq!(served(&second.hint), second.leaf);
         std::fs::remove_dir_all(dir).unwrap();
     }
