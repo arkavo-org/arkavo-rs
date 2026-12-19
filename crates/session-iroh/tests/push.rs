@@ -59,11 +59,7 @@ fn dial(ep: &Endpoint) -> EndpointAddr {
 async fn identity_pushes_and_a_stranger_is_refused() {
     let identity = endpoint(vec![]).await;
     let stranger = endpoint(vec![]).await;
-    let objects = SessionObjects::in_memory(
-        Arc::new(JsonVerifier),
-        Arc::new(|| NOW),
-        Duration::from_secs(3600),
-    );
+    let objects = SessionObjects::in_memory(Arc::new(JsonVerifier), Arc::new(|| NOW));
     let service = endpoint(vec![ALPN.to_vec()]).await;
     let addr = dial(&service);
     let router = Router::builder(service)
@@ -81,7 +77,7 @@ async fn identity_pushes_and_a_stranger_is_refused() {
     assert!(reply.ok, "{reply:?}");
     let hash = reply.hash().unwrap();
     assert_eq!(
-        objects.get("s", 1).await.unwrap(),
+        objects.get("s", 1),
         Lookup::Found {
             hash,
             object: Bytes::from_static(object)
@@ -99,7 +95,7 @@ async fn identity_pushes_and_a_stranger_is_refused() {
     // An endpoint the node does not allow gets no answer.
     let other = br#"{"sig":"ok","sid":"t","gen":1,"exp":1800000060}"#;
     assert!(push(&stranger, addr, other).await.is_err());
-    assert_eq!(objects.get("t", 1).await.unwrap(), Lookup::Missing);
+    assert_eq!(objects.get("t", 1), Lookup::Missing);
 
     router.shutdown().await.unwrap();
 }

@@ -5,11 +5,11 @@
 //! ML-DSA-87 signed TTL. Identity pushes it to the audience service's node;
 //! the node keeps it for exactly that TTL and no longer.
 //!
-//! - [`SessionObjects`] is the node's store: an iroh-blobs store plus an
-//!   index of the current generation of each session. It keeps a blob only
-//!   while its signed TTL runs ([`SessionObjects::gc_config`] protects the
-//!   live ones; the store's collector deletes the rest), and serves it only
-//!   until then, whatever the collector has done yet.
+//! - [`SessionObjects`] is the node's store: the current object of each
+//!   session, in memory, addressed by its BLAKE3 hash. It serves an object
+//!   only while its signed TTL runs, and drops it once the TTL has run out
+//!   ([`SessionObjects::sweep`], run every interval by
+//!   [`SessionObjects::spawn_sweeper`], and on every write).
 //! - [`PushProtocol`] takes pushes over Iroh from the endpoints a service
 //!   allows (identity's), on [`ALPN`]. [`push`] is identity's side.
 //! - [`pq::provider`] is the QUIC crypto provider for these endpoints:
@@ -32,16 +32,43 @@
 pub mod pq;
 mod protocol;
 
-pub use iroh_blobs::Hash;
 pub use protocol::{ALPN, MAX_OBJECT_BYTES, PushError, PushProtocol, PushReply, push};
 
 use bytes::Bytes;
-use iroh_blobs::api::Store;
-use iroh_blobs::store::mem::{MemStore, Options};
-use iroh_blobs::store::{GcConfig, ProtectOutcome};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+/// A session object's BLAKE3 hash: its address, the same hash Iroh's blobs
+/// use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Hash([u8; 32]);
+
+impl Hash {
+    /// The hash of `bytes`.
+    pub fn new(bytes: &[u8]) -> Self {
+        Self(*blake3::hash(bytes).as_bytes())
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hex.
+    pub fn to_hex(&self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
+}
+
+impl std::str::FromStr for Hash {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        blake3::Hash::from_hex(s)
+            .map(|h| Self(*h.as_bytes()))
+            .map_err(|e| e.to_string())
+    }
+}
 
 /// What the issuer signed about one session object, as a verifier read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,8 +133,6 @@ pub enum Refused {
     Conflict,
     #[error("the session has ended")]
     Ended,
-    #[error("store: {0}")]
-    Store(String),
 }
 
 impl Refused {
@@ -120,7 +145,6 @@ impl Refused {
             Self::Stale => "stale",
             Self::Conflict => "conflict",
             Self::Ended => "ended",
-            Self::Store(_) => "store",
         }
     }
 }
@@ -144,11 +168,12 @@ struct Entry {
     hash: Hash,
     expires_at: i64,
     ended: bool,
+    /// The object; none for a signed end, which only has to be remembered.
+    object: Option<Bytes>,
 }
 
 /// A service node's session objects.
 pub struct SessionObjects {
-    store: Store,
     index: Mutex<HashMap<String, Entry>>,
     verifier: Arc<dyn SessionObjectVerifier>,
     clock: Clock,
@@ -165,61 +190,54 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl SessionObjects {
-    /// A node with an in-memory store, whose collector runs every
-    /// `gc_interval` and deletes every blob whose signed TTL has run out.
+    /// A node's store, in memory.
     ///
     /// Session objects live at most a day and are pushed again on every
     /// renewal, so memory is the store: a restarted node is refilled by the
     /// next pushes, and a session whose object is missing renews.
-    pub fn in_memory(
-        verifier: Arc<dyn SessionObjectVerifier>,
-        clock: Clock,
-        gc_interval: Duration,
-    ) -> Arc<Self> {
-        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
-            let weak = weak.clone();
-            let add_protected: iroh_blobs::store::ProtectCb =
-                Arc::new(move |live: &mut HashSet<Hash>| {
-                    let this = weak.upgrade();
-                    Box::pin(async move {
-                        match this {
-                            Some(this) => {
-                                live.extend(this.live_hashes());
-                                ProtectOutcome::Continue
-                            }
-                            // The node is gone: delete nothing.
-                            None => ProtectOutcome::Abort,
-                        }
-                    })
-                });
-            let store = MemStore::new_with_opts(Options {
-                gc_config: Some(GcConfig {
-                    interval: gc_interval,
-                    add_protected: Some(add_protected),
-                }),
-            });
-            Self {
-                store: store.into(),
-                index: Mutex::default(),
-                verifier,
-                clock,
+    pub fn in_memory(verifier: Arc<dyn SessionObjectVerifier>, clock: Clock) -> Arc<Self> {
+        Arc::new(Self {
+            index: Mutex::default(),
+            verifier,
+            clock,
+        })
+    }
+
+    /// Drop every entry whose signed TTL has run out. Returns how many.
+    pub fn sweep(&self) -> usize {
+        let now = (self.clock)();
+        let mut index = lock(&self.index);
+        let before = index.len();
+        index.retain(|_, e| e.expires_at > now);
+        before - index.len()
+    }
+
+    /// Sweep every `interval` until the store is dropped. Needs a Tokio
+    /// runtime.
+    pub fn spawn_sweeper(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let weak: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            loop {
+                tick.tick().await;
+                match weak.upgrade() {
+                    Some(this) => {
+                        this.sweep();
+                    }
+                    None => return,
+                }
             }
         })
     }
 
-    /// The blobs store, for an iroh-blobs protocol handler if the service
-    /// serves these objects to other nodes.
-    pub fn store(&self) -> &Store {
-        &self.store
+    /// How many sessions the node holds an entry for.
+    pub fn len(&self) -> usize {
+        lock(&self.index).len()
     }
 
-    /// The hashes to keep: every entry whose TTL has not run out. Drops the
-    /// entries whose TTL has.
-    fn live_hashes(&self) -> Vec<Hash> {
-        let now = (self.clock)();
-        let mut index = lock(&self.index);
-        index.retain(|_, e| e.expires_at > now);
-        index.values().map(|e| e.hash).collect()
+    /// Whether it holds none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Verify and store one sealed session object.
@@ -233,29 +251,18 @@ impl SessionObjects {
             return Err(Refused::Expired);
         }
         let hash = Hash::new(&object);
-        // Decide before writing, so a refused push stores nothing.
-        self.admit(&lifetime, hash, now, false)?;
-        // A temporary tag protects the blob until it is in the index; from
-        // then on the collector's callback does.
-        let tag = self
-            .store
-            .add_bytes(object)
-            .temp_tag()
-            .await
-            .map_err(|e| Refused::Store(e.to_string()))?;
-        debug_assert_eq!(tag.hash(), hash);
-        self.admit(&lifetime, hash, (self.clock)(), true)?;
-        drop(tag);
+        self.sweep();
+        self.admit(&lifetime, hash, now, object)?;
         Ok(hash)
     }
 
-    /// Check `lifetime` against the index, and with `commit` record it.
+    /// Check `lifetime` against the index and record it.
     fn admit(
         &self,
         lifetime: &Lifetime,
         hash: Hash,
         now: i64,
-        commit: bool,
+        object: Bytes,
     ) -> Result<(), Refused> {
         let mut index = lock(&self.index);
         if let Some(held) = index.get(&lifetime.sid).filter(|e| e.expires_at > now) {
@@ -269,74 +276,59 @@ impl SessionObjects {
             if lifetime.generation < held.generation {
                 return Err(Refused::Stale);
             }
-            if lifetime.generation == held.generation && held.hash != hash && !lifetime.ended {
-                return Err(Refused::Conflict);
-            }
             if lifetime.generation == held.generation && held.hash == hash {
                 return Ok(());
             }
+            if lifetime.generation == held.generation && !lifetime.ended {
+                return Err(Refused::Conflict);
+            }
         }
-        if commit {
-            index.insert(
-                lifetime.sid.clone(),
-                Entry {
-                    generation: lifetime.generation,
-                    hash,
-                    expires_at: lifetime.expires_at,
-                    ended: lifetime.ended,
-                },
-            );
-        }
+        index.insert(
+            lifetime.sid.clone(),
+            Entry {
+                generation: lifetime.generation,
+                hash,
+                expires_at: lifetime.expires_at,
+                ended: lifetime.ended,
+                object: (!lifetime.ended).then_some(object),
+            },
+        );
         Ok(())
     }
 
     /// The current object of `sid` at `generation`, while its TTL runs.
-    pub async fn get(&self, sid: &str, generation: u64) -> Result<Lookup, Refused> {
+    pub fn get(&self, sid: &str, generation: u64) -> Lookup {
         let now = (self.clock)();
-        let entry = {
-            let index = lock(&self.index);
-            index.get(sid).filter(|e| e.expires_at > now).cloned()
-        };
-        let Some(entry) = entry else {
-            return Ok(Lookup::Missing);
+        let index = lock(&self.index);
+        let Some(entry) = index.get(sid).filter(|e| e.expires_at > now) else {
+            return Lookup::Missing;
         };
         if entry.ended {
-            return Ok(Lookup::Ended);
+            return Lookup::Ended;
         }
         if entry.generation != generation {
-            return Ok(Lookup::OtherGeneration {
+            return Lookup::OtherGeneration {
                 held: entry.generation,
-            });
+            };
         }
-        let object = self
-            .store
-            .get_bytes(entry.hash)
-            .await
-            .map_err(|e| Refused::Store(e.to_string()))?;
-        Ok(Lookup::Found {
-            hash: entry.hash,
-            object,
-        })
+        match &entry.object {
+            Some(object) => Lookup::Found {
+                hash: entry.hash,
+                object: object.clone(),
+            },
+            None => Lookup::Missing,
+        }
     }
 
     /// The object with `hash`, while it is the current, live object of its
     /// session.
-    pub async fn get_by_hash(&self, hash: Hash) -> Result<Option<Bytes>, Refused> {
+    pub fn get_by_hash(&self, hash: Hash) -> Option<Bytes> {
         let now = (self.clock)();
-        let live = {
-            let index = lock(&self.index);
-            index
-                .values()
-                .any(|e| e.hash == hash && !e.ended && e.expires_at > now)
-        };
-        if !live {
-            return Ok(None);
-        }
-        self.store
-            .get_bytes(hash)
-            .await
-            .map(Some)
-            .map_err(|e| Refused::Store(e.to_string()))
+        let index = lock(&self.index);
+        index
+            .values()
+            .find(|e| e.hash == hash && !e.ended && e.expires_at > now)
+            .and_then(|e| e.object.clone())
     }
 }
 
@@ -371,7 +363,6 @@ mod tests {
         let objects = SessionObjects::in_memory(
             Arc::new(JsonVerifier),
             Arc::new(move || clock_now.load(Ordering::SeqCst)),
-            Duration::from_secs(3600),
         );
         (objects, now)
     }
@@ -394,20 +385,21 @@ mod tests {
         let o = object("s", 1, NOW + 60, "");
         let hash = n.publish(o.clone()).await.unwrap();
         assert_eq!(
-            n.get("s", 1).await.unwrap(),
+            n.get("s", 1),
             Lookup::Found {
                 hash,
                 object: o.clone()
             }
         );
-        assert_eq!(n.get_by_hash(hash).await.unwrap(), Some(o));
-        assert_eq!(n.live_hashes(), vec![hash]);
+        assert_eq!(n.get_by_hash(hash), Some(o));
+        assert_eq!(n.len(), 1);
 
         now.store(NOW + 60, Ordering::SeqCst);
-        assert_eq!(n.get("s", 1).await.unwrap(), Lookup::Missing);
-        assert_eq!(n.get_by_hash(hash).await.unwrap(), None);
-        // The collector's next run keeps nothing.
-        assert!(n.live_hashes().is_empty());
+        assert_eq!(n.get("s", 1), Lookup::Missing);
+        assert_eq!(n.get_by_hash(hash), None);
+        // The next sweep drops it.
+        assert_eq!(n.sweep(), 1);
+        assert!(n.is_empty());
     }
 
     #[tokio::test]
@@ -431,13 +423,8 @@ mod tests {
         let (n, _) = node();
         n.publish(object("s", 1, NOW + 60, "")).await.unwrap();
         let newer = n.publish(object("s", 2, NOW + 60, "")).await.unwrap();
-        assert_eq!(
-            n.get("s", 1).await.unwrap(),
-            Lookup::OtherGeneration { held: 2 }
-        );
-        assert!(
-            matches!(n.get("s", 2).await.unwrap(), Lookup::Found { hash, .. } if hash == newer)
-        );
+        assert_eq!(n.get("s", 1), Lookup::OtherGeneration { held: 2 });
+        assert!(matches!(n.get("s", 2), Lookup::Found { hash, .. } if hash == newer));
         // The older object, pushed again (a replay), is refused.
         assert_eq!(
             n.publish(object("s", 1, NOW + 60, "")).await,
@@ -462,9 +449,9 @@ mod tests {
         let (n, now) = node();
         let live = n.publish(object("s", 2, NOW + 60, "")).await.unwrap();
         let ended = n.publish(end("s", 3, NOW + 600)).await.unwrap();
-        assert_eq!(n.get("s", 2).await.unwrap(), Lookup::Ended);
-        assert_eq!(n.get_by_hash(live).await.unwrap(), None);
-        assert_eq!(n.get_by_hash(ended).await.unwrap(), None);
+        assert_eq!(n.get("s", 2), Lookup::Ended);
+        assert_eq!(n.get_by_hash(live), None);
+        assert_eq!(n.get_by_hash(ended), None);
         // A replayed live object, older or newer, can't reopen it.
         assert_eq!(
             n.publish(object("s", 2, NOW + 60, "")).await,
@@ -479,8 +466,8 @@ mod tests {
 
         // Once the end's TTL has run out, the session id is free.
         now.store(NOW + 600, Ordering::SeqCst);
-        assert_eq!(n.get("s", 3).await.unwrap(), Lookup::Missing);
-        assert!(n.live_hashes().is_empty());
+        assert_eq!(n.get("s", 3), Lookup::Missing);
+        assert_eq!(n.sweep(), 1);
     }
 
     #[tokio::test]
@@ -489,31 +476,27 @@ mod tests {
         n.publish(object("s", 2, NOW + 60, "")).await.unwrap();
         // Sign-out at the same generation.
         n.publish(end("s", 2, NOW + 600)).await.unwrap();
-        assert_eq!(n.get("s", 2).await.unwrap(), Lookup::Ended);
+        assert_eq!(n.get("s", 2), Lookup::Ended);
     }
 
     #[tokio::test]
-    async fn the_collector_deletes_an_expired_blob() {
-        let now = Arc::new(AtomicI64::new(NOW));
-        let clock_now = now.clone();
-        let n = SessionObjects::in_memory(
-            Arc::new(JsonVerifier),
-            Arc::new(move || clock_now.load(Ordering::SeqCst)),
-            Duration::from_millis(20),
-        );
-        let hash = n.publish(object("s", 1, NOW + 60, "")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(n.store().has(hash).await.unwrap(), "kept while live");
+    async fn the_sweeper_drops_an_expired_object() {
+        let (n, now) = node();
+        n.publish(object("s", 1, NOW + 60, "")).await.unwrap();
+        let sweeper = n.spawn_sweeper(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(n.len(), 1, "kept while live");
         now.store(NOW + 60, Ordering::SeqCst);
         let mut gone = false;
         for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            if !n.store().has(hash).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if n.is_empty() {
                 gone = true;
                 break;
             }
         }
-        assert!(gone, "deleted once its TTL ran out");
+        assert!(gone, "dropped once its TTL ran out");
+        sweeper.abort();
     }
 
     #[tokio::test]
@@ -521,6 +504,6 @@ mod tests {
         let (n, _) = node();
         n.publish(end("a", 1, NOW + 60)).await.unwrap();
         let b = n.publish(object("b", 1, NOW + 60, "")).await.unwrap();
-        assert!(matches!(n.get("b", 1).await.unwrap(), Lookup::Found { hash, .. } if hash == b));
+        assert!(matches!(n.get("b", 1), Lookup::Found { hash, .. } if hash == b));
     }
 }

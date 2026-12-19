@@ -74,7 +74,7 @@ impl ProtocolHandler for PushProtocol {
                     Ok(object) => match objects.publish(Bytes::from(object)).await {
                         Ok(hash) => PushReply {
                             ok: true,
-                            hash: Some(hash.to_hex().to_string()),
+                            hash: Some(hash.to_hex()),
                             error: None,
                         },
                         Err(e) => refused(&e),
