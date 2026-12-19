@@ -42,6 +42,11 @@ jobs:
         # Allow unexpected-cfgs: ink macros use cfg(feature = "std") which isn't in our features
         # c2pa_signing and http3 too (fairplay needs Apple's library, not in CI)
         run: cargo clippy --package arkavo-rs --lib --bin arks --features c2pa_signing,http3 -- -D warnings -A mismatched-lifetime-syntaxes -A unexpected-cfgs
+      - name: session-iroh
+        # A workspace member, which `cargo test` at the root does not build.
+        run: |
+          cargo test -p arkavo-session-iroh
+          cargo clippy -p arkavo-session-iroh --all-targets -- -D warnings
       - name: release typecheck (all features)
         # `cargo check --release` activates #[cfg(not(debug_assertions))] code
         # that the default debug build skips. Includes fairplay-gated paths:
@@ -52,6 +57,7 @@ jobs:
           # Format check excluding vendor/ (copyrighted Apple SDK code)
           cargo fmt --check --package arkavo-rs
           cargo fmt --check --package fairplay-wrapper
+          cargo fmt --check --package arkavo-session-iroh
 
   build:
     runs-on: ubuntu-latest
