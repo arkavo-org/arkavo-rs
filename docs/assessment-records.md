@@ -7,8 +7,8 @@ can refuse FairPlay keys for a recording without an active matching record.
 
 This document covers the intake only. Two points to know:
 
-- **The attestation token follows identity's contract** (authnz-rs #195, written, not
-  built yet). The owner decided that identity verifies Creator's App Attest assertion
+- **The attestation token follows identity's contract** (authnz-rs #195, in identity
+  since 0.57.0). The owner decided that identity verifies Creator's App Attest assertion
   and issues a one-time token. The check sits behind a trait (`RecordAttestation` in
   `src/modules/assessment/attestation.rs`), and its one implementation verifies that
   token, described below.
@@ -76,8 +76,8 @@ byte. Any difference is refused. So a record has exactly one encoding and one di
 **Record digest.** The attestation token binds the record by the plain SHA-256 of
 its canonical bytes, with no domain prefix. Identity calls this `recordDigest`. Identity
 adds its own domain separation inside the App Attest `clientDataHash`
-(`SHA-256("arkavo-assessment-record-v1\n" || recordDigest)`); arks never sees that
-value.
+(`SHA-256("arkavo-assessment-record-v1\n" || challenge || recordDigest)`, where `challenge`
+is the 32 raw bytes identity issued for this assertion); arks never sees that value.
 
 ### Source and differences from Creator
 
@@ -86,8 +86,8 @@ The field types and the canonical form follow Creator's `AssessmentRecord.swift`
 differs from Creator `main` at that commit (Creator's newest branch has also dropped it):
 
 - **No `nonce`.** Creator writes 14 keys, including a server-issued `nonce` for its App
-   Attest challenge. Identity's token replaces that challenge (freshness comes from the
-   assertion counter), so a record that has `nonce` fails the key-set check and is
+   Attest challenge. The challenge is now identity's own and stays outside the record
+   (see [Attestation token](#attestation-token)), so a record that has `nonce` fails the key-set check and is
    refused as `invalid_request`.
 
 Creator's submit body is `{record: base64(canonical), assertion: base64(CBOR)}`. The intake
@@ -105,17 +105,22 @@ takes `{record: base64url(canonical), token}`.
    canonical form, then `createdAt` is at most 300 s ahead of the clock (400).
 5. The record's `sub` is the bearer's `sub`. The comparison drops any `arkavo:` prefix
    and ignores case in a hyphenated UUID (403).
-6. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
-7. The attestation token verifies and names this record. Its `sub` is the record's
+6. If this exact record (the same canonical bytes) is already stored, the answer is its
+   receipt (200) and nothing below is checked: it passed those checks when it was stored.
+   So a retry after a lost reply succeeds even if the configuration was retired, the
+   attestation token expired or the account stopped publishing in between. The store
+   being unavailable is 503.
+7. `configDigest` is `accepted` in `ASSESSMENT_CONFIGS_PATH` (422).
+8. The attestation token verifies and names this record. Its `sub` is the record's
    and its `arkavo_device.app_env` is `production` (401). The record's `keyId` is not
    compared: the token carries no key id claim.
-8. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
+9. The account holds the paid creator gate. arks calls `GetDecision` with the bearer
    token as the entity, action `publish`, and one resource: `ephemeralId` is the
    `policyUuid` and the only attribute value is
    `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`. Only
    `DECISION_PERMIT` passes (403 / 503). Which audiences a recording may reach is not
    checked here; that stays with the node's own publish decision.
-9. The store write. An identical record already stored is a replay (200) and a different
+10. The store write. An identical record stored meanwhile is a replay (200) and a different
    one under the same key a conflict (409). Otherwise the policy uuid's owner is checked
    (403), then `supersedes` (400 if it names no record of this policy, 403 if the record it
    names is another account's), then the insert, which records or checks the owner in
@@ -152,9 +157,10 @@ Every error body is `{"error": "<code>", "message": "<text>"}`.
 
 ## Attestation token
 
-The contract is identity's: authnz-rs #195 (`docs/assessment-record-token.md` there),
-written but not built yet. Creator sends identity the record digest and an App Attest
-assertion over it (`POST /device-check/assessment-token`). Identity checks the
+The contract is identity's: authnz-rs #195 (`docs/assessment-record-token.md` there), in
+identity since 0.57.0. Creator gets a one-use challenge
+(`POST /device-check/assessment-challenge`), then sends identity the challenge, the
+record digest and an App Attest assertion over both (`POST /device-check/assessment-token`). Identity checks the
 assertion against the key bound to the account, advances the key's counter, and
 returns this token. Identity stores no records, and arks stores no tokens.
 
@@ -277,7 +283,66 @@ t5YG-zr-pb0WCe1AtiIULxyYElq8_omnamYbDo40ORA accepted
 ```
 
 To retire a configuration, change its line to `retired` and restart arks. Creator then
-gets `config_retired` and reassesses.
+gets `config_retired` and reassesses. Records already stored under it still replay.
+
+## Turning it on in production
+
+The intake is independent of key release: turning it on or off never changes playback.
+Steps 1 and 2 need an AWS administrator of the Arkavo account (976193232136);
+`arks-prod` can do neither.
+
+1. Create the table with the command under [Storage and states](#storage-and-states),
+   adding `--region us-east-1 --deletion-protection-enabled`.
+2. Attach an inline policy, `arks-assessment-records`, to the `arks-prod` user:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"],
+       "Resource": "arn:aws:dynamodb:us-east-1:976193232136:table/prod-assessment-records"
+     }]
+   }
+   ```
+
+3. Check both as `arks-prod`. This prints nothing and exits 0; `AccessDeniedException`
+   means the policy is missing, `ResourceNotFoundException` the table:
+
+   ```bash
+   AWS_PROFILE=arks-prod aws dynamodb get-item --region us-east-1 \
+     --table-name prod-assessment-records \
+     --key '{"policyUuid":{"S":"check"},"assessmentId":{"S":"check"}}'
+   ```
+
+   arks does not read the table at startup, so a missing table or policy shows only as
+   503 on submissions.
+4. Write `production/assessment-configs`:
+
+   ```text
+   # Pinned Creator assessment configurations
+   wC_rXPYsrNDJfQ97QKJ6sI9a8VcUrresdpSZgNGOfaY accepted
+   ```
+
+5. Back up `production/start.sh`, then add to it:
+
+   ```bash
+   # Assessment-record intake (arkavo-rs#94). Rollback: ASSESSMENT_INTAKE=off
+   export ASSESSMENT_INTAKE=on
+   export ASSESSMENT_RECORDS_TABLE=prod-assessment-records
+   export ASSESSMENT_CONFIGS_PATH="$SCRIPT_DIR/assessment-configs"
+   ```
+
+   Leave `ASSESSMENT_DYNAMODB_ENDPOINT` unset. `ASSESSMENT_TOKEN_AUDIENCE` keeps its
+   default, which must be identity's value too.
+6. Restart arks. A POST without a bearer to the route now answers 401 instead of 503.
+7. Submit one record from a real Creator build signed in as a paid creator: 201, and 200
+   when the same record is submitted again. This is the first check of identity's token,
+   the platform's `publish` decision and the table together.
+
+**Rollback:** set `ASSESSMENT_INTAKE=off` and restart. The route answers 503 and Creator
+keeps its records queued. Keep the table: its records and owner items stay valid when the
+intake is turned on again.
 
 ## Logging
 
