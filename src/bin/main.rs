@@ -13,8 +13,8 @@ mod modules;
 use modules::c2pa_signing;
 use modules::crypto::custom_ecdh;
 use modules::{
-    assessment, authzen, cbor_protocol, decision_gate, http_rewrap, media_api, moderation,
-    ntdf_token, owner_kas, platform_proxy,
+    authzen, cbor_protocol, decision_gate, http_rewrap, media_api, moderation, ntdf_token,
+    owner_kas, platform_proxy,
 };
 use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
@@ -1369,45 +1369,6 @@ async fn run(
         None => moderation::api::unconfigured_router(),
     };
 
-    // Assessment-record intake (arkavo-rs#94) — off unless ASSESSMENT_INTAKE=on.
-    let assessment_router = match assessment::settings_from_env()
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-    {
-        Some(s) => {
-            let dynamodb = dynamodb_client(s.dynamodb_endpoint.as_deref(), "Assessment").await;
-            let pdp = modules::license::pdp::PlatformPdp::new(
-                &s.platform_url,
-                s.token_url.clone(),
-                s.client_id.clone(),
-                s.client_secret.clone(),
-            )
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            info!(
-                "Assessment intake enabled, table={}, {} configuration(s) ({} accepted), token aud={}",
-                s.table,
-                s.configs.len(),
-                s.configs.accepted(),
-                s.token_audience
-            );
-            assessment::api::router(Arc::new(assessment::api::AssessmentState {
-                people: modules::license::config::person_verifier_from_env(),
-                attestation: Arc::new(assessment::attestation::IdentityRecordToken {
-                    keys: authzen::cose_keys::CoseKeyCache::new(s.cose_keys_url.clone()),
-                    issuer: s.issuer.clone(),
-                    audience: s.token_audience.clone(),
-                }),
-                publish: Arc::new(pdp),
-                store: Arc::new(assessment::store::DynamoAssessmentStore::new(
-                    dynamodb,
-                    s.table.clone(),
-                )),
-                configs: s.configs,
-                clock: assessment::api::now,
-            }))
-        }
-        None => assessment::api::unconfigured_router(),
-    };
-
     // Owner KAS relay (arkavo-rs#163) — off unless OWNER_KAS=on.
     let owner_kas_router = match owner_kas::settings_from_env()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
@@ -1526,7 +1487,6 @@ async fn run(
         .merge(authz_router)
         .merge(authzen_router)
         .merge(moderation_router)
-        .merge(assessment_router)
         .merge(owner_kas_router)
         .merge(media_router)
         .merge(c2pa_router)
