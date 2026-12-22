@@ -1,8 +1,9 @@
 //! Each Arkavo service's own Iroh node for TDF session objects.
 //!
 //! A session object is sealed by identity for one audience (opentdf's
-//! `session_kas`, arkavo-org/opentdf-rs#148) and carries the issuer's
-//! ML-DSA-87 signed TTL. Identity pushes it to the audience service's node;
+//! `session_kas`, arkavo-org/opentdf-rs#148). It holds the session row only,
+//! no account facts, and carries the issuer's ML-DSA-87 signed TTL. The node
+//! never opens it: it reads only the signed TTL. Identity pushes it to the audience service's node;
 //! the node keeps it for exactly that TTL and no longer.
 //!
 //! - [`SessionObjects`] is the node's store: the current object of each
