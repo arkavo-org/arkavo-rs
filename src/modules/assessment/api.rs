@@ -1,7 +1,8 @@
 //! `POST /moderation/v1/assessment-records`: Creator registers an assessment
 //! record. Checks, in order: the bearer (a person's session CWT), the body,
-//! the record, the record's `sub`, its configuration, the attestation token,
-//! the platform's `publish` decision, then the store. See
+//! the record, the record's `sub`, whether this exact record is already stored
+//! (a replay), its configuration, the attestation token, the platform's
+//! `publish` decision, then the store. See
 //! `docs/assessment-records.md`.
 
 use super::ConfigAllowlist;
@@ -219,6 +220,19 @@ impl AssessmentState {
                 "record is for another account",
             );
         }
+        // Creator retries when the reply to an accepted record was lost. The
+        // identical record passed every check below when it was stored, so it
+        // gets its receipt even if its configuration was retired, its token
+        // expired or the account stopped publishing since. The digest covers
+        // `sub`, compared with the bearer's above. Anything else goes on.
+        let digest = record::record_digest(&bytes);
+        match self.store.get(&rec.policy_uuid, &rec.assessment_id).await {
+            Ok(Some(existing)) if existing.record_digest == URL_SAFE_NO_PAD.encode(digest) => {
+                return receipt(StatusCode::OK, &existing);
+            }
+            Ok(_) => {}
+            Err(e) => return store_fail(e),
+        }
         if !self.configs.accepts(&rec.config_digest) {
             return fail(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -226,7 +240,6 @@ impl AssessmentState {
                 "assessment configuration is not accepted; assess again",
             );
         }
-        let digest = record::record_digest(&bytes);
         let attested = match self
             .attestation
             .verify(&submission.token, &digest, now)
@@ -862,6 +875,51 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{digest}");
             assert_eq!(v["error"], "config_retired");
         }
+    }
+
+    /// `h` after an operator retired the test configuration and restarted.
+    fn retire_config(h: Harness) -> Harness {
+        let old = Arc::try_unwrap(h.st).ok().unwrap();
+        let st = Arc::new(AssessmentState {
+            configs: ConfigAllowlist::parse(&format!("{CONFIG_DIGEST} retired\n")).unwrap(),
+            ..old
+        });
+        Harness { st, ..h }
+    }
+
+    #[tokio::test]
+    async fn a_stored_record_replays_after_its_configuration_is_retired() {
+        let h = harness();
+        let rec = canonical(&record_value());
+        let (status, first) = register(&h, &rec).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let h = retire_config(h);
+        let (status, again) = register(&h, &rec).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again, first);
+        // Other bytes under the stored key are not a replay.
+        let other = with(|m| {
+            m.insert("createdAt".into(), json!(1_792_713_601));
+        });
+        let (status, v) = register(&h, &other).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(v["error"], "config_retired");
+        // Nor does another account's session get the receipt.
+        let t = record_token(&h, &rec, vec![]);
+        let (status, _) = post(&h, &session(&h, OTHER), body(&rec, &t)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_stored_record_replays_after_the_account_stops_publishing() {
+        let h = harness();
+        let rec = canonical(&record_value());
+        assert_eq!(register(&h, &rec).await.0, StatusCode::CREATED);
+        *h.pdp.outcome.lock().unwrap() = Err(LicenseError::Forbidden("platform denied"));
+        // The record token has expired too: the stored record was attested.
+        let (status, v) = post(&h, &session(&h, SUB), body(&rec, "expired")).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(h.pdp.calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
