@@ -25,44 +25,52 @@ use nanotdf::{error, info};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::tls_ml_dsa::{KeyTypes, MlDsa};
 use super::tls_profile::{self, crypto};
 use crypto::rustls::pki_types::pem::PemObject;
 use crypto::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use crypto::rustls::server::{ClientHello, ResolvesServerCert};
 use crypto::rustls::sign::CertifiedKey;
-use crypto::rustls::{DistinguishedName, SignatureScheme};
-use crypto::tls::CertificateKey;
-use crypto::{CryptoError, SignatureAlgorithm, TlsError};
-
-/// The one scheme an MTC key signs the handshake with. The TLS provider loads
-/// only ML-DSA-87 keys; ML-DSA-44 and ML-DSA-65 are arkavo-rs#214.
-pub const SCHEME: SignatureScheme = SignatureScheme::ML_DSA_87;
+use crypto::rustls::{DistinguishedName, Error, InconsistentKeys, SignatureScheme};
 
 /// How often the pair is re-read.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 
-/// `TLS_MTC_CERT_PATH` and `TLS_MTC_KEY_PATH`.
+/// `TLS_MTC_CERT_PATH`, `TLS_MTC_KEY_PATH` and `TLS_MTC_KEY_TYPES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MtcPaths {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// The ML-DSA parameter sets the key may have, at startup and on reload.
+    pub key_types: KeyTypes,
 }
 
 impl MtcPaths {
-    /// Reads the two variables; see [`MtcPaths::from_values`].
+    /// Reads the three variables; see [`MtcPaths::from_values`].
     pub fn from_env() -> Result<Option<Self>, String> {
         Self::from_values(
             std::env::var("TLS_MTC_CERT_PATH").ok().as_deref(),
             std::env::var("TLS_MTC_KEY_PATH").ok().as_deref(),
+            std::env::var("TLS_MTC_KEY_TYPES").ok().as_deref(),
         )
     }
 
-    /// Both set, or neither (an empty value counts as unset); one alone is refused.
-    pub fn from_values(cert: Option<&str>, key: Option<&str>) -> Result<Option<Self>, String> {
+    /// Both paths set, or neither (an empty value counts as unset); one alone is
+    /// refused. A bad `TLS_MTC_KEY_TYPES` is refused even without the paths.
+    pub fn from_values(
+        cert: Option<&str>,
+        key: Option<&str>,
+        key_types: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let key_types = KeyTypes::parse(key_types)?;
         let set = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
         match (set(cert), set(key)) {
             (None, None) => Ok(None),
-            (Some(cert), Some(key)) => Ok(Some(Self { cert, key })),
+            (Some(cert), Some(key)) => Ok(Some(Self {
+                cert,
+                key,
+                key_types,
+            })),
             (Some(_), None) => Err("TLS_MTC_CERT_PATH is set but TLS_MTC_KEY_PATH is not".into()),
             (None, Some(_)) => Err("TLS_MTC_KEY_PATH is set but TLS_MTC_CERT_PATH is not".into()),
         }
@@ -76,6 +84,8 @@ pub struct Mtc {
     /// SEQUENCE).
     issuer: DistinguishedName,
     not_after: DateTime,
+    /// The scheme the key signs the handshake with.
+    scheme: SignatureScheme,
     /// SHA-256 over both files, to tell a replaced pair. Never logged.
     digest: [u8; 32],
 }
@@ -92,10 +102,10 @@ impl std::fmt::Debug for Mtc {
 impl Mtc {
     /// Validates a pair as PEM: the certificate file (a leading
     /// `CERTIFICATE PROPERTIES` block is skipped) must hold at least one
-    /// certificate, the key must be a PKCS#8 ML-DSA-87 key in the seed or
-    /// seed-and-expanded form (RFC 9881 §6; the provider refuses expanded-only),
-    /// and the key's public key must be the leaf's SubjectPublicKeyInfo.
-    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
+    /// certificate, the key must be a PKCS#8 ML-DSA key of a set in `key_types`,
+    /// in the seed or seed-and-expanded form (RFC 9881 §6; expanded-only is
+    /// refused), and the key's public key must be the leaf's SubjectPublicKeyInfo.
+    pub fn from_pem(cert_pem: &[u8], key_pem: &[u8], key_types: &KeyTypes) -> Result<Self, String> {
         let chain = CertificateDer::pem_slice_iter(cert_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("TLS_MTC_CERT_PATH is not PEM: {e}"))?;
@@ -107,20 +117,20 @@ impl Mtc {
 
         let key = PrivatePkcs8KeyDer::from_pem_slice(key_pem)
             .map_err(|e| format!("TLS_MTC_KEY_PATH is not a PEM PKCS#8 private key: {e}"))?;
-        let resolved = tls_profile::resolve_policy(false).map_err(|e| e.to_string())?;
-        let key = CertificateKey::from_pkcs8_der(
-            &resolved,
-            SignatureAlgorithm::MlDsa87,
-            key.secret_pkcs8_der(),
-        )
-        .map_err(|e| {
-            format!(
-                "TLS_MTC_KEY_PATH is not an ML-DSA-87 key the TLS provider loads: it signs \
-                 with ML-DSA-87 only (arkavo-rs#214) and the PKCS#8 must carry the seed: {e}"
-            )
-        })?;
-        let certified = resolved.certified_key(chain, &key).map_err(|e| match e {
-            CryptoError::Tls(TlsError::KeyMismatch) => {
+        let key = key.secret_pkcs8_der();
+        let set = MlDsa::of_pkcs8(key).ok_or("TLS_MTC_KEY_PATH is not an ML-DSA key")?;
+        if !key_types.allows(set) {
+            return Err(format!(
+                "TLS_MTC_KEY_PATH is an {} key and TLS_MTC_KEY_TYPES allows {key_types}",
+                set.name()
+            ));
+        }
+        let key = set
+            .signing_key(key)
+            .map_err(|e| format!("TLS_MTC_KEY_PATH: {} key: {e}", set.name()))?;
+        let certified = CertifiedKey::new(chain, key);
+        certified.keys_match().map_err(|e| match e {
+            Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
                 "TLS_MTC_KEY_PATH is not the key of the certificate in TLS_MTC_CERT_PATH"
                     .to_string()
             }
@@ -131,6 +141,7 @@ impl Mtc {
             certified: Arc::new(certified),
             issuer: DistinguishedName::from(issuer),
             not_after,
+            scheme: set.scheme(),
             digest: pair_digest(cert_pem, key_pem),
         })
     }
@@ -158,7 +169,7 @@ impl Mtc {
 
     /// The selection rule. `now` is seconds since the Unix epoch.
     ///
-    /// The MTC is sent only when the client offers [`SCHEME`], names this issuer
+    /// The MTC is sent only when the client offers the key's scheme, names this issuer
     /// in `certificate_authorities`, and the certificate has not expired. Offering
     /// ML-DSA alone says nothing about trusting an MTC issuer.
     pub fn selected_by(
@@ -167,7 +178,7 @@ impl Mtc {
         authorities: Option<&[DistinguishedName]>,
         now: u64,
     ) -> bool {
-        schemes.contains(&SCHEME)
+        schemes.contains(&self.scheme)
             && authorities.is_some_and(|names| {
                 names
                     .iter()
@@ -181,7 +192,7 @@ impl Mtc {
             "issuer [{}], notAfter {}, scheme {:?}",
             self.issuer_text(),
             self.not_after,
-            SCHEME
+            self.scheme
         )
     }
 }
@@ -352,7 +363,7 @@ impl MtcStore {
     /// Loads the pair at startup (and `--preflight`); any fault is an error.
     pub fn load(paths: MtcPaths) -> Result<Arc<Self>, String> {
         let (cert, key) = read_pair(&paths)?;
-        let mtc = Mtc::from_pem(&cert, &key)?;
+        let mtc = Mtc::from_pem(&cert, &key, &paths.key_types)?;
         info!(
             "TLS: Merkle Tree Certificate loaded from {}: {}; sent only to a client that \
              offers the scheme and names the issuer in certificate_authorities",
@@ -413,7 +424,7 @@ impl MtcStore {
         if pair_digest(&cert, &key) == self.current().digest {
             return Reload::Unchanged;
         }
-        match Mtc::from_pem(&cert, &key) {
+        match Mtc::from_pem(&cert, &key, &self.paths.key_types) {
             Ok(mtc) => {
                 info!("TLS: Merkle Tree Certificate reloaded: {}", mtc.describe());
                 *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(mtc);
@@ -508,8 +519,8 @@ impl ResolvesServerCert for MtcResolver {
 #[cfg(test)]
 mod tests {
     //! The server side cannot tell an MTC from any other certificate with an
-    //! ML-DSA-87 subject key, so these tests stand one in with an ordinary X.509
-    //! leaf holding an ML-DSA-87 key, issued by a test CA. Checking a real MTC's
+    //! ML-DSA subject key, so these tests stand one in with an ordinary X.509
+    //! leaf holding an ML-DSA key, issued by a test CA. Checking a real MTC's
     //! proof is the client's work (arkavo-rs#215) and is not exercised here.
 
     use super::*;
@@ -517,10 +528,12 @@ mod tests {
     use crypto::rustls::client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
-    use crypto::rustls::crypto::{CryptoProvider, verify_tls13_signature};
-    use crypto::rustls::pki_types::{PrivateKeyDer, ServerName, UnixTime};
+    use crypto::rustls::crypto::{
+        CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature,
+    };
+    use crypto::rustls::pki_types::{PrivateKeyDer, ServerName, UnixTime, alg_id};
     use crypto::rustls::{self, ClientConfig, DigitallySignedStruct, ServerConfig};
-    use crypto::test_support;
+    use crypto::{SignatureAlgorithm, rcgen as rcgen14, test_support};
     use tls_profile::AdditionalCertificate;
 
     fn pem(label: &str, der: &[u8]) -> String {
@@ -560,6 +573,48 @@ mod tests {
         }
     }
 
+    /// The same stand-in with an ML-DSA-44 or ML-DSA-65 key, which `test_support`
+    /// does not make. The key is PKCS#8 in the seed form, as certark writes it.
+    fn small_pair(set: MlDsa) -> Pair {
+        let algorithm = match set {
+            MlDsa::L44 => &rcgen14::PKCS_ML_DSA_44,
+            MlDsa::L65 => &rcgen14::PKCS_ML_DSA_65,
+            MlDsa::L87 => unreachable!("pair()"),
+        };
+        let ca_key = rcgen14::KeyPair::generate().unwrap();
+        let mut ca = rcgen14::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.distinguished_name
+            .push(rcgen14::DnType::CommonName, format!("{} CA", set.name()));
+        ca.is_ca = rcgen14::IsCa::Ca(rcgen14::BasicConstraints::Unconstrained);
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let key = rcgen14::KeyPair::generate_for(algorithm).unwrap();
+        let leaf = rcgen14::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &rcgen14::Issuer::new(ca, ca_key))
+            .unwrap();
+        Pair {
+            cert_pem: leaf.pem(),
+            key_pem: key.serialize_pem(),
+            leaf: leaf.der().to_vec(),
+            hint: roots.subjects(),
+        }
+    }
+
+    /// `TLS_MTC_KEY_TYPES` as an operator writes it.
+    fn key_types(value: &str) -> KeyTypes {
+        KeyTypes::parse(Some(value)).unwrap()
+    }
+
+    fn load(cert_pem: &str, key_pem: &str) -> Result<Mtc, String> {
+        Mtc::from_pem(
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            &KeyTypes::default(),
+        )
+    }
+
     /// The classical P-256 chain and key the listener serves by default.
     fn classical() -> (
         Vec<CertificateDer<'static>>,
@@ -573,16 +628,28 @@ mod tests {
     }
 
     fn store(name: &str, pair: &Pair) -> (Arc<MtcStore>, MtcPaths, PathBuf) {
+        store_allowing(name, pair, KeyTypes::default())
+    }
+
+    fn store_allowing(
+        name: &str,
+        pair: &Pair,
+        key_types: KeyTypes,
+    ) -> (Arc<MtcStore>, MtcPaths, PathBuf) {
         let dir = std::env::temp_dir().join(format!("arks_mtc_{}_{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let paths = MtcPaths {
             cert: dir.join("mtc.pem"),
             key: dir.join("mtc.key"),
+            key_types,
         };
         std::fs::write(&paths.cert, &pair.cert_pem).unwrap();
         std::fs::write(&paths.key, &pair.key_pem).unwrap();
         (MtcStore::load(paths.clone()).unwrap(), paths, dir)
     }
+
+    /// The scheme of [`pair`]'s key.
+    const SCHEME: SignatureScheme = SignatureScheme::ML_DSA_87;
 
     const CLASSICAL_SCHEMES: &[SignatureScheme] = &[
         SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -636,12 +703,7 @@ mod tests {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls13_signature(
-                message,
-                cert,
-                dss,
-                &self.provider.signature_verification_algorithms,
-            )
+            verify_tls13_signature(message, cert, dss, &all_ml_dsa(&self.provider))
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -650,6 +712,24 @@ mod tests {
 
         fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
             self.hints.as_deref()
+        }
+    }
+
+    /// The provider's handshake verifiers plus ML-DSA-44 and ML-DSA-65, which it
+    /// carries for certificate signatures and does not map to a scheme.
+    fn all_ml_dsa(provider: &CryptoProvider) -> WebPkiSupportedAlgorithms {
+        let WebPkiSupportedAlgorithms { all, mapping } = provider.signature_verification_algorithms;
+        let mut mapping = mapping.to_vec();
+        for (scheme, id) in [
+            (SignatureScheme::ML_DSA_44, alg_id::ML_DSA_44),
+            (SignatureScheme::ML_DSA_65, alg_id::ML_DSA_65),
+        ] {
+            let verifier = *all.iter().find(|a| a.public_key_alg_id() == id).unwrap();
+            mapping.push((scheme, Box::leak(Box::new([verifier]))));
+        }
+        WebPkiSupportedAlgorithms {
+            all,
+            mapping: Box::leak(mapping.into_boxed_slice()),
         }
     }
 
@@ -747,6 +827,100 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn ml_dsa_44_and_65_are_refused_unless_key_types_names_them() {
+        for set in [MlDsa::L44, MlDsa::L65] {
+            let mtc = small_pair(set);
+            let e = load(&mtc.cert_pem, &mtc.key_pem).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "TLS_MTC_KEY_PATH is an {} key and TLS_MTC_KEY_TYPES allows ml-dsa-87",
+                    set.name()
+                )
+            );
+            let allowed = key_types(set.name());
+            let loaded =
+                Mtc::from_pem(mtc.cert_pem.as_bytes(), mtc.key_pem.as_bytes(), &allowed).unwrap();
+            assert!(loaded.describe().contains(&format!("{:?}", set.scheme())));
+            // Another key of the same set is still not the certificate's.
+            let e = Mtc::from_pem(
+                mtc.cert_pem.as_bytes(),
+                small_pair(set).key_pem.as_bytes(),
+                &allowed,
+            )
+            .unwrap_err();
+            assert!(e.contains("is not the key of the certificate"), "{e}");
+        }
+        // Naming one set refuses the others, ML-DSA-87 included.
+        let mtc = pair();
+        assert!(
+            Mtc::from_pem(
+                mtc.cert_pem.as_bytes(),
+                mtc.key_pem.as_bytes(),
+                &key_types("ml-dsa-44")
+            )
+            .is_err()
+        );
+    }
+
+    /// The acceptance of arkavo-rs#214: the listener's own config, FIPS check
+    /// included, serves the leaf and signs CertificateVerify with its scheme.
+    #[test]
+    fn a_listener_serves_an_ml_dsa_44_or_65_leaf() {
+        for set in [MlDsa::L44, MlDsa::L65] {
+            let mtc = small_pair(set);
+            let (store, _, dir) = store_allowing(set.name(), &mtc, key_types(set.name()));
+            let (server, classical_leaf) = tcp_config(Some(&store));
+            crypto::fips::assert_fips_server_config(&server).unwrap();
+
+            let mut schemes = vec![set.scheme()];
+            schemes.extend_from_slice(CLASSICAL_SCHEMES);
+            let (leaf, scheme) = handshake(&server, &schemes, Some(&mtc.hint)).unwrap();
+            assert_eq!((leaf, scheme), (mtc.leaf.clone(), set.scheme()));
+
+            // Another ML-DSA set, or no hint: the classical chain.
+            for (schemes, hints) in [(with_ml_dsa(), Some(mtc.hint.as_slice())), (schemes, None)] {
+                let (leaf, scheme) = handshake(&server, &schemes, hints).unwrap();
+                assert_eq!(leaf, classical_leaf);
+                assert_eq!(scheme, SignatureScheme::ECDSA_NISTP256_SHA256);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The certificate's key type can change at renewal, within the list only.
+    #[test]
+    fn reload_holds_the_key_types() {
+        let first = pair();
+        let (store, paths, dir) =
+            store_allowing("key_types", &first, key_types("ml-dsa-87,ml-dsa-44"));
+        let (server, _) = tcp_config(Some(&store));
+        let put = |pair: &Pair| {
+            std::fs::write(&paths.cert, &pair.cert_pem).unwrap();
+            std::fs::write(&paths.key, &pair.key_pem).unwrap();
+        };
+        let refused = small_pair(MlDsa::L65);
+        put(&refused);
+        let Reload::Rejected(why) = store.reload() else {
+            panic!("ML-DSA-65 is not in the list");
+        };
+        assert!(why.contains("TLS_MTC_KEY_TYPES allows ml-dsa-87,ml-dsa-44"));
+        let (leaf, _) = handshake(&server, &with_ml_dsa(), Some(&first.hint)).unwrap();
+        assert_eq!(leaf, first.leaf);
+
+        let second = small_pair(MlDsa::L44);
+        put(&second);
+        assert_eq!(store.reload(), Reload::Replaced);
+        let schemes = [SCHEME, SignatureScheme::ML_DSA_44];
+        let (leaf, scheme) = handshake(&server, &schemes, Some(&second.hint)).unwrap();
+        assert_eq!(
+            (leaf, scheme),
+            (second.leaf.clone(), SignatureScheme::ML_DSA_44)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(feature = "http3")]
     #[test]
     fn the_http3_config_serves_the_same_store() {
@@ -817,9 +991,9 @@ mod tests {
     #[test]
     fn a_key_that_is_not_the_certificates_is_refused() {
         let (a, b) = (pair(), pair());
-        let e = Mtc::from_pem(a.cert_pem.as_bytes(), b.key_pem.as_bytes()).unwrap_err();
+        let e = load(&a.cert_pem, &b.key_pem).unwrap_err();
         assert!(e.contains("is not the key of the certificate"), "{e}");
-        assert!(Mtc::from_pem(a.cert_pem.as_bytes(), a.key_pem.as_bytes()).is_ok());
+        assert!(load(&a.cert_pem, &a.key_pem).is_ok());
 
         // And at startup, from files.
         let dir = std::env::temp_dir().join(format!("arks_mtc_{}_mismatch", std::process::id()));
@@ -827,6 +1001,7 @@ mod tests {
         let paths = MtcPaths {
             cert: dir.join("mtc.pem"),
             key: dir.join("mtc.key"),
+            key_types: KeyTypes::default(),
         };
         std::fs::write(&paths.cert, &a.cert_pem).unwrap();
         std::fs::write(&paths.key, &b.key_pem).unwrap();
@@ -835,44 +1010,44 @@ mod tests {
     }
 
     #[test]
-    fn a_key_that_is_not_ml_dsa_87_is_refused() {
+    fn a_key_that_is_not_ml_dsa_is_refused() {
         // A consistent pair, but P-256: the pair is for an ML-DSA certificate.
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let e = Mtc::from_pem(
-            ck.cert.pem().as_bytes(),
-            ck.key_pair.serialize_pem().as_bytes(),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains("not an ML-DSA-87 key the TLS provider loads"),
-            "{e}"
-        );
-        assert!(e.contains("arkavo-rs#214"), "{e}");
+        let e = load(&ck.cert.pem(), &ck.key_pair.serialize_pem()).unwrap_err();
+        assert!(e.contains("is not an ML-DSA key"), "{e}");
 
         let good = pair();
-        let e = Mtc::from_pem(b"", good.key_pem.as_bytes()).unwrap_err();
+        let e = load("", &good.key_pem).unwrap_err();
         assert!(e.contains("holds no certificate"), "{e}");
-        let e = Mtc::from_pem(good.cert_pem.as_bytes(), b"").unwrap_err();
+        let e = load(&good.cert_pem, "").unwrap_err();
         assert!(e.contains("TLS_MTC_KEY_PATH"), "{e}");
     }
 
     #[test]
     fn the_two_paths_are_set_together_or_not_at_all() {
-        assert_eq!(MtcPaths::from_values(None, None), Ok(None));
-        assert_eq!(MtcPaths::from_values(Some(""), Some("")), Ok(None));
+        assert_eq!(MtcPaths::from_values(None, None, None), Ok(None));
+        assert_eq!(
+            MtcPaths::from_values(Some(""), Some(""), Some("")),
+            Ok(None)
+        );
         assert_eq!(
             MtcPaths::from_values(
                 Some("/srv/arks-test/mtc.pem"),
-                Some("/srv/arks-test/mtc.key")
+                Some("/srv/arks-test/mtc.key"),
+                Some("ml-dsa-44"),
             ),
             Ok(Some(MtcPaths {
                 cert: "/srv/arks-test/mtc.pem".into(),
                 key: "/srv/arks-test/mtc.key".into(),
+                key_types: key_types("ml-dsa-44"),
             }))
         );
-        let e = MtcPaths::from_values(Some("/srv/arks-test/mtc.pem"), None).unwrap_err();
+        // A bad list stops startup even when no certificate is configured.
+        let e = MtcPaths::from_values(None, None, Some("ml-dsa")).unwrap_err();
+        assert!(e.contains("TLS_MTC_KEY_TYPES"), "{e}");
+        let e = MtcPaths::from_values(Some("/srv/arks-test/mtc.pem"), None, None).unwrap_err();
         assert!(e.contains("TLS_MTC_KEY_PATH is not"), "{e}");
-        let e = MtcPaths::from_values(Some(""), Some("/srv/arks-test/mtc.key")).unwrap_err();
+        let e = MtcPaths::from_values(Some(""), Some("/srv/arks-test/mtc.key"), None).unwrap_err();
         assert!(e.contains("TLS_MTC_CERT_PATH is not"), "{e}");
     }
 
@@ -906,7 +1081,7 @@ mod tests {
         assert_eq!(from_file[0].as_ref(), mtc.leaf.as_slice());
 
         // And the MTC loader.
-        let loaded = Mtc::from_pem(file.as_bytes(), mtc.key_pem.as_bytes()).unwrap();
+        let loaded = load(&file, &mtc.key_pem).unwrap();
         assert_eq!(loaded.certified().cert.len(), 1);
         assert_eq!(loaded.certified().cert[0].as_ref(), mtc.leaf.as_slice());
     }
@@ -914,7 +1089,7 @@ mod tests {
     #[test]
     fn an_expired_mtc_is_not_selected() {
         let mtc = pair();
-        let loaded = Mtc::from_pem(mtc.cert_pem.as_bytes(), mtc.key_pem.as_bytes()).unwrap();
+        let loaded = load(&mtc.cert_pem, &mtc.key_pem).unwrap();
         let end = loaded.not_after_unix();
         let hint = Some(mtc.hint.as_slice());
         assert!(loaded.selected_by(&[SCHEME], hint, end));
@@ -948,7 +1123,7 @@ mod tests {
 
         // GeneralizedTime (rcgen's default notAfter is the year 4096).
         let mtc = pair();
-        let loaded = Mtc::from_pem(mtc.cert_pem.as_bytes(), mtc.key_pem.as_bytes()).unwrap();
+        let loaded = load(&mtc.cert_pem, &mtc.key_pem).unwrap();
         assert_eq!(loaded.issuer_text(), "CN=crypto-profile test CA");
         assert!(loaded.not_after.to_string().starts_with("4096-"));
 

@@ -39,12 +39,14 @@ beside its usual certificate, on both listeners. It is off unless both variables
 
 ```bash
 export TLS_MTC_CERT_PATH=/path/to/mtc.pem      # the MTC, PEM
-export TLS_MTC_KEY_PATH=/path/to/mtc_key.pem   # its PKCS#8 ML-DSA-87 private key, PEM
+export TLS_MTC_KEY_PATH=/path/to/mtc_key.pem   # its PKCS#8 ML-DSA private key, PEM
+export TLS_MTC_KEY_TYPES=ml-dsa-87             # optional; the default shown
 ```
 
-With both unset the listeners are built exactly as before. One without the other, either
-without `TLS_CERT_PATH`, a relative path (`--preflight`), an unreadable file, a key that is
-not ML-DSA-87 or a key that is not the certificate's stops startup and `arks --preflight`.
+With both paths unset the listeners are built exactly as before. One without the other, either
+without `TLS_CERT_PATH`, a relative path (`--preflight`), an unreadable file, a key of a type
+that `TLS_MTC_KEY_TYPES` does not name or a key that is not the certificate's stops startup
+and `arks --preflight`.
 
 A standalone MTC is an X.509-encoded certificate with an ML-DSA subject key, so serving it
 needs nothing MTC-specific: arks sends the certificate and signs the handshake with the
@@ -52,26 +54,55 @@ ML-DSA key. Checking the proof inside the certificate is the client's work (#215
 certificate file may start with a `CERTIFICATE PROPERTIES` block (the ACME
 `application/pem-certificate-chain-with-properties` format); arks skips it.
 
+### Key types
+
+`TLS_MTC_KEY_TYPES` is a comma list of `ml-dsa-44`, `ml-dsa-65` and `ml-dsa-87`: the ML-DSA
+parameter sets the MTC's key may have, checked at startup and at every reload. An unknown or
+repeated name stops startup.
+
+The default is `ml-dsa-87` alone, the set CNSA 2.0 names. The setting exists because the
+issuers differ:
+
+| Issuer | Subscriber keys it takes |
+|---|---|
+| Arkavo MTC (`arkavo-ca`) | ML-DSA-44, 65, 87 (certark's default is 65; use `--key-type ml-dsa-87` for arks) |
+| Let's Encrypt, profile `mtcshortlived`, staging only (2026-12-22) | ML-DSA-44 only |
+
+So a Let's Encrypt MTC needs `TLS_MTC_KEY_TYPES=ml-dsa-44` (or a list with it). The key signs
+only the TLS handshake, for as long as the certificate lives; it protects no stored data. The
+issuer's own signature inside an MTC is ML-DSA-44 whichever key the subscriber has: it is the
+only CA and mirror key type `arkavo-ca` uses and Chrome's root program takes today. A larger
+subscriber key therefore does not make an MTC chain ML-DSA-87 end to end.
+
+The provider (`crypto-profile-awslc4`) signs with ML-DSA-87 keys only. ML-DSA-44 and
+ML-DSA-65 keys are signed in `src/modules/tls_ml_dsa.rs`, with the same AWS-LC FIPS module
+through `aws-lc-rs`. The setting affects this certificate alone: `TLS_CERT_PATH` and what arks
+accepts from its peers do not change.
+
 ### Which client gets it
 
 **No public client trusts an MTC issuer yet** (no browser, no Apple platform), so the usual
 chain in `TLS_CERT_PATH` stays the default. A handshake gets the MTC only when all of these
 hold; every other handshake gets the usual chain:
 
-1. the ClientHello's `signature_algorithms` offers `ML_DSA_87` (the scheme the key signs
-   with);
+1. the ClientHello's `signature_algorithms` offers the scheme the key signs with
+   (`ML_DSA_87` for an ML-DSA-87 key);
 2. the ClientHello's `certificate_authorities` extension (RFC 8446 §4.2.4) contains the
    MTC's issuer Name, compared byte for byte as DER;
 3. the MTC's `notAfter` has not passed.
 
 Offering ML-DSA alone is not a trust signal: a client can check an ML-DSA signature
 without trusting any MTC issuer. A relying party built on rustls sends the hint by
-returning the issuer from `ServerCertVerifier::root_hint_subjects`. The trust anchor
-identifiers extension (draft-ietf-tls-trust-anchor-ids) is not used: rustls 0.23 does not
-expose it to the server. There is no per-hostname (SNI) override.
+returning the issuer from `ServerCertVerifier::root_hint_subjects`; Arkavo's `mtc-rustls`
+does with `MtcServerVerifier::with_issuer_hint`. The trust anchor identifiers extension
+(draft-ietf-tls-trust-anchor-ids) is the signal the MTC draft recommends, and it advises
+relying parties against `certificate_authorities`, because a landmark-relative certificate has
+the same issuer. arks does not use it: rustls 0.23 does not expose it to the server. Until it
+does, configure only a standalone MTC here, never a landmark-relative one. There is no
+per-hostname (SNI) override.
 
 ML-DSA signs TLS 1.3 handshakes only, so a client that asks for the MTC must negotiate
-TLS 1.3 (it always does on HTTP/3). A client that offers only `ML_DSA_87` and does not name
+TLS 1.3 (it always does on HTTP/3). A client that offers only ML-DSA and does not name
 the issuer is given the usual chain and its handshake fails, as it would without an MTC.
 
 ### Renewal without a restart
@@ -93,11 +124,9 @@ At startup arks logs the MTC's issuer, `notAfter` and scheme, or that none is co
 
 ### Limits
 
-- **ML-DSA-87 only.** The TLS provider (`crypto-profile-awslc4`) signs handshakes with
-  ML-DSA-87 keys only. An MTC with an ML-DSA-44 or ML-DSA-65 key is refused at load;
-  see [#214](https://github.com/arkavo-org/arkavo-rs/issues/214).
+- ML-DSA keys only, of the types in `TLS_MTC_KEY_TYPES`.
 - The key file is an unencrypted PKCS#8 `PRIVATE KEY` that carries the seed: RFC 9881's
-  `seed` or `both` form. The `expandedKey`-only form is refused by the provider.
+  `seed` or `both` form. The `expandedKey`-only form is refused.
 - One MTC at a time, from one issuer.
 - arks does not check the MTC's proof, its names or its `notBefore`; it checks only that
   the key matches and the certificate has not expired. A pair that is already expired at

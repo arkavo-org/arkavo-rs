@@ -60,6 +60,7 @@ pub fn check_paths(vars: impl Iterator<Item = (String, String)>) -> Result<(), S
     match crate::modules::tls_mtc::MtcPaths::from_values(
         get("TLS_MTC_CERT_PATH"),
         get("TLS_MTC_KEY_PATH"),
+        get("TLS_MTC_KEY_TYPES"),
     ) {
         Err(e) => problems.push(e),
         Ok(Some(_)) if vars.get("TLS_CERT_PATH").is_none_or(|v| v.is_empty()) => {
@@ -177,6 +178,17 @@ mod tests {
             check_paths(vars(&key_only))
                 .unwrap_err()
                 .contains("TLS_MTC_KEY_PATH is set but TLS_MTC_CERT_PATH is not")
+        );
+
+        let mut key_types = tls.clone();
+        key_types.push(("TLS_MTC_KEY_TYPES", "ml-dsa-44"));
+        assert_eq!(check_paths(vars(&key_types)), Ok(()));
+        key_types.pop();
+        key_types.push(("TLS_MTC_KEY_TYPES", "any"));
+        assert!(
+            check_paths(vars(&key_types))
+                .unwrap_err()
+                .contains("TLS_MTC_KEY_TYPES")
         );
 
         let mtc = [

@@ -216,8 +216,9 @@ export PORT=8443                                   # Unified server port (HTTP +
 export TLS_CERT_PATH=/path/to/fullchain.pem        # Optional, disables TLS if not set
 export TLS_KEY_PATH=/path/to/privkey.pem
 export TLS_ALLOW_TLS12=false                       # Listener is TLS 1.3 only; true re-admits TLS 1.2 (ops rollback); true/false, 1/0, yes/no, anything else stops startup
-export TLS_MTC_CERT_PATH=/path/to/mtc.pem           # Optional additional Merkle Tree Certificate (both or neither, needs TLS); sent only to a client that offers ML-DSA-87 and names its issuer in certificate_authorities; re-read every 30 s; see docs/tls.md
-export TLS_MTC_KEY_PATH=/path/to/mtc_key.pem        # Its PKCS#8 ML-DSA-87 key; a key that is not the certificate's stops startup and --preflight
+export TLS_MTC_CERT_PATH=/path/to/mtc.pem           # Optional additional Merkle Tree Certificate (both or neither, needs TLS); sent only to a client that offers its key's ML-DSA scheme and names its issuer in certificate_authorities; re-read every 30 s; see docs/tls.md
+export TLS_MTC_KEY_PATH=/path/to/mtc_key.pem        # Its PKCS#8 ML-DSA key; a key that is not the certificate's stops startup and --preflight
+export TLS_MTC_KEY_TYPES=ml-dsa-87                  # Optional; comma list of ml-dsa-44, ml-dsa-65, ml-dsa-87 the MTC key may have (default shown); Let's Encrypt issues for ml-dsa-44 only; an unknown name stops startup
 export KAS_KEY_PATH=/path/to/recipient_private_key.pem  # EC key for NanoTDF (required)
 export KAS_RSA_KEY_PATH=/path/to/kas_rsa_private_pkcs8.pem  # RSA key for Standard TDF (optional)
 export NATS_URL=nats://localhost:4222
@@ -385,6 +386,7 @@ Generated files are in `src/bin/schemas/`.
 - `src/modules/fairplay.rs` - FairPlay Streaming integration (optional feature)
 - `src/modules/crypto.rs` - Cryptographic primitives
 - `src/modules/tls_profile.rs` - TLS policy for every listener (crypto-profile, AWS-LC FIPS); see `docs/tls.md`
+- `src/modules/tls_ml_dsa.rs` - ML-DSA-44/65 handshake keys for that certificate, and `TLS_MTC_KEY_TYPES`
 - `src/modules/tls_mtc.rs` - Optional additional Merkle Tree Certificate: selection rule, reload; see `docs/tls.md`
 - `src/modules/moderation/` - Report intake, moderator queue and actions (DynamoDB + NATS); see `docs/moderation.md`
 - `src/modules/assessment/` - Assessment-record intake: record parsing/canonical check, attestation token (trait), publish decision, DynamoDB store; see `docs/assessment-records.md`
