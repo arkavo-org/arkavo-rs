@@ -28,7 +28,15 @@ struct RecordingPusher {
 
 #[async_trait]
 impl Pusher for RecordingPusher {
-    async fn alert(&self, token: &str, env: &str, collapse: &str, exp: i64) -> PushOutcome {
+    async fn alert(
+        &self,
+        text: &str,
+        token: &str,
+        env: &str,
+        collapse: &str,
+        exp: i64,
+    ) -> PushOutcome {
+        assert_eq!(text, ALERT_TEXT);
         self.sent
             .lock()
             .unwrap()

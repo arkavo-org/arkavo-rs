@@ -62,6 +62,12 @@ pub struct IdentityDirectoryConfig {
     /// `{route_id}` is replaced; the service `DELETE` of the push token,
     /// e.g. `{issuer}/owner-kas/routes/{route_id}/relay/push`.
     pub push_url: String,
+    pub client: RelayClientConfig,
+}
+
+/// arks's `owner-kas-relay` client at identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayClientConfig {
     pub token_url: String,
     pub client_id: String,
     pub client_secret: String,
@@ -70,10 +76,25 @@ pub struct IdentityDirectoryConfig {
     pub audience: Option<String>,
 }
 
+impl std::fmt::Debug for RelayClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayClientConfig")
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Calls identity with the relay client's service token.
+pub struct RelayClient {
+    config: RelayClientConfig,
+    pub(crate) http: reqwest::Client,
+    token: tokio::sync::Mutex<Option<(String, Instant)>>,
+}
+
 pub struct IdentityDirectory {
     config: IdentityDirectoryConfig,
-    http: reqwest::Client,
-    token: tokio::sync::Mutex<Option<(String, Instant)>>,
+    client: RelayClient,
     cache: tokio::sync::Mutex<HashMap<String, (Instant, RouteInfo)>>,
 }
 
@@ -84,30 +105,33 @@ struct RelayView {
     environment: Option<String>,
 }
 
+/// A push token arks can use, or `None`: the APNs key is production-only
+/// (ADR-0074 decision 7).
+pub fn production_push(apns_token: &str, environment: Option<&str>) -> Option<Push> {
+    let ok = environment == Some("production")
+        && (64..=200).contains(&apns_token.len())
+        && apns_token.bytes().all(|b| b.is_ascii_hexdigit());
+    ok.then(|| Push {
+        apns_token: apns_token.to_ascii_lowercase(),
+        environment: "production".into(),
+    })
+}
+
 fn info_from(view: RelayView) -> Option<RouteInfo> {
     if !is_bare_subject(&view.owner_sub) {
         return None;
     }
-    // The APNs key is production-only (ADR-0074 decision 7).
-    let push = match (view.apns_token, view.environment.as_deref()) {
-        (Some(t), Some("production"))
-            if (64..=200).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            Some(Push {
-                apns_token: t.to_ascii_lowercase(),
-                environment: "production".into(),
-            })
-        }
-        _ => None,
-    };
+    let push = view
+        .apns_token
+        .and_then(|t| production_push(&t, view.environment.as_deref()));
     Some(RouteInfo {
         owner_sub: view.owner_sub,
         push,
     })
 }
 
-impl IdentityDirectory {
-    pub fn new(config: IdentityDirectoryConfig) -> Self {
+impl RelayClient {
+    pub fn new(config: RelayClientConfig) -> Self {
         Self {
             config,
             http: crate::modules::http_client::builder()
@@ -115,12 +139,7 @@ impl IdentityDirectory {
                 .build()
                 .expect("reqwest client"),
             token: tokio::sync::Mutex::new(None),
-            cache: tokio::sync::Mutex::new(HashMap::new()),
         }
-    }
-
-    fn url(template: &str, route_id: &str) -> String {
-        template.replace("{route_id}", route_id)
     }
 
     async fn service_token(&self, force: bool) -> Option<String> {
@@ -166,44 +185,70 @@ impl IdentityDirectory {
         Some(token)
     }
 
-    /// One read at identity. A 401 renews the service token once.
-    async fn fetch(&self, route_id: &str) -> Result<RouteInfo, LookupError> {
-        let url = Self::url(&self.config.relay_url, route_id);
+    /// Send `request` with the service token; a 401 renews the token once.
+    /// `None`: identity could not be asked (logged as `what`).
+    pub async fn send(
+        &self,
+        what: &str,
+        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Option<reqwest::Response> {
         let mut renewed = false;
         loop {
-            let token = self
-                .service_token(renewed)
-                .await
-                .ok_or(LookupError::Unavailable)?;
-            let resp = self
-                .http
-                .get(&url)
+            let token = self.service_token(renewed).await?;
+            match request(&self.http)
                 .header(SERVICE_TOKEN_HEADER, &token)
                 .send()
                 .await
-                .map_err(|e| {
-                    warn!("owner-kas: route read failed: {}", e.without_url());
+            {
+                Ok(r) if r.status().as_u16() == 401 && !renewed => renewed = true,
+                Ok(r) => return Some(r),
+                Err(e) => {
+                    warn!("{what} failed: {}", e.without_url());
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+impl IdentityDirectory {
+    pub fn new(config: IdentityDirectoryConfig) -> Self {
+        Self {
+            client: RelayClient::new(config.client.clone()),
+            config,
+            cache: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn url(template: &str, route_id: &str) -> String {
+        template.replace("{route_id}", route_id)
+    }
+
+    /// One read at identity.
+    async fn fetch(&self, route_id: &str) -> Result<RouteInfo, LookupError> {
+        let url = Self::url(&self.config.relay_url, route_id);
+        let resp = self
+            .client
+            .send("owner-kas: route read", |http| http.get(&url))
+            .await
+            .ok_or(LookupError::Unavailable)?;
+        match resp.status().as_u16() {
+            200 => {
+                let view: RelayView = resp.json().await.map_err(|_| {
+                    warn!("owner-kas: route read unparseable");
                     LookupError::Unavailable
                 })?;
-            match resp.status().as_u16() {
-                200 => {
-                    let view: RelayView = resp.json().await.map_err(|_| {
-                        warn!("owner-kas: route read unparseable");
-                        LookupError::Unavailable
-                    })?;
-                    return info_from(view).ok_or_else(|| {
-                        warn!("owner-kas: route read has an invalid owner_sub");
-                        LookupError::Unavailable
-                    });
-                }
-                404 => return Err(LookupError::Unknown),
-                410 => return Err(LookupError::Retired),
-                401 if !renewed => renewed = true,
-                other => {
-                    // 403: this client isn't on OWNER_KAS_RELAY_CLIENT_IDS.
-                    warn!("owner-kas: route read refused: HTTP {other}");
-                    return Err(LookupError::Unavailable);
-                }
+                info_from(view).ok_or_else(|| {
+                    warn!("owner-kas: route read has an invalid owner_sub");
+                    LookupError::Unavailable
+                })
+            }
+            404 => Err(LookupError::Unknown),
+            410 => Err(LookupError::Retired),
+            other => {
+                // 403: this client isn't on OWNER_KAS_RELAY_CLIENT_IDS.
+                warn!("owner-kas: route read refused: HTTP {other}");
+                Err(LookupError::Unavailable)
             }
         }
     }
@@ -250,20 +295,17 @@ impl RouteDirectory for IdentityDirectory {
         {
             info.push = None;
         }
-        let Some(token) = self.service_token(false).await else {
-            return;
-        };
-        match self
-            .http
-            .delete(Self::url(&self.config.push_url, route_id))
-            .header(SERVICE_TOKEN_HEADER, &token)
-            .json(&serde_json::json!({ "apns_token": apns_token }))
-            .send()
+        let url = Self::url(&self.config.push_url, route_id);
+        let body = serde_json::json!({ "apns_token": apns_token });
+        if let Some(r) = self
+            .client
+            .send("owner-kas: push token delete", |http| {
+                http.delete(&url).json(&body)
+            })
             .await
+            && !r.status().is_success()
         {
-            Ok(r) if r.status().is_success() => {}
-            Ok(r) => warn!("owner-kas: push token delete refused: HTTP {}", r.status()),
-            Err(e) => warn!("owner-kas: push token delete failed: {}", e.without_url()),
+            warn!("owner-kas: push token delete refused: HTTP {}", r.status());
         }
     }
 }
@@ -319,48 +361,23 @@ pub(crate) mod memory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_server {
     use super::*;
 
-    const SUB: &str = "0a1b2c3d-0000-4000-8000-0000000000aa";
-    const TOKEN: &str = "a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1";
+    pub const TOKEN_OK: &str = r#"{"access_token":"svc","expires_in":300}"#;
 
-    fn view(sub: &str, token: Option<&str>, env: Option<&str>) -> RelayView {
-        RelayView {
-            owner_sub: sub.into(),
-            apns_token: token.map(Into::into),
-            environment: env.map(Into::into),
+    pub fn client_config(base: &str) -> RelayClientConfig {
+        RelayClientConfig {
+            token_url: format!("{base}/oauth/token"),
+            client_id: "owner-kas-relay".into(),
+            client_secret: "s".into(),
+            audience: None,
         }
-    }
-
-    #[test]
-    fn only_production_tokens_are_kept() {
-        let info = info_from(view(SUB, Some(TOKEN), Some("production"))).unwrap();
-        assert_eq!(info.push.unwrap().apns_token, TOKEN);
-        assert_eq!(
-            info_from(view(SUB, Some(TOKEN), Some("development")))
-                .unwrap()
-                .push,
-            None
-        );
-        assert_eq!(
-            info_from(view(SUB, Some("zz"), Some("production")))
-                .unwrap()
-                .push,
-            None
-        );
-        assert_eq!(info_from(view(SUB, None, None)).unwrap().push, None);
-    }
-
-    #[test]
-    fn owner_sub_must_be_bare() {
-        assert!(info_from(view(&format!("arkavo:{SUB}"), None, None)).is_none());
-        assert!(info_from(view(&SUB.to_uppercase(), None, None)).is_none());
     }
 
     /// One-shot HTTP server on loopback: answers each request in `responses`
     /// in order and records the request lines.
-    async fn server(
+    pub async fn server(
         responses: Vec<(u16, &'static str)>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -407,23 +424,61 @@ mod tests {
         });
         (format!("http://{addr}"), seen)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_server::*;
+    use super::*;
+
+    const SUB: &str = "0a1b2c3d-0000-4000-8000-0000000000aa";
+    const TOKEN: &str = "a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3e4f5a0b1";
+
+    fn view(sub: &str, token: Option<&str>, env: Option<&str>) -> RelayView {
+        RelayView {
+            owner_sub: sub.into(),
+            apns_token: token.map(Into::into),
+            environment: env.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn only_production_tokens_are_kept() {
+        let info = info_from(view(SUB, Some(TOKEN), Some("production"))).unwrap();
+        assert_eq!(info.push.unwrap().apns_token, TOKEN);
+        assert_eq!(
+            info_from(view(SUB, Some(TOKEN), Some("development")))
+                .unwrap()
+                .push,
+            None
+        );
+        assert_eq!(
+            info_from(view(SUB, Some("zz"), Some("production")))
+                .unwrap()
+                .push,
+            None
+        );
+        assert_eq!(info_from(view(SUB, None, None)).unwrap().push, None);
+    }
+
+    #[test]
+    fn owner_sub_must_be_bare() {
+        assert!(info_from(view(&format!("arkavo:{SUB}"), None, None)).is_none());
+        assert!(info_from(view(&SUB.to_uppercase(), None, None)).is_none());
+    }
 
     fn directory(base: &str) -> IdentityDirectory {
         let mut d = IdentityDirectory::new(IdentityDirectoryConfig {
             relay_url: format!("{base}/owner-kas/routes/{{route_id}}/relay"),
             push_url: format!("{base}/owner-kas/routes/{{route_id}}/relay/push"),
-            token_url: format!("{base}/oauth/token"),
-            client_id: "owner-kas-relay".into(),
-            client_secret: "s".into(),
-            audience: None,
+            client: client_config(base),
         });
         // Loopback test server is plain HTTP.
-        d.http = reqwest::Client::new();
+        d.client.http = reqwest::Client::new();
         d
     }
 
     const ROUTE: &str = "01JC5Z8Q4M7N2P3R6S9T0V1W2X";
-    const TOKEN_OK: &str = r#"{"access_token":"svc","expires_in":300}"#;
 
     #[tokio::test]
     async fn reads_caches_and_falls_back_while_identity_is_down() {

@@ -307,6 +307,11 @@ pub struct ReportRecord {
     /// `blockedPublicID`; only for sorting and filtering, it triggers nothing.
     #[serde(default)]
     pub from_creator: bool,
+    /// The last alert to moderators' phones about this report while it waited
+    /// in `received`: 0 (it arrived), 12 or 20 hours. `None`: none yet, so the
+    /// next check sends one (`alerts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerted_hours: Option<i64>,
 }
 
 impl ReportRecord {
@@ -337,6 +342,7 @@ impl ReportRecord {
             expires_at: None,
             policy_id: report.policy_id,
             from_creator,
+            alerted_hours: None,
         }
     }
 

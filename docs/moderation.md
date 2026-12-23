@@ -23,7 +23,7 @@ below returns 404, except the suspension read route, which returns 503 (see
 | One record per report | Keyed by the report ID with a conditional put. A second report about the same recording is a new record. A resubmission of the same ID by the same account with the same content returns 200 with the original receipt, before any rate limit is applied. Any other reuse of an ID returns 409. |
 | Abuse limits | 10 reports per account per hour and 50 per day, counted in Redis. Over a limit returns 429 with `Retry-After`. Only new reports are counted: a retry of a stored report, or a request that fails because the store is down, uses no quota. If Redis is unreachable, the report is accepted, because losing a report is worse than accepting one more. The body is capped at 64 KiB, which holds any note the viewer accepts. |
 | Retention | 365 days after the report is resolved (`MODERATION_RETENTION_DAYS`), enforced by DynamoDB TTL on `expires_at`. An open report never expires. |
-| Notification | NATS `moderation.reports.received`. The alert names the report and its target and carries neither the note nor the reporter. |
+| Notification | NATS `moderation.reports.received`. The event names the report and its target and carries neither the note nor the reporter. With `MODERATION_ALERTS=on`, also a push to moderators' phones: see [Report alerts](#report-alerts) (arkavo-rs#191). |
 | Suspensions | `suspend` also records a per-account suspension, read by the OpenTDF platform's `constraints.publishing_status` (opentdf-platform#59) and lifted by a moderator. See [Suspensions](#suspensions) (arkavo-rs#93). |
 | Actions | Takedown and suspend are published to NATS as `moderation.actions.takedown` and `moderation.actions.suspend` for the enforcing services (tdf-iroh-s3#17, authnz-rs#91). They are sent before the report is stored as actioned; if they cannot be delivered, the PATCH returns 503 and the report is unchanged. |
 
@@ -157,6 +157,43 @@ curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/j
   -d '{"status":"actioned","actions":["takedown"],"note":"violates content standard"}' \
   https://platform.arkavo.net/moderation/v1/reports/<id>
 ```
+
+## Report alerts
+
+With `MODERATION_ALERTS=on` (off by default; arkavo-rs#191), arks sends an APNs
+push to the Arkavo app on moderators' phones:
+
+| When | Text |
+|---|---|
+| A report arrives | A new report is waiting for review. |
+| Still `received` after 12 hours | A report has been waiting over 12 hours for review. |
+| Still `received` after 20 hours | A report has been waiting over 20 hours. Please respond within 24 hours. |
+
+The texts are fixed. They pass through Apple, so they name no reporter,
+creator, recording or reason.
+
+- **Which phones:** identity holds them (authnz-rs `docs/moderator-push.md`,
+  identity 0.59.0). For each alert, arks reads `GET {OIDC_ISSUER}/moderators/push`
+  as the `owner-kas-relay` client: the phones of the accounts that hold the
+  moderator role at that moment. arks keeps no list. A token that APNs answers
+  with 410 or `BadDeviceToken` is deleted there. A wrong topic or provider
+  token is arks's own fault and deletes nothing.
+- **Timing:** a push goes out about 3 seconds after the report is stored, and
+  never delays or fails the reporter's request. Reports arriving within a
+  minute of it share the next one. Waiting reports are checked every 5 minutes;
+  one alert, with the most urgent text, covers all that are due.
+- **Recorded on the report** as `alertedHours` (0, 12 or 20) once an alert went
+  out, so a restart neither loses nor repeats one. A report without it is
+  alerted at the next check, including reports that were waiting when alerts
+  were turned on. If APNs or identity can't be reached, nothing is
+  recorded and the next check tries again. A crash between the push and the
+  record can repeat one alert.
+- **An alert that reaches no phone** logs an ERROR that starts with
+  `moderation alert reached nobody`, followed by the cause: no phone is
+  registered, identity is unavailable, identity refuses the client (401 or 403:
+  check `MODERATOR_PUSH_CLIENT_IDS` there; trying again won't help), or every
+  push failed. Nothing watches the log yet. With no phone registered the alert
+  counts as done, so that line comes at most three times per report.
 
 ## Suspensions
 
@@ -662,6 +699,7 @@ MODERATION_RATE_LIMIT_HOURLY=10                   # 0 disables
 MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
+MODERATION_ALERTS=on                              # off (default) | on: pushes to moderators' phones; needs APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and OWNER_KAS_RELAY_CLIENT_SECRET (docs/owner-kas.md), not OWNER_KAS=on
 MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 # development only: DynamoDB Local instead of AWS; unset in production
 MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns # set: takedowns on (key release checks); unset: off
 TAKEDOWN_REFRESH_SECS=30                          # at least 1; scan interval
@@ -680,7 +718,8 @@ Each stored report holds:
 - the policy uuid the reporter gave, and whether the reporter named their own
   account as the creator (`fromCreator`);
 - whether the reporter blocked the creator;
-- the app version and the two timestamps.
+- the app version and the two timestamps;
+- the last alert sent to moderators about it (`alertedHours`).
 
 It holds no IP address, device identifier or token. Rate-limit counters hold
 the account ID in Redis for at most a day. Records are deleted 365 days after
