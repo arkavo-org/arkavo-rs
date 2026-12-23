@@ -67,7 +67,7 @@ impl PlatformPdp {
         })
     }
 
-    async fn service_token(&self, force: bool) -> Result<String, LicenseError> {
+    pub(super) async fn service_token(&self, force: bool) -> Result<String, LicenseError> {
         let mut guard = self.service_token.lock().await;
         if !force
             && let Some((t, exp)) = guard.as_ref()
