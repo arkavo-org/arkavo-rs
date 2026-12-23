@@ -65,9 +65,16 @@ policy evaluation stays in the platform, which also authenticates the caller
 
 | Caller | Method | Request shape |
 |---|---|---|
-| Person (passkey token: `aud` holds `arkavo`, person `sub`, no agent marker) | `GetDecision` only | `entityIdentifier` exactly `{"withRequestToken": true}` (the caller's own access), `action.name` `read`, one `resource` with 1–32 `attributeValues.fqns` (each `https://`, ≤ 1024 bytes), optional `ephemeralId` |
+| Person (passkey token: `aud` holds `arkavo`, person `sub`, no agent marker) | `GetDecision` only | `entityIdentifier` exactly `{"withRequestToken": true}` (the caller's own access), `action.name` `read` or `publish`, one `resource` with 1–32 `attributeValues.fqns` (each `https://`, ≤ 1024 bytes), optional `ephemeralId` |
 | Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–8 entities (person, up to six devices, environment), `action.name` `read` or `publish`, 1–8 `resources` as above |
 | Anyone else, any other method | — | 404 `unimplemented` |
+
+A person may ask about `publish` so that Creator can offer only the audiences
+the account may publish to, such as `official/value/<own account id>`
+("Everyone on Arkavo"). The answer grants nothing: the catalog node decides
+again when something is published, with the device in its entity chain. A
+person's request carries no device, so values guarded by the policy's
+`device_rules` (`arkavo-creator/value/publish`) are always denied here.
 
 Every request must be Connect JSON (`Content-Type: application/json`, camelCase
 field names) of at most 64 KiB, with no other fields: `fulfillableObligationFqns` may only be
