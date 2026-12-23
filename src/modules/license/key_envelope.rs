@@ -22,6 +22,8 @@ const PROFILE: &str = "urn:arkavo:fairplay:key-envelope:1";
 const MAX_PLAINTEXT: usize = 2_097_152;
 /// The largest accepted `0.payload`: nonce, ciphertext and GCM tag.
 pub const MAX_ENCRYPTED_PAYLOAD: usize = MAX_PLAINTEXT + 28;
+/// The most characters `deviceSignature`'s two strings may have together.
+const MAX_DEVICE_SIGNATURE: usize = 4096;
 
 #[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +38,34 @@ struct Track {
     key: String,
     iv: String,
 }
+/// Checks the shape of `deviceSignature`, the producing app's App Attest
+/// signature: exactly `keyId`, 32 bytes, and a nonempty `assertion`, both in
+/// canonical padded base64. The signature isn't verified, so nothing may rely
+/// on it.
+fn check_device_signature(mut member: BTreeMap<String, String>) -> Result<(), LicenseError> {
+    let (Some(key_id), Some(assertion), true) = (
+        member.remove("keyId"),
+        member.remove("assertion"),
+        member.is_empty(),
+    ) else {
+        return Err(FORBIDDEN_MANIFEST);
+    };
+    if key_id.len() + assertion.len() > MAX_DEVICE_SIGNATURE
+        || bytes(&Value::String(key_id))?.len() != 32
+        || bytes(&Value::String(assertion))?.is_empty()
+    {
+        return Err(FORBIDDEN_MANIFEST);
+    }
+    Ok(())
+}
+
+/// A member that may be absent but not `null`, which `Option` alone accepts.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {
@@ -44,6 +74,9 @@ struct Envelope {
     content_key_id: String,
     tracks: Vec<Track>,
     files: Vec<MediaFile>,
+    /// A map, because a derived struct would also accept a JSON array.
+    #[serde(default, deserialize_with = "present")]
+    device_signature: Option<BTreeMap<String, String>>,
 }
 
 /// A wrapping key's `kid`: the first 16 bytes (32 lowercase hex) of the
@@ -288,6 +321,9 @@ pub(super) fn check(
         || envelope.asset_id.len() > 1024
     {
         return Err(FORBIDDEN_MANIFEST);
+    }
+    if let Some(signature) = envelope.device_signature {
+        check_device_signature(signature)?;
     }
     let files: Vec<MediaFile> =
         serde_json::from_value(policy["arkavo:media"].clone()).map_err(|_| FORBIDDEN_MANIFEST)?;
@@ -537,6 +573,64 @@ pub(crate) mod tests {
         assert_eq!(tracks[1].key, [2; 16]);
         assert_eq!(tracks[0].content_iv, [3; 16]);
         assert_eq!(tracks[1].content_iv, [4; 16]);
+    }
+    /// The fixture envelope with `deviceSignature` set to `value`.
+    fn verify_device_signature(value: Value) -> Result<CheckedPolicy, LicenseError> {
+        let (mut manifest, _, mut envelope, _) = fixture();
+        envelope["deviceSignature"] = value;
+        let payload = seal(&mut manifest, &envelope);
+        verify(&manifest, Some(&payload))
+    }
+    #[test]
+    fn a_well_formed_device_signature_is_accepted() {
+        let key_id = STANDARD.encode([0xfb; 32]);
+        let longest = "A".repeat(MAX_DEVICE_SIGNATURE - key_id.len());
+        for assertion in [STANDARD.encode([0xa2; 150]), longest] {
+            let value = json!({"keyId": key_id, "assertion": assertion});
+            assert!(verify_device_signature(value).is_ok());
+        }
+    }
+    #[test]
+    fn a_malformed_device_signature_is_refused() {
+        let key_id = STANDARD.encode([0xfb; 32]);
+        let assertion = STANDARD.encode([0xa2; 150]);
+        let too_long = "A".repeat(MAX_DEVICE_SIGNATURE - key_id.len() + 4);
+        for (label, value) in [
+            ("null", Value::Null),
+            ("string", json!(assertion)),
+            ("array", json!([key_id, assertion])),
+            ("empty object", json!({})),
+            ("no keyId", json!({"assertion": assertion})),
+            ("no assertion", json!({"keyId": key_id})),
+            (
+                "another member",
+                json!({"keyId": key_id, "assertion": assertion, "x": 1}),
+            ),
+            (
+                "short keyId",
+                json!({"keyId": STANDARD.encode([1; 31]), "assertion": assertion}),
+            ),
+            (
+                "unpadded keyId",
+                json!({"keyId": key_id.trim_end_matches('='), "assertion": assertion}),
+            ),
+            (
+                "base64url keyId",
+                json!({"keyId": key_id.replace('+', "-").replace('/', "_"), "assertion": assertion}),
+            ),
+            ("empty assertion", json!({"keyId": key_id, "assertion": ""})),
+            (
+                "assertion not base64",
+                json!({"keyId": key_id, "assertion": "@@@@"}),
+            ),
+            ("too long", json!({"keyId": key_id, "assertion": too_long})),
+        ] {
+            assert_eq!(
+                verify_device_signature(value).err(),
+                Some(FORBIDDEN_MANIFEST),
+                "{label}"
+            );
+        }
     }
     #[test]
     fn rejects_missing_truncated_tampered_and_oversized_payload() {
