@@ -235,8 +235,14 @@ impl AssessmentCheck {
         }
         match response.status() {
             reqwest::StatusCode::OK => {}
+            // Only identity's own answer: a missing route is a fault.
             reqwest::StatusCode::NOT_FOUND => {
-                return Err(refuse("assessment: unknown device key"));
+                let answer: Value = response.json().await.unwrap_or(Value::Null);
+                if answer["error"] == "not_found" {
+                    return Err(refuse("assessment: unknown device key"));
+                }
+                nanotdf::error!("device key lookup: HTTP 404 without identity's answer");
+                return Err(FAULT);
             }
             status => {
                 nanotdf::error!("device key lookup: identity answered HTTP {status}");

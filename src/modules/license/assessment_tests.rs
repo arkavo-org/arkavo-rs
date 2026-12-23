@@ -141,6 +141,11 @@ pub(crate) async fn mount_device(server: &MockServer, times: u64) {
 async fn identity() -> MockServer {
     let server = MockServer::start().await;
     tokens(&server).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"error": "not_found"})))
+        .with_priority(10)
+        .mount(&server)
+        .await;
     server
 }
 
@@ -296,6 +301,9 @@ async fn a_fault_at_identity_is_a_503() {
         ResponseTemplate::new(400),
         ResponseTemplate::new(401),
         ResponseTemplate::new(403),
+        // The route is missing: not identity's answer about a key.
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(404).set_body_json(json!({"error": "no such route"})),
         ResponseTemplate::new(429),
         ResponseTemplate::new(500),
         ResponseTemplate::new(302).insert_header("location", "/elsewhere"),

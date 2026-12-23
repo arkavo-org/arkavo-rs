@@ -344,13 +344,19 @@ pub async fn authorize_license(
         LicenseError::Forbidden("manifest refused")
     })?;
     if let Some(assessment) = &license.assessment {
-        assessment.check(&policy, &license.pdp).await.map_err(|e| {
-            warn!("license {rid}: manifest refused: {}", e.reason());
-            match e {
-                LicenseError::Forbidden(_) => LicenseError::Forbidden("manifest refused"),
-                other => other,
-            }
-        })?;
+        assessment
+            .check(&policy, &license.pdp)
+            .await
+            .map_err(|e| match e {
+                LicenseError::Forbidden(reason) => {
+                    warn!("license {rid}: manifest refused: {reason}");
+                    LicenseError::Forbidden("manifest refused")
+                }
+                other => {
+                    warn!("license {rid}: assessment unavailable: {}", other.reason());
+                    other
+                }
+            })?;
     }
     // Same for the platform: an explicit deny and a bad-input refusal (e.g. an
     // unknown attribute) look identical to the client; 503s pass through.
@@ -1835,7 +1841,9 @@ mod license_pipeline_tests {
             ),
         ] {
             let lookup = Mock::given(method("GET"))
-                .respond_with(ResponseTemplate::new(status))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"error": "not_found"})),
+                )
                 .mount_as_scoped(&server)
                 .await;
             let (mut st, issuer, request, uuid) = assessed(&server, case);
