@@ -458,7 +458,9 @@ An active item refuses whatever its scope. The refusal is the usual 403
 {"error": "forbidden", "message": "content removed", "reason": "content_removed"}
 ```
 
-No other refusal has a `reason` field: the field is absent, not null. Shipped
+The only other refusal with a `reason` is `assessment_refused`
+(`docs/fairplay-key-envelope.md` "Required assessment", off by default);
+elsewhere the field is absent, not null. Shipped
 viewers therefore decode every response as before. arks logs
 `license <rid>: refused takedown policy=<uuid>` at INFO, and the NATS
 `key_request` event records `policy_denied` as for any 403.

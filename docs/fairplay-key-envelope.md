@@ -52,7 +52,7 @@ The check runs on every key request, renewals included, after the manifest check
 
 arks reads the key from `GET {OIDC_ISSUER}/device-keys/<keyId as unpadded base64url>` with its `arks-media` service token. The answer must name the same app, `appEnv` `production` and `keyPolicyVerified` `true`, and the key must hash to `keyId`. A key that passes is kept in memory for one hour, although the route answers `no-store`; that is agreed with identity. A refusal is never kept.
 
-A package that fails gets the generic 403 `manifest refused`, with the reason in arks's log only; so does a key identity doesn't know (404 with `"error": "not_found"`). Any other answer, another 404 included, or none, is a 503.
+A package that fails gets the same 403 whichever check failed, `{"error":"forbidden","message":"assessment refused","reason":"assessment_refused"}`, with the cause in arks's log only. So does a key identity doesn't know (404 with `"error": "not_found"`). Any other answer, another 404 included, or none, is a 503.
 
 Settings, read at startup; a malformed one stops startup:
 

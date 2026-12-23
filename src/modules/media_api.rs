@@ -128,7 +128,7 @@ pub struct SessionHeartbeatResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub message: String,
-    /// A machine reason, today only `content_removed` (a takedown). Absent,
+    /// A machine reason, `content_removed` (a takedown) or `assessment_refused`. Absent,
     /// not null, on every other error, so shipped viewers decode as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -349,8 +349,8 @@ pub async fn authorize_license(
             .await
             .map_err(|e| match e {
                 LicenseError::Forbidden(reason) => {
-                    warn!("license {rid}: manifest refused: {reason}");
-                    LicenseError::Forbidden("manifest refused")
+                    warn!("license {rid}: assessment refused: {reason}");
+                    crate::modules::license::ASSESSMENT_REFUSED
                 }
                 other => {
                     warn!("license {rid}: assessment unavailable: {}", other.reason());
@@ -1827,12 +1827,12 @@ mod license_pipeline_tests {
             (
                 "no-assertion",
                 200,
-                LicenseError::Forbidden("manifest refused"),
+                crate::modules::license::ASSESSMENT_REFUSED,
             ),
             (
                 "valid-none",
                 404,
-                LicenseError::Forbidden("manifest refused"),
+                crate::modules::license::ASSESSMENT_REFUSED,
             ),
             (
                 "valid-none",
@@ -1891,7 +1891,7 @@ mod license_pipeline_tests {
                 .err();
             assert_eq!(
                 err,
-                Some(LicenseError::Forbidden("manifest refused")),
+                Some(crate::modules::license::ASSESSMENT_REFUSED),
                 "{form}"
             );
         }
