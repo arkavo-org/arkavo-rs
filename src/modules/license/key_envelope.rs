@@ -1,6 +1,7 @@
 //! Arkavo FairPlay key-envelope profile over a single standard OpenTDF segment.
 //! The consumer receives a CKC only. Neither the envelope nor its keys are returned.
 use super::LicenseError;
+use super::assessment::{DeviceSignature, Evidence};
 use super::envelope_mlkem::MlKemEnvelopeKey;
 use super::strict_json::has_unique_keys;
 use super::tdf_policy::{
@@ -40,9 +41,11 @@ struct Track {
 }
 /// Checks the shape of `deviceSignature`, the producing app's App Attest
 /// signature: exactly `keyId`, 32 bytes, and a nonempty `assertion`, both in
-/// canonical padded base64. The signature isn't verified, so nothing may rely
-/// on it.
-fn check_device_signature(mut member: BTreeMap<String, String>) -> Result<(), LicenseError> {
+/// canonical padded base64. `assessment` verifies the signature, and only
+/// when the assessment is required.
+fn check_device_signature(
+    mut member: BTreeMap<String, String>,
+) -> Result<DeviceSignature, LicenseError> {
     let (Some(key_id), Some(assertion), true) = (
         member.remove("keyId"),
         member.remove("assertion"),
@@ -50,13 +53,17 @@ fn check_device_signature(mut member: BTreeMap<String, String>) -> Result<(), Li
     ) else {
         return Err(FORBIDDEN_MANIFEST);
     };
-    if key_id.len() + assertion.len() > MAX_DEVICE_SIGNATURE
-        || bytes(&Value::String(key_id))?.len() != 32
-        || bytes(&Value::String(assertion))?.is_empty()
-    {
+    if key_id.len() + assertion.len() > MAX_DEVICE_SIGNATURE {
         return Err(FORBIDDEN_MANIFEST);
     }
-    Ok(())
+    let key_id = bytes(&Value::String(key_id))?
+        .try_into()
+        .map_err(|_| FORBIDDEN_MANIFEST)?;
+    let assertion = bytes(&Value::String(assertion))?;
+    if assertion.is_empty() {
+        return Err(FORBIDDEN_MANIFEST);
+    }
+    Ok(DeviceSignature { key_id, assertion })
 }
 
 /// A member that may be absent but not `null`, which `Option` alone accepts.
@@ -243,6 +250,7 @@ pub(super) fn check(
     manifest: &Value,
     policy: &Value,
     policy_b64: &str,
+    policy_bytes: &[u8],
     encrypted: &[u8],
     envelope_keys: &EnvelopeKeys,
     kas_urls: &[String],
@@ -322,9 +330,10 @@ pub(super) fn check(
     {
         return Err(FORBIDDEN_MANIFEST);
     }
-    if let Some(signature) = envelope.device_signature {
-        check_device_signature(signature)?;
-    }
+    let device_signature = envelope
+        .device_signature
+        .map(check_device_signature)
+        .transpose()?;
     let files: Vec<MediaFile> =
         serde_json::from_value(policy["arkavo:media"].clone()).map_err(|_| FORBIDDEN_MANIFEST)?;
     if files.is_empty() || files.len() > 8191 || envelope.files != files {
@@ -379,6 +388,14 @@ pub(super) fn check(
         policy_uuid,
         fqns,
         session_bound: true,
+        evidence: Some(Evidence {
+            dek,
+            payload_tag: hash,
+            assertions: manifest["assertions"].clone(),
+            policy_digest: Sha256::digest(policy_bytes).into(),
+            device_signature,
+            mlkem: kao["type"] == "mlkem-wrapped",
+        }),
     })
 }
 

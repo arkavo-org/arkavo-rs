@@ -1,6 +1,7 @@
 //! FairPlay license authorization: who may receive a content key, and for
 //! which TDF policy. See docs/superpowers/specs/2026-09-28-fairplay-license-authorization-design.md.
 
+pub mod assessment;
 pub mod config;
 pub mod envelope_mlkem;
 #[cfg(test)]

@@ -238,6 +238,10 @@ export MEDIA_FPS_LEASE_SECONDS=3600                    # CKC lease; must be > 0;
 export MEDIA_ENVELOPE_KMS_KEY_ID=arn:aws:kms:...      # Optional; KSM-only ML-KEM-1024 key in AWS KMS becomes the current envelope key (mlkem-wrapped, alg ML-KEM-1024); RSA envelope keys then only open older packages; must not be the platform KAS's ML-KEM key (checked at startup)
 export MEDIA_ENVELOPE_RSA_KEY_PATH=/path/to/ksm_envelope_pkcs8.pem  # KSM-only RSA key (current unless MEDIA_ENVELOPE_KMS_KEY_ID is set) for the key-envelope profile; unset -> envelope manifests 403; must differ from KAS_RSA_KEY_PATH (docs/fairplay-key-envelope.md)
 export MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS=/path/old1.pem,/path/old2.pem  # Optional; retired envelope keys still accepted by KAO kid (first 32 hex of the SHA-256 of the SPKI DER); see "Key rotation" in docs/fairplay-key-envelope.md
+export MEDIA_REQUIRE_ASSESSMENT=off                    # off (default) | on; on -> FairPlay keys only for key-envelope packages with a valid signed assessment; needs MEDIA_ENVELOPE_KMS_KEY_ID (docs/fairplay-key-envelope.md "Required assessment")
+export MEDIA_ASSESSMENT_APP_ID=M8GS7ZT95Y.com.arkavo.ArkavoCreator  # Required when on; <TeamID>.<bundle id> whose App Attest signature is accepted
+export MEDIA_ASSESSMENT_BUILD_CATEGORIES=2,4           # Accepted App Attest build categories (default shown: TestFlight, App Store)
+export MEDIA_ASSESSMENT_WITHDRAWN_DIGESTS=             # Optional; comma list of configDigest values whose packages are refused
 # FairPlay licensing also requires OPENTDF_PLATFORM_URL (see above)
 # With KAS_RSA_KEY_PATH loaded, licensing also requires KAS_PROXY_MODE=rest|both (startup refuses otherwise)
 

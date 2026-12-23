@@ -1,6 +1,7 @@
 //! Env → license state. Missing credentials fail closed (key requests 503),
 //! they never fall back to issuing unauthorized keys.
 
+use super::assessment::AssessmentCheck;
 use super::envelope_mlkem::MlKemEnvelopeKey;
 use super::key_envelope::{EnvelopeKey, EnvelopeKeys};
 use super::pdp::PlatformPdp;
@@ -18,6 +19,9 @@ pub struct LicenseAuthz {
     /// one and any retired ones (`envelope_keys_from_env`). Unset: envelope
     /// manifests are refused.
     pub envelope_keys: Option<Arc<EnvelopeKeys>>,
+    /// Set: a key is released only for a key-envelope package with a valid
+    /// signed assessment (`MEDIA_REQUIRE_ASSESSMENT`).
+    pub assessment: Option<AssessmentCheck>,
 }
 
 fn read_envelope_key(var: &str, path: &str) -> Result<RsaPrivateKey, String> {
@@ -148,13 +152,27 @@ pub async fn license_authz_from_env(
     if let Some(keys) = &envelope_keys {
         check_platform_mlkem_key(platform_url, keys).await?;
     }
+    let assessment = AssessmentCheck::from_vars(|name| std::env::var(name).ok(), &issuer())?;
+    if assessment.is_some() {
+        require_mlkem_envelope_key(envelope_keys.as_deref())?;
+    }
     let pdp = PlatformPdp::new(platform_url, token_url, client_id, secret)?;
     Ok(Some(LicenseAuthz {
         pdp,
         kas_urls,
         lease_secs,
         envelope_keys,
+        assessment,
     }))
+}
+
+/// Only packages wrapped to the ML-KEM envelope key can pass the assessment
+/// check, so without that key every key request would be refused.
+fn require_mlkem_envelope_key(keys: Option<&EnvelopeKeys>) -> Result<(), String> {
+    if keys.is_some_and(|k| k.mlkem_spkis().next().is_some()) {
+        return Ok(());
+    }
+    Err("MEDIA_REQUIRE_ASSESSMENT=on needs MEDIA_ENVELOPE_KMS_KEY_ID".into())
 }
 
 /// The key-envelope DEK must be wrapped to a key only the KSM holds: one the
@@ -269,6 +287,20 @@ pub fn check_rewrap_exposure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_required_assessment_needs_the_mlkem_envelope_key() {
+        let rsa = RsaPrivateKey::from_pkcs8_pem(
+            &crate::modules::license::fixtures::fixtures().envelope_key_pem,
+        )
+        .unwrap();
+        let rsa = EnvelopeKeys::new(rsa, vec![]).unwrap();
+        let mlkem = EnvelopeKey::MlKem(MlKemEnvelopeKey::generate());
+        let mlkem = EnvelopeKeys::with_keys(mlkem, vec![]).unwrap();
+        assert!(require_mlkem_envelope_key(None).is_err());
+        assert!(require_mlkem_envelope_key(Some(&rsa)).is_err());
+        assert!(require_mlkem_envelope_key(Some(&mlkem)).is_ok());
+    }
 
     #[tokio::test]
     async fn envelope_mlkem_key_must_differ_from_the_platform_kas_key() {

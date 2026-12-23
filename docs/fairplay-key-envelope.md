@@ -23,10 +23,45 @@ Only Arkavo producers (the ArkavoMediaKit packager) write this profile. It is a 
 - Exactly one segment is accepted, with plaintext no larger than 2,097,152 bytes and ciphertext size plaintext + 28. Default segment sizes are 2,097,152 and 2,097,180. The GMAC segment hash is base64 of its trailing 16-byte GCM tag. The HS256 root signature is base64 of raw HMAC-SHA256(DEK, decoded tag).
 - Bound policy `arkavo:fpsProfile` contains the profile URI. Existing `arkavo:components` retains each component's ID, kind and keyBinding. `arkavo:mediaIVs` maps the component IDs to base64 16-byte IVs. `arkavo:media` lists `{name,sha256}` for the encrypted HLS files with canonical base64 SHA-256 digests.
 - Decrypted JSON is `{profile,assetId,contentKeyId,tracks:[{id,key,iv}],files:[{name,sha256}]}`. `contentKeyId` equals the policy UUID, which must be in canonical lowercase hyphenated form. `assetId` is a nonempty recording identifier of at most 1,024 bytes. The track order is video then optional audio, with distinct 16-byte keys. Track IVs and the exact ordered file list must match the bound policy.
-- The decrypted JSON may also have `deviceSignature: {"keyId","assertion"}`, the producing app's App Attest signature. `keyId` is the 32-byte key id and `assertion` the CBOR object `generateAssertion` returns, both in canonical padded base64 (not base64url). It has exactly these two members, and the two strings together are at most 4,096 characters. A malformed one, `null` included, is refused with the generic 403. arks checks only this shape: it doesn't verify the signature, and a package without one is accepted. It belongs only in the encrypted payload, never in `manifest.json`: a public signature would link the packages made on one device. arks versions before 0.25.0 refuse an envelope that has it.
+- The decrypted JSON may also have `deviceSignature: {"keyId","assertion"}`, the producing app's App Attest signature. `keyId` is the 32-byte key id and `assertion` the CBOR object `generateAssertion` returns, both in canonical padded base64 (not base64url). It has exactly these two members, and the two strings together are at most 4,096 characters. A malformed one, `null` included, is refused with the generic 403. arks always checks this shape. It verifies the signature, and refuses a package without one, only when the [assessment is required](#required-assessment). It belongs only in the encrypted payload, never in `manifest.json`: a public signature would link the packages made on one device. arks versions before 0.25.0 refuse an envelope that has it.
 - Inventories have at most 8,191 unique entries, include `master.m3u8`, and use only the agreed root-level HLS filenames: `video/audio.m3u8`, `video/audio-init.mp4`, `video/audio-segmentN.m4s` (canonical decimal N from 0 through 4092). The viewer verifies every actual HLS entry against this inventory before serving it. The server receives no HLS media bytes and cannot itself perform that file hashing.
 
 Duplicate JSON members, unsupported profiles, mixed legacy/payload requests, malformed encodings, mismatched tags, sizes, keys, IVs or inventories fail closed. Public inventory fields become authenticated only after the policy binding succeeds at the KSM; the viewer's local consistency check alone is not authentication.
+
+## Required assessment
+
+With `MEDIA_REQUIRE_ASSESSMENT=on`, arks releases a FairPlay key only for a key-envelope package that carries a signed content assessment. It is off by default, and then nothing in this section is checked.
+
+The check runs on every key request, renewals included, after the manifest checks and the takedown list and before the platform decision:
+
+1. The package is a key envelope wrapped to the ML-KEM envelope key. Profiles v1 and v2 and packages under an RSA envelope key are refused.
+2. `assertions` has exactly one assertion whose statement schema starts with `urn:arkavo:creator:assessment-record:`, and the schema is `urn:arkavo:creator:assessment-record:2`. A schema that matches the prefix only when case is ignored is refused. The assertion has id `assessment`, type `other`, scope `tdo`, appliesToState `unencrypted`, statement format `string`, a `jws` binding, and no other members. Other assertions are ignored, but no two assertions may share an id.
+3. Its binding is a compact JWS under the DEK. The header is `{"alg":"HS256"}`, with or without `"typ":"JWT"`, and nothing else, so an embedded key is refused. The claims are exactly `assertionHash`, the lowercase hex SHA-256 of the assertion's RFC 8785 JSON without `binding`, and `assertionSig`, the base64 of the payload segment's 16-byte tag followed by the 32 bytes of that hash.
+4. The statement value is the record: canonical JSON (sorted keys, no whitespace, at most 1,024 bytes) with exactly `categories` (sorted, out of `nudity` and `violence`), `configDigest` (a SHA-256 in unpadded base64url), `coverage` (`complete`) and `schema`.
+5. The categories equal the policy's `https://arkavo.net/attr/content-category` values. An empty list matches exactly the one value `none`. The attribute is found ignoring ASCII case and accepted only in its exact lowercase form.
+6. `configDigest` isn't in `MEDIA_ASSESSMENT_WITHDRAWN_DIGESTS`.
+7. `deviceSignature.assertion` is an App Attest assertion that verifies with the key identity holds for `keyId`:
+
+   ```
+   clientDataHash = SHA-256("arkavo-assessment-record-v2\n" ‖ SHA-256(record) ‖ SHA-256(decoded policy))
+   nonce          = SHA-256(authenticatorData ‖ clientDataHash)
+   signature      = DER ECDSA P-256 with SHA-256, over the message nonce
+   ```
+
+   `authenticatorData` starts with the SHA-256 of `MEDIA_ASSESSMENT_APP_ID`, and its extensions hold `apple_validation_category_01` as a 4-byte little-endian byte string whose value is in `MEDIA_ASSESSMENT_BUILD_CATEGORIES`. The counter and the flags are ignored.
+
+arks reads the key from `GET {OIDC_ISSUER}/device-keys/<keyId as unpadded base64url>` with its `arks-media` service token. The answer must name the same app, `appEnv` `production` and `keyPolicyVerified` `true`, and the key must hash to `keyId`. A key that passes is kept in memory for one hour, although the route answers `no-store`; that is agreed with identity. A refusal is never kept.
+
+A package that fails gets the generic 403 `manifest refused`, with the reason in arks's log only; so does a key identity doesn't know (404). Any other answer, or none, is a 503.
+
+Settings, read at startup; a malformed one stops startup:
+
+- `MEDIA_REQUIRE_ASSESSMENT`: `off` (default) or `on`. `on` needs `MEDIA_ENVELOPE_KMS_KEY_ID`.
+- `MEDIA_ASSESSMENT_APP_ID`: `<TeamID>.<bundle id>` of the producing app; required when on.
+- `MEDIA_ASSESSMENT_BUILD_CATEGORIES`: accepted build categories, default `2,4` (TestFlight and App Store). Only a test system should accept others.
+- `MEDIA_ASSESSMENT_WITHDRAWN_DIGESTS`: comma list of refused `configDigest` values, empty by default. Adding one stops the packages made with that check at their next key request, until they are protected again.
+
+`src/modules/license/assessment_fixtures/` holds ArkavoMediaKit's test packages, copied unchanged from its commit `c8efd036a8864487d15d96dbcb4d7313d50d8b78`.
 
 ## Deployment boundary
 

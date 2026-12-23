@@ -65,6 +65,8 @@ pub struct CheckedPolicy {
     /// Key-envelope profile: the playback session must have been started
     /// for this policy uuid (the envelope's authenticated `contentKeyId`).
     pub session_bound: bool,
+    /// Key-envelope profile: what the assessment check reads.
+    pub evidence: Option<super::assessment::Evidence>,
 }
 
 /// scheme://host[:non-default-port][/path], lower-cased by `url`, with a
@@ -143,6 +145,7 @@ pub fn check_manifest_with_payload(
             &m,
             &policy,
             policy_b64,
+            &policy_bytes,
             payload,
             envelope_keys,
             kas_urls,
@@ -180,6 +183,7 @@ pub fn check_manifest_with_payload(
         policy_uuid,
         fqns,
         session_bound: false,
+        evidence: None,
     })
 }
 
