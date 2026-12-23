@@ -604,7 +604,7 @@ pub(crate) mod tests {
             ("no assertion", json!({"keyId": key_id})),
             (
                 "another member",
-                json!({"keyId": key_id, "assertion": assertion, "x": 1}),
+                json!({"keyId": key_id, "assertion": assertion, "x": "y"}),
             ),
             (
                 "short keyId",
