@@ -30,16 +30,58 @@ pub struct Settings {
     pub relay_url: String,
     /// Identity's service `DELETE` of a route's push token.
     pub push_url: String,
-    pub token_url: String,
     /// The relay's own identity client (not `arks-media`).
-    pub client_id: String,
-    pub client_secret: String,
-    pub client_audience: Option<String>,
+    pub client: identity::RelayClientConfig,
     /// `None`: no `.p8` configured; requests queue without an alert.
     pub apns: Option<ApnsSettings>,
 }
 
 pub const DEFAULT_APNS_TOPIC: &str = "com.arkavo.Arkavo";
+
+/// The APNs sender's settings, shared by the owner-KAS hint and the moderators'
+/// report alerts (`MODERATION_ALERTS`): all three variables or none.
+pub fn apns_settings_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ApnsSettings>, String> {
+    let get = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    match (
+        get("APNS_KEY_PATH"),
+        get("APNS_KEY_ID"),
+        get("APNS_TEAM_ID"),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(key_path), Some(key_id), Some(team_id)) => Ok(Some(ApnsSettings {
+            key_path,
+            key_id,
+            team_id,
+            topic: get("APNS_TOPIC").unwrap_or_else(|| DEFAULT_APNS_TOPIC.into()),
+        })),
+        _ => Err("APNS_KEY_PATH, APNS_KEY_ID and APNS_TEAM_ID are set together".into()),
+    }
+}
+
+/// The `owner-kas-relay` client at identity, the one that may read push
+/// tokens; `None` without its secret.
+pub fn relay_client_from(
+    get: impl Fn(&str) -> Option<String>,
+    issuer: &str,
+) -> Option<identity::RelayClientConfig> {
+    let get = |k: &str| {
+        get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some(identity::RelayClientConfig {
+        token_url: format!("{}/oauth/token", issuer.trim_end_matches('/')),
+        client_id: get("OWNER_KAS_RELAY_CLIENT_ID").unwrap_or_else(|| "owner-kas-relay".into()),
+        client_secret: get("OWNER_KAS_RELAY_CLIENT_SECRET")?,
+        audience: get("OWNER_KAS_RELAY_CLIENT_AUDIENCE"),
+    })
+}
 
 /// `Ok(None)` when the relay is off (the default).
 pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Settings>, String> {
@@ -56,22 +98,9 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
     }
     let issuer = get("OIDC_ISSUER").unwrap_or_else(|| "https://identity.arkavo.net".into());
     let base = issuer.trim_end_matches('/').to_string();
-    let client_secret = get("OWNER_KAS_RELAY_CLIENT_SECRET")
+    let client = relay_client_from(get, &issuer)
         .ok_or("OWNER_KAS=on requires OWNER_KAS_RELAY_CLIENT_SECRET")?;
-    let apns = match (
-        get("APNS_KEY_PATH"),
-        get("APNS_KEY_ID"),
-        get("APNS_TEAM_ID"),
-    ) {
-        (None, None, None) => None,
-        (Some(key_path), Some(key_id), Some(team_id)) => Some(ApnsSettings {
-            key_path,
-            key_id,
-            team_id,
-            topic: get("APNS_TOPIC").unwrap_or_else(|| DEFAULT_APNS_TOPIC.into()),
-        }),
-        _ => return Err("APNS_KEY_PATH, APNS_KEY_ID and APNS_TEAM_ID are set together".into()),
-    };
+    let apns = apns_settings_from(get)?;
     Ok(Some(Settings {
         cose_keys_url: format!("{base}/.well-known/cose-keys"),
         platform_audience: get("MEDIA_PLATFORM_AUDIENCE")
@@ -80,10 +109,7 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
             .unwrap_or_else(|| format!("{base}/owner-kas/routes/{{route_id}}/relay")),
         push_url: get("OWNER_KAS_PUSH_URL")
             .unwrap_or_else(|| format!("{base}/owner-kas/routes/{{route_id}}/relay/push")),
-        token_url: format!("{base}/oauth/token"),
-        client_id: get("OWNER_KAS_RELAY_CLIENT_ID").unwrap_or_else(|| "owner-kas-relay".into()),
-        client_secret,
-        client_audience: get("OWNER_KAS_RELAY_CLIENT_AUDIENCE"),
+        client,
         issuer,
         apns,
     }))
@@ -129,8 +155,11 @@ mod tests {
             s.relay_url,
             "https://identity.arkavo.net/owner-kas/routes/{route_id}/relay"
         );
-        assert_eq!(s.token_url, "https://identity.arkavo.net/oauth/token");
-        assert_eq!(s.client_id, "owner-kas-relay");
+        assert_eq!(
+            s.client.token_url,
+            "https://identity.arkavo.net/oauth/token"
+        );
+        assert_eq!(s.client.client_id, "owner-kas-relay");
         assert_eq!(s.apns, None);
     }
 

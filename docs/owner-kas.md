@@ -108,10 +108,13 @@ On a new request for a route with a token: `apns-push-type: alert`,
 `{"aps":{"alert":{"body":"Someone is asking to open a file you protected."}}}`.
 No person, file or route goes to Apple. At most one alert per route per 30 s.
 The alert is sent after the 202 and never fails it. `410` or `400
-BadDeviceToken`/`DeviceTokenNotForTopic` makes arks delete the route's push
-token at identity: `DELETE {OIDC_ISSUER}/owner-kas/routes/{route_id}/relay/push`
+BadDeviceToken` makes arks delete the route's push token at identity (since
+0.27.0 not `DeviceTokenNotForTopic`, a wrong topic on arks's side): `DELETE {OIDC_ISSUER}/owner-kas/routes/{route_id}/relay/push`
 with `{"apns_token": "<that token>"}`, same client. Identity removes it only
 if it still matches, so a token the owner set meanwhile survives.
+
+The sender and the `owner-kas-relay` client also serve the moderators'
+[report alerts](moderation.md#report-alerts), with their own switch.
 
 The key (`AuthKey_W3CY524V6Y.p8`, team `M8GS7ZT95Y`) is **production-only**
 (arkavo-ios ADR-0074 decision 7), so alerts go only to `api.push.apple.com`,

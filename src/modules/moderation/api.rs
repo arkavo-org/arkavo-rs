@@ -14,6 +14,7 @@
 //! - `GET    /moderation/v1/takedowns?state=active|lifted`  moderators list them;
 //!   listed service clients (the catalog node) read the complete active list
 
+use super::alerts::Alerts;
 use super::auth::{AuthError, SessionVerifier};
 use super::report::{
     Action, InvalidReport, ReportRecord, ReportSubmission, Status, StatusUpdate, identifier,
@@ -142,6 +143,8 @@ pub struct ModerationState {
     /// `None` when `MODERATION_TAKEDOWNS_TABLE` is unset: no takedown routes,
     /// and a report's `policyId` is not taken down.
     pub takedowns: Option<Takedowns>,
+    /// `None` unless `MODERATION_ALERTS=on`: no pushes.
+    pub alerts: Option<Arc<Alerts>>,
 }
 
 /// The takedown table and this instance's in-memory list of active ones,
@@ -456,6 +459,9 @@ pub async fn submit_report(
     match state.store.insert(&record).await {
         Ok(Inserted::Created) => {
             info!("moderation report received: {}", record.id);
+            if let Some(alerts) = &state.alerts {
+                alerts.report_received();
+            }
             state.notify_received(&record).await;
             (StatusCode::CREATED, Json(receipt(&record))).into_response()
         }
@@ -1127,6 +1133,7 @@ mod tests {
     use super::*;
     use crate::modules::authzen::cose_keys::CoseKeyCache;
     use crate::modules::authzen::cwt_verify::test_support::{keypair, mint, mint_map};
+    use crate::modules::moderation::alerts::memory::{MemoryPhones, RecordingPusher};
     use crate::modules::moderation::store::memory::{MemoryReportStore, MemorySuspensionStore};
     use crate::modules::moderation::takedown::memory::MemoryTakedownStore;
     use axum::body::Body;
@@ -1186,6 +1193,9 @@ mod tests {
         limiter: Arc<Counter>,
         takedown_store: Arc<MemoryTakedownStore>,
         takedown_list: Arc<TakedownList>,
+        phones: Arc<MemoryPhones>,
+        pusher: Arc<RecordingPusher>,
+        alerts: Arc<Alerts>,
     }
 
     const READER: &str = "opentdf-platform";
@@ -1208,6 +1218,9 @@ mod tests {
         let notes = Arc::new(Recorder::default());
         let limiter = Arc::new(Counter::default());
         let suspensions = Arc::new(MemorySuspensionStore::with_reports(store.clone()));
+        let phones = Arc::new(MemoryPhones::default());
+        let pusher = Arc::new(RecordingPusher::default());
+        let alerts = Arc::new(Alerts::new(store.clone(), phones.clone(), pusher.clone()));
         let state = Arc::new(ModerationState {
             store: store.clone(),
             suspensions: suspensions.clone(),
@@ -1230,6 +1243,7 @@ mod tests {
                 list: takedown_list.clone(),
                 reader_limits,
             }),
+            alerts: Some(alerts.clone()),
         });
         Harness {
             app: router(state),
@@ -1239,7 +1253,33 @@ mod tests {
             limiter,
             takedown_store,
             takedown_list,
+            phones,
+            pusher,
+            alerts,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stored_report_alerts_moderators_once() {
+        let h = harness(20);
+        h.phones.set(&["ab"]);
+        tokio::spawn(h.alerts.clone().run());
+        // The second is a retry of the same report: 200, no new alert.
+        assert_eq!(submit(&h, VIEWER, REPORT_ID).await.0, StatusCode::CREATED);
+        assert_eq!(submit(&h, VIEWER, REPORT_ID).await.0, StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        let sent = h.pusher.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "A new report is waiting for review.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_alert_never_fails_the_report() {
+        let h = harness(20);
+        tokio::spawn(h.alerts.clone().run());
+        assert_eq!(submit(&h, VIEWER, REPORT_ID).await.0, StatusCode::CREATED);
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        assert!(h.pusher.sent.lock().unwrap().is_empty());
     }
 
     /// A `client_credentials` token for `client_id`, as identity mints it for
