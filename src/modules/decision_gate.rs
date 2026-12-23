@@ -3,8 +3,10 @@
 //! shape, before arks forwards it to the platform.
 //!
 //! - A person (passkey token): `GetDecision` only, about the caller's own
-//!   token (`withRequestToken: true`), action `read`, one resource with
-//!   1–[`MAX_FQNS`] value FQNs.
+//!   token (`withRequestToken: true`), action `read` or `publish`, one
+//!   resource with 1–[`MAX_FQNS`] value FQNs. `publish` lets Creator show only
+//!   the audiences the account may publish to; the answer grants nothing, and
+//!   the catalog node decides again at publishing.
 //! - A service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node):
 //!   `GetDecisionMultiResource` only, an `entityChain` of at most
 //!   [`MAX_CHAIN_ENTITIES`] entities (person, up to six devices, environment), action `read` or `publish`,
@@ -188,7 +190,7 @@ impl DecisionGate {
     }
 }
 
-/// `{entityIdentifier: {withRequestToken: true}, action: {name: "read"},
+/// `{entityIdentifier: {withRequestToken: true}, action: {name: read|publish},
 /// resource: <one resource>}`, nothing else.
 fn person_request(req: &Map<String, Value>) -> Result<(), Refusal> {
     exact_keys(
@@ -204,7 +206,7 @@ fn person_request(req: &Map<String, Value>) -> Result<(), Refusal> {
             "entityIdentifier must be withRequestToken: true",
         ));
     }
-    action(req.get("action"), &["read"])?;
+    action(req.get("action"), &["read", "publish"])?;
     resource(req.get("resource"))
 }
 
@@ -455,13 +457,59 @@ mod tests {
     }
 
     #[test]
-    fn viewer_reads_only() {
+    fn person_asks_about_read_or_publish_only() {
         let mut b = viewer_body();
         b["action"] = json!({"name": "publish"});
-        assert!(matches!(
-            check(&viewer(), GET_DECISION, b),
-            Err(Refusal::InvalidArgument(_))
-        ));
+        assert_eq!(check(&viewer(), GET_DECISION, b.clone()), Ok(()));
+        for action in [
+            json!({"name": "delete"}),
+            json!({"name": "PUBLISH"}),
+            json!({"name": ""}),
+            json!({"name": ["read", "publish"]}),
+            json!({"name": "publish", "id": "x"}),
+            json!({}),
+        ] {
+            b["action"] = action.clone();
+            assert!(
+                matches!(
+                    check(&viewer(), GET_DECISION, b.clone()),
+                    Err(Refusal::InvalidArgument(_))
+                ),
+                "{action}"
+            );
+        }
+    }
+
+    /// `publish` widens the action alone: it is still about the caller's own
+    /// token, one resource, by the one method.
+    #[test]
+    fn person_publish_keeps_every_other_limit() {
+        let mut publish = viewer_body();
+        publish["action"] = json!({"name": "publish"});
+        for entity in [
+            json!({"token": {"jwt": "x"}}),
+            json!({"entityChain": {"entities": [{}]}}),
+            json!({"withRequestToken": false}),
+        ] {
+            let mut b = publish.clone();
+            b["entityIdentifier"] = entity.clone();
+            assert!(check(&viewer(), GET_DECISION, b).is_err(), "{entity}");
+        }
+        let mut b = publish.clone();
+        b["resource"]["attributeValues"]["fqns"] = json!(vec![FQN; MAX_FQNS + 1]);
+        assert!(check(&viewer(), GET_DECISION, b).is_err());
+        let mut b = publish.clone();
+        b["resources"] = json!([b["resource"].clone()]);
+        assert!(check(&viewer(), GET_DECISION, b).is_err());
+        assert_eq!(
+            check(&viewer(), GET_DECISION_MULTI, node_body()),
+            Err(Refusal::Unimplemented)
+        );
+        let agent = token("agent:abc", &["arkavo", PLATFORM], None);
+        assert_eq!(
+            check(&agent, GET_DECISION, publish),
+            Err(Refusal::Unimplemented)
+        );
     }
 
     #[test]
