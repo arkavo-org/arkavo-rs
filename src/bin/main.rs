@@ -1308,6 +1308,30 @@ async fn run(
         Router::new()
     };
 
+    // One APNs sender for the owner-KAS hint and the moderators' report alerts,
+    // so they share its provider token (APNs limits how often it may change).
+    let owner_kas_setup =
+        owner_kas::settings_from_env().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let apns_settings = moderation_setup
+        .as_ref()
+        .and_then(|(s, _)| s.alerts.as_ref().map(|a| &a.apns))
+        .or(owner_kas_setup.as_ref().and_then(|s| s.apns.as_ref()));
+    let apns_pusher: Option<Arc<dyn owner_kas::apns::Pusher>> = match apns_settings {
+        Some(a) => {
+            let key_pem = std::fs::read_to_string(&a.key_path)
+                .map_err(|e| format!("APNS_KEY_PATH unreadable: {e}"))?;
+            Some(Arc::new(owner_kas::apns::ApnsPusher::new(
+                owner_kas::apns::ApnsConfig {
+                    key_pem,
+                    key_id: a.key_id.clone(),
+                    team_id: a.team_id.clone(),
+                    topic: a.topic.clone(),
+                },
+            )?))
+        }
+        None => None,
+    };
+
     // Moderation intake (arkavo-rs#77) — off unless MODERATION_INTAKE=on.
     let moderation_router = match moderation_setup {
         Some((s, dynamodb)) => {
@@ -1328,8 +1352,33 @@ async fn run(
                 "Moderation intake enabled, table={}, issuer={}",
                 s.table, s.issuer
             );
+            let store: Arc<dyn moderation::store::ReportStore> = Arc::new(store);
+            let alerts = match (&s.alerts, &apns_pusher) {
+                (Some(a), Some(pusher)) => {
+                    let alerts = Arc::new(moderation::alerts::Alerts::new(
+                        store.clone(),
+                        Arc::new(moderation::alerts::IdentityPhones::new(
+                            a.client.clone(),
+                            a.push_url.clone(),
+                        )),
+                        pusher.clone(),
+                    ));
+                    if !preflight {
+                        tokio::spawn(alerts.clone().run());
+                    }
+                    info!(
+                        "Moderation report alerts enabled, topic={}, phones from {}",
+                        a.apns.topic, a.push_url
+                    );
+                    Some(alerts)
+                }
+                _ => {
+                    info!("Moderation report alerts off (MODERATION_ALERTS)");
+                    None
+                }
+            };
             moderation::api::router(Arc::new(moderation::api::ModerationState {
-                store: Arc::new(store),
+                store,
                 suspensions: Arc::new(suspensions),
                 suspension_readers: s.suspension_readers,
                 suspension_reader_audience: s.suspension_reader_audience,
@@ -1348,28 +1397,19 @@ async fn run(
                 daily_limit: s.daily_limit,
                 subject_prefix: s.subject_prefix,
                 takedowns: takedowns.clone(),
+                alerts,
             }))
         }
         None => moderation::api::unconfigured_router(),
     };
 
     // Owner KAS relay (arkavo-rs#163) — off unless OWNER_KAS=on.
-    let owner_kas_router = match owner_kas::settings_from_env()
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-    {
+    let owner_kas_router = match owner_kas_setup {
         Some(s) => {
-            let pusher: Option<Arc<dyn owner_kas::apns::Pusher>> = match &s.apns {
+            let pusher = match &s.apns {
                 Some(a) => {
-                    let key_pem = std::fs::read_to_string(&a.key_path)
-                        .map_err(|e| format!("APNS_KEY_PATH unreadable: {e}"))?;
-                    let pusher = owner_kas::apns::ApnsPusher::new(owner_kas::apns::ApnsConfig {
-                        key_pem,
-                        key_id: a.key_id.clone(),
-                        team_id: a.team_id.clone(),
-                        topic: a.topic.clone(),
-                    })?;
                     info!("Owner KAS APNs alerts enabled, topic={}", a.topic);
-                    Some(Arc::new(pusher))
+                    apns_pusher
                 }
                 None => {
                     warn!("APNS_KEY_PATH is unset: owner-KAS requests queue without an alert");
@@ -1378,7 +1418,7 @@ async fn run(
             };
             info!(
                 "Owner KAS relay enabled, issuer={}, client={}",
-                s.issuer, s.client_id
+                s.issuer, s.client.client_id
             );
             owner_kas::api::router(Arc::new(owner_kas::api::OwnerKasState {
                 receivers: owner_kas::token::OwnerKasVerifier {
@@ -1394,10 +1434,7 @@ async fn run(
                     owner_kas::identity::IdentityDirectoryConfig {
                         relay_url: s.relay_url.clone(),
                         push_url: s.push_url.clone(),
-                        token_url: s.token_url.clone(),
-                        client_id: s.client_id.clone(),
-                        client_secret: s.client_secret.clone(),
-                        audience: s.client_audience.clone(),
+                        client: s.client.clone(),
                     },
                 )),
                 queue: Arc::new(owner_kas::store::RedisQueueStore::new(

@@ -290,6 +290,7 @@ export MODERATION_INTAKE=on                            # off (default) | on
 export MODERATION_REPORTS_TABLE=prod-moderation-reports  # DynamoDB table (reports and suspensions), required when on
 export MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may GET suspensions (platform publishing_status); their token aud must also contain MEDIA_PLATFORM_AUDIENCE
 export MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local; production uses AWS DynamoDB via arks-prod (docs/moderation.md)
+export MODERATION_ALERTS=on                            # off (default) | on (arkavo-rs#191): APNs push to moderators' phones on a new report and after 12 and 20 h unanswered; phones read from identity GET /moderators/push (0.59.0); needs APNS_* (below) and OWNER_KAS_RELAY_CLIENT_SECRET, not OWNER_KAS=on
 export MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns  # with MODERATION_INTAKE=on: takedowns by TDF policy uuid, refused at FairPlay key release; unset -> off (no check). First load must succeed or arks does not start
 export MODERATION_TAKEDOWN_READER_IDS=catalog-node      # service clients that may GET the active takedown list (same token rules as suspension readers, aud must contain MEDIA_PLATFORM_AUDIENCE); empty -> none
 export TAKEDOWN_REFRESH_SECS=30                        # full-table scan interval (>= 1); a failure keeps the last list
