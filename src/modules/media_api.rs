@@ -128,7 +128,7 @@ pub struct SessionHeartbeatResponse {
 pub struct ErrorResponse {
     pub error: String,
     pub message: String,
-    /// A machine reason, today only `content_removed` (a takedown). Absent,
+    /// A machine reason, `content_removed` (a takedown) or `assessment_refused`. Absent,
     /// not null, on every other error, so shipped viewers decode as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -343,6 +343,21 @@ pub async fn authorize_license(
         warn!("license {rid}: manifest refused: {}", e.reason());
         LicenseError::Forbidden("manifest refused")
     })?;
+    if let Some(assessment) = &license.assessment {
+        assessment
+            .check(&policy, &license.pdp)
+            .await
+            .map_err(|e| match e {
+                LicenseError::Forbidden(reason) => {
+                    warn!("license {rid}: assessment refused: {reason}");
+                    crate::modules::license::ASSESSMENT_REFUSED
+                }
+                other => {
+                    warn!("license {rid}: assessment unavailable: {}", other.reason());
+                    other
+                }
+            })?;
+    }
     // Same for the platform: an explicit deny and a bad-input refusal (e.g. an
     // unknown attribute) look identical to the client; 503s pass through.
     license
@@ -1060,6 +1075,7 @@ mod license_pipeline_tests {
                 )
                 .unwrap(),
             )),
+            assessment: None,
         })
     }
 
@@ -1379,6 +1395,7 @@ mod license_pipeline_tests {
             kas_urls: st.license.as_ref().unwrap().kas_urls.clone(),
             lease_secs: 3600,
             envelope_keys: None,
+            assessment: None,
         };
         st.license = Some(Arc::new(license));
         let err = authorize_license(
@@ -1752,6 +1769,133 @@ mod license_pipeline_tests {
             Some(LicenseContentType::Uhd)
         );
         assert_eq!(fake.seen_asset_id.lock().unwrap().as_deref(), Some(UUID));
+    }
+
+    // ---- Required assessment (MEDIA_REQUIRE_ASSESSMENT) ----
+
+    /// A state that requires the assessment, and a request for the producer's
+    /// `case` with its policy uuid.
+    fn assessed(
+        server: &MockServer,
+        case: &str,
+    ) -> (MediaApiState, Arc<FakeIssuer>, MediaKeyRequest, String) {
+        use crate::modules::license::assessment::tests as fixtures;
+        use crate::modules::license::envelope_mlkem::MlKemEnvelopeKey;
+        use crate::modules::license::key_envelope::{EnvelopeKey, EnvelopeKeys};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let key = MlKemEnvelopeKey::generate();
+        let manifest = fixtures::rewrapped(&format!("{case}/manifest.json"), &key);
+        let parsed: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        let policy = b64
+            .decode(parsed["encryptionInformation"]["policy"].as_str().unwrap())
+            .unwrap();
+        let policy: serde_json::Value = serde_json::from_slice(&policy).unwrap();
+        let uuid = policy["uuid"].as_str().unwrap().to_string();
+        let mut request = payload(std::str::from_utf8(&manifest).unwrap());
+        request.asset_id = uuid.clone();
+        request.component = Some("video".into());
+        request.tdf_payload = Some(b64.encode(fixtures::payload("valid-none/0.payload")));
+        let issuer = Arc::new(FakeIssuer::new(Some(&format!("{uuid}/video"))));
+        let mut st = state(server, issuer.clone());
+        let mut license = Arc::into_inner(license_authz(server)).unwrap();
+        license.kas_urls.push(fixtures::KAS_URL.into());
+        license.envelope_keys = Some(Arc::new(
+            EnvelopeKeys::with_keys(EnvelopeKey::MlKem(key), vec![]).unwrap(),
+        ));
+        license.assessment = Some(fixtures::check_with(&server.uri(), &[]));
+        st.license = Some(Arc::new(license));
+        (st, issuer, request, uuid)
+    }
+
+    #[tokio::test]
+    async fn an_assessed_package_plays_and_renews() {
+        use crate::modules::license::assessment::tests::mount_device;
+        let server = platform("DECISION_PERMIT").await;
+        mount_device(&server, 1).await;
+        let (st, issuer, request, uuid) = assessed(&server, "valid-none");
+        for _ in 0..2 {
+            let out = authorize_license(&st, &person(), &request, &uuid, "rid").await;
+            assert!(out.is_ok());
+            assert!(issuer.seen_key.lock().unwrap().take().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_valid_assessment_nothing_is_issued() {
+        let server = platform("DECISION_PERMIT").await;
+        for (case, status, expected) in [
+            (
+                "no-assertion",
+                200,
+                crate::modules::license::ASSESSMENT_REFUSED,
+            ),
+            (
+                "valid-none",
+                404,
+                crate::modules::license::ASSESSMENT_REFUSED,
+            ),
+            (
+                "valid-none",
+                500,
+                LicenseError::Unavailable("device key lookup failed"),
+            ),
+        ] {
+            let lookup = Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"error": "not_found"})),
+                )
+                .mount_as_scoped(&server)
+                .await;
+            let (mut st, issuer, request, uuid) = assessed(&server, case);
+            let err = authorize_license(&st, &person(), &request, &uuid, "rid")
+                .await
+                .err();
+            assert_eq!(err, Some(expected), "{case} {status}");
+            assert!(issuer.seen_key.lock().unwrap().is_none());
+            // The platform wasn't asked, and a takedown is reported first.
+            assert!(
+                !server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.url.path().ends_with("GetDecision"))
+            );
+            st.takedowns = Some(taken_down_list(&uuid));
+            let err = authorize_license(&st, &person(), &request, &uuid, "rid")
+                .await
+                .err();
+            assert_eq!(err, Some(crate::modules::license::CONTENT_REMOVED));
+            drop(lookup);
+        }
+    }
+
+    #[tokio::test]
+    async fn older_forms_stop_when_the_assessment_is_required() {
+        let server = platform("DECISION_PERMIT").await;
+        let (mut st, issuer, _, _) = assessed(&server, "valid-none");
+        let required = Arc::into_inner(st.license.take().unwrap()).unwrap();
+        // The RSA envelope key still opens its packages; the check refuses them.
+        let rsa = Arc::into_inner(license_authz(&server)).unwrap();
+        st.license = Some(Arc::new(LicenseAuthz {
+            assessment: required.assessment,
+            ..rsa
+        }));
+        for (form, request) in [
+            ("v1", payload(manifest())),
+            ("v2", payload_v2(UUID, Some("video"))),
+            ("RSA envelope", envelope_request("video")),
+        ] {
+            let err = authorize_license(&st, &person(), &request, SESSION_ASSET, "rid")
+                .await
+                .err();
+            assert_eq!(
+                err,
+                Some(crate::modules::license::ASSESSMENT_REFUSED),
+                "{form}"
+            );
+        }
+        assert!(issuer.seen_key.lock().unwrap().is_none());
     }
 
     // ---- Takedowns at key release ----

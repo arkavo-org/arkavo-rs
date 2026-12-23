@@ -1,6 +1,7 @@
 //! FairPlay license authorization: who may receive a content key, and for
 //! which TDF policy. See docs/superpowers/specs/2026-09-28-fairplay-license-authorization-design.md.
 
+pub mod assessment;
 pub mod config;
 pub mod envelope_mlkem;
 #[cfg(test)]
@@ -31,11 +32,21 @@ pub enum LicenseError {
 /// took down. The usual 403, with `reason: "content_removed"` added to the body.
 pub const CONTENT_REMOVED: LicenseError = LicenseError::Forbidden("content removed");
 
+/// A package that fails the required assessment, whichever check failed. The
+/// viewer must not blame the person's own access for it.
+pub const ASSESSMENT_REFUSED: LicenseError = LicenseError::Forbidden("assessment refused");
+
 impl LicenseError {
-    /// A machine-readable reason added to the error body, for the one refusal
-    /// a viewer acts on differently. Every other refusal has none.
+    /// A machine-readable reason added to the error body, for the refusals a
+    /// viewer acts on differently. Every other refusal has none.
     pub fn machine_reason(&self) -> Option<&'static str> {
-        (*self == CONTENT_REMOVED).then_some("content_removed")
+        if *self == CONTENT_REMOVED {
+            Some("content_removed")
+        } else if *self == ASSESSMENT_REFUSED {
+            Some("assessment_refused")
+        } else {
+            None
+        }
     }
 
     pub fn status(&self) -> StatusCode {
@@ -90,7 +101,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_takedown_has_a_machine_reason() {
+    fn only_a_takedown_and_a_refused_assessment_have_a_machine_reason() {
+        assert_eq!(
+            ASSESSMENT_REFUSED.machine_reason(),
+            Some("assessment_refused")
+        );
+        assert_eq!(ASSESSMENT_REFUSED.status(), StatusCode::FORBIDDEN);
+        assert_eq!(ASSESSMENT_REFUSED.error_code(), "forbidden");
         assert_eq!(CONTENT_REMOVED.machine_reason(), Some("content_removed"));
         assert_eq!(CONTENT_REMOVED.status(), StatusCode::FORBIDDEN);
         assert_eq!(CONTENT_REMOVED.error_code(), "forbidden");

@@ -1,0 +1,196 @@
+{
+  "device": {
+    "appId": "TEAMID1234.com.example.recorder",
+    "keyId": "UFxpeCeLTUeN3XS1arGzNJDWOMzXv6Y/IUs6gqy/wus=",
+    "publicKey": "BFvEpCEuAaJ12XkDKhnMDyJ/6054BjuBHWgv9oSQSbMuxTfb+1khE3FC72VZqgAQwoDZaQuTYyothGbZT0JizAc="
+  },
+  "cases": [
+    {
+      "name": "valid-none",
+      "manifest": "valid-none/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "accept",
+      "reason": "No category: the record's list is empty and the policy's one value is `none`."
+    },
+    {
+      "name": "valid-nudity-violence",
+      "manifest": "valid-nudity-violence/manifest.json",
+      "payload": "valid-nudity-violence/0.payload",
+      "dek": "dek.hex",
+      "result": "accept",
+      "reason": "Both categories, in the record and in the policy."
+    },
+    {
+      "name": "changed-statement",
+      "manifest": "changed-statement/manifest.json",
+      "payload": "changed-statement/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assertion-binding",
+      "reason": "The record was replaced after the assertion was bound. The device signature is over the new record."
+    },
+    {
+      "name": "changed-id",
+      "manifest": "changed-id/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assertion-binding",
+      "reason": "The assertion's id was changed to `assessment-2` after it was bound."
+    },
+    {
+      "name": "other-key",
+      "manifest": "other-key/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assertion-binding",
+      "reason": "The binding is keyed with another key than the DEK."
+    },
+    {
+      "name": "alg-none",
+      "manifest": "alg-none/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assertion-binding",
+      "reason": "The binding is an unsigned JWS, `alg: none`."
+    },
+    {
+      "name": "alg-hs512",
+      "manifest": "alg-hs512/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assertion-binding",
+      "reason": "The binding is a correct HS512 JWS under the DEK. Only HS256 is allowed."
+    },
+    {
+      "name": "no-assertion",
+      "manifest": "no-assertion/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assessment-count",
+      "reason": "The manifest has no `assertions`."
+    },
+    {
+      "name": "two-assessments",
+      "manifest": "two-assessments/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assessment-count",
+      "reason": "Two bound assessments, with the ids `assessment` and `assessment-2`."
+    },
+    {
+      "name": "duplicate-id",
+      "manifest": "duplicate-id/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assessment-count",
+      "reason": "The same bound assessment twice, so two assertions with one id."
+    },
+    {
+      "name": "wrong-case-schema",
+      "manifest": "wrong-case-schema/manifest.json",
+      "payload": "valid-none/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "assessment-schema",
+      "reason": "The statement's `schema` is `urn:arkavo:creator:Assessment-Record:2`. The record's own `schema` is right."
+    },
+    {
+      "name": "categories-differ",
+      "manifest": "categories-differ/manifest.json",
+      "payload": "categories-differ/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "record-policy",
+      "reason": "The record says `nudity` and the policy says `none`. The device signed both."
+    },
+    {
+      "name": "other-recording",
+      "manifest": "other-recording/manifest.json",
+      "payload": "other-recording/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "signature",
+      "reason": "The device signed the same record with the policy of another recording."
+    },
+    {
+      "name": "category-3",
+      "manifest": "category-3/manifest.json",
+      "payload": "category-3/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "build-category",
+      "reason": "The app was signed for development: the build category is 3."
+    },
+    {
+      "name": "category-missing",
+      "manifest": "category-missing/manifest.json",
+      "payload": "category-missing/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "build-category",
+      "reason": "The authenticator data's extension map is empty."
+    },
+    {
+      "name": "category-number",
+      "manifest": "category-number/manifest.json",
+      "payload": "category-number/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "build-category",
+      "reason": "The build category is the CBOR number 2, not a 4-byte string."
+    },
+    {
+      "name": "other-app",
+      "manifest": "other-app/manifest.json",
+      "payload": "other-app/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "app-id",
+      "reason": "The authenticator data starts with the hash of another app id."
+    },
+    {
+      "name": "changed-key-id",
+      "manifest": "changed-key-id/manifest.json",
+      "payload": "changed-key-id/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "key-id",
+      "reason": "`keyId` is another key's id. The signature is by the listed device key."
+    },
+    {
+      "name": "no-device-signature",
+      "manifest": "no-device-signature/manifest.json",
+      "payload": "no-device-signature/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "device-signature",
+      "reason": "The envelope has no `deviceSignature`."
+    },
+    {
+      "name": "extra-member",
+      "manifest": "extra-member/manifest.json",
+      "payload": "extra-member/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "device-signature",
+      "reason": "`deviceSignature` has a third member, `counter`."
+    },
+    {
+      "name": "changed-media-key",
+      "manifest": "changed-media-key/manifest.json",
+      "payload": "changed-media-key/0.payload",
+      "dek": "dek.hex",
+      "result": "refuse",
+      "check": "media-key",
+      "reason": "The envelope's video key is not the one the policy's `keyBinding` is of."
+    }
+  ]
+}

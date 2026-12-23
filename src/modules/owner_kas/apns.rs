@@ -24,9 +24,11 @@ pub enum PushOutcome {
 
 #[async_trait]
 pub trait Pusher: Send + Sync {
+    /// `text` passes through Apple, so it must name no one and nothing.
     /// `expires_at`: unix seconds after which APNs should drop the alert.
     async fn alert(
         &self,
+        text: &str,
         device_token: &str,
         environment: &str,
         collapse_id: &str,
@@ -87,6 +89,7 @@ impl ApnsPusher {
 
     async fn send(
         &self,
+        text: &str,
         device_token: &str,
         environment: &str,
         collapse_id: &str,
@@ -107,7 +110,7 @@ impl ApnsPusher {
             .header("apns-collapse-id", collapse_id)
             .header("apns-priority", "10")
             .header("apns-expiration", expires_at.to_string())
-            .json(&payload())
+            .json(&payload(text))
             .send()
             .await
             .map_err(|e| e.without_url().to_string())?;
@@ -125,17 +128,16 @@ impl ApnsPusher {
     }
 }
 
-pub fn payload() -> serde_json::Value {
-    serde_json::json!({ "aps": { "alert": { "body": ALERT_TEXT } } })
+pub fn payload(text: &str) -> serde_json::Value {
+    serde_json::json!({ "aps": { "alert": { "body": text } } })
 }
 
-/// What an APNs answer means for the token.
+/// What an APNs answer means for the token. A wrong topic or provider token is
+/// a fault in arks's settings, so it never costs a phone its registration.
 pub fn classify(status: u16, reason: &str) -> PushOutcome {
     match (status, reason) {
         (200, _) => PushOutcome::Sent,
-        (410, _) | (400, "BadDeviceToken") | (400, "DeviceTokenNotForTopic") => {
-            PushOutcome::Unregistered
-        }
+        (410, _) | (400, "BadDeviceToken") => PushOutcome::Unregistered,
         _ => PushOutcome::Failed,
     }
 }
@@ -144,6 +146,7 @@ pub fn classify(status: u16, reason: &str) -> PushOutcome {
 impl Pusher for ApnsPusher {
     async fn alert(
         &self,
+        text: &str,
         device_token: &str,
         environment: &str,
         collapse_id: &str,
@@ -156,6 +159,7 @@ impl Pusher for ApnsPusher {
             };
             match self
                 .send(
+                    text,
                     device_token,
                     environment,
                     collapse_id,
@@ -196,7 +200,7 @@ mod tests {
     #[test]
     fn the_payload_names_no_one() {
         assert_eq!(
-            payload(),
+            payload(ALERT_TEXT),
             serde_json::json!({ "aps": { "alert": {
                 "body": "Someone is asking to open a file you protected."
             } } })
@@ -210,6 +214,13 @@ mod tests {
         assert_eq!(classify(400, "BadDeviceToken"), PushOutcome::Unregistered);
         assert_eq!(classify(400, "BadCollapseId"), PushOutcome::Failed);
         assert_eq!(classify(429, "TooManyRequests"), PushOutcome::Failed);
+        for (status, ours) in [
+            (400, "DeviceTokenNotForTopic"),
+            (403, "ExpiredProviderToken"),
+            (403, "InvalidProviderToken"),
+        ] {
+            assert_eq!(classify(status, ours), PushOutcome::Failed, "{ours}");
+        }
     }
 
     #[test]
@@ -273,6 +284,7 @@ mod probe {
         let exp = chrono::Utc::now().timestamp() + 60;
         let (status, reason) = pusher
             .send(
+                ALERT_TEXT,
                 &fake,
                 "production",
                 "01JC0000000000000000000000",

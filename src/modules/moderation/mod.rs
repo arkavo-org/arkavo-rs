@@ -2,6 +2,7 @@
 //! recordings; moderators are notified, respond, and act. See
 //! `docs/moderation.md`.
 
+pub mod alerts;
 pub mod api;
 pub mod auth;
 pub mod report;
@@ -9,6 +10,8 @@ pub mod store;
 pub mod takedown;
 pub mod takedown_saved;
 
+use crate::modules::owner_kas::identity::RelayClientConfig;
+use crate::modules::owner_kas::{ApnsSettings, apns_settings_from, relay_client_from};
 use std::collections::HashSet;
 
 /// Settings read from the environment when `MODERATION_INTAKE=on`.
@@ -41,6 +44,18 @@ pub struct Settings {
     /// Takedowns keyed on the TDF policy uuid, enforced at key release; on
     /// only when `MODERATION_TAKEDOWNS_TABLE` is set.
     pub takedowns: Option<TakedownSettings>,
+    /// Report alerts to moderators' phones (arkavo-rs#191); set only with
+    /// `MODERATION_ALERTS=on`.
+    pub alerts: Option<AlertSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertSettings {
+    pub apns: ApnsSettings,
+    /// The `owner-kas-relay` client: identity lets it read push tokens.
+    pub client: RelayClientConfig,
+    /// Identity's list of moderators' phones (authnz-rs `docs/moderator-push.md`).
+    pub push_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +154,19 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
             })
         }
     };
+    let alerts = match get("MODERATION_ALERTS").map(|v| v.trim().to_ascii_lowercase()) {
+        None => None,
+        Some(v) if v == "off" => None,
+        Some(v) if v == "on" => Some(AlertSettings {
+            apns: apns_settings_from(get)?.ok_or(
+                "MODERATION_ALERTS=on requires APNS_KEY_PATH, APNS_KEY_ID and APNS_TEAM_ID",
+            )?,
+            client: relay_client_from(get, &issuer)
+                .ok_or("MODERATION_ALERTS=on requires OWNER_KAS_RELAY_CLIENT_SECRET")?,
+            push_url: format!("{}/moderators/push", issuer.trim_end_matches('/')),
+        }),
+        Some(other) => return Err(format!("MODERATION_ALERTS must be off or on, got {other}")),
+    };
     Ok(Some(Settings {
         table,
         suspension_readers: get("MODERATION_SUSPENSION_READER_IDS")
@@ -159,6 +187,7 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         subject_prefix: get("MODERATION_NATS_PREFIX").unwrap_or_else(|| "moderation".into()),
         dynamodb_endpoint: get("MODERATION_DYNAMODB_ENDPOINT"),
         takedowns,
+        alerts,
     }))
 }
 
@@ -231,6 +260,42 @@ mod tests {
         assert_eq!(s.subject_prefix, "moderation");
         assert_eq!(s.dynamodb_endpoint, None);
         assert_eq!(s.takedowns, None);
+        assert_eq!(s.alerts, None);
+    }
+
+    #[test]
+    fn alerts_need_the_apns_key_and_the_relay_client() {
+        let mut p = vec![
+            ("MODERATION_INTAKE", "on"),
+            ("MODERATION_REPORTS_TABLE", "t"),
+            ("MODERATION_ALERTS", "on"),
+        ];
+        assert!(settings(&p).unwrap_err().contains("APNS_KEY_PATH"));
+        p.push(("APNS_KEY_PATH", "/k.p8"));
+        assert!(settings(&p).is_err(), "all three or none");
+        p.extend([("APNS_KEY_ID", "K"), ("APNS_TEAM_ID", "T")]);
+        assert!(
+            settings(&p)
+                .unwrap_err()
+                .contains("OWNER_KAS_RELAY_CLIENT_SECRET")
+        );
+        // The relay itself (OWNER_KAS) need not be on.
+        p.push(("OWNER_KAS_RELAY_CLIENT_SECRET", "s3cret"));
+        let a = settings(&p).unwrap().unwrap().alerts.unwrap();
+        assert!(!format!("{a:?}").contains("s3cret"));
+        assert_eq!(a.apns.topic, "com.arkavo.Arkavo");
+        assert_eq!(a.push_url, "https://identity.arkavo.net/moderators/push");
+        assert_eq!(a.client.client_id, "owner-kas-relay");
+        assert_eq!(
+            a.client.token_url,
+            "https://identity.arkavo.net/oauth/token"
+        );
+        p[2].1 = "off";
+        assert_eq!(settings(&p).unwrap().unwrap().alerts, None);
+        p[2].1 = "yes";
+        assert!(settings(&p).is_err());
+        // Without the intake there are no reports to alert about.
+        assert_eq!(settings(&p[2..]), Ok(None));
     }
 
     #[test]

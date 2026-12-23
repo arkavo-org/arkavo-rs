@@ -28,9 +28,8 @@ Arkavo's moderator is the official `arkavo` account, which holds the
 `moderator` role at identity. arks refuses (403) any
 response by a moderator to a report they filed or one about their own account.
 Arkavo's own recordings are published by the Patreon campaign owner's account,
-not by `arkavo`, so they can be moderated as usual. Only a report naming
-`arkavo` itself can't be recorded through the API: act on it with the node and
-identity calls below, and keep the record outside arks.
+not by `arkavo`, so they can be moderated as usual. A report naming `arkavo`
+itself is handled by hand: see [below](#reports-about-the-arkavo-account).
 
 ## What you need
 
@@ -66,8 +65,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "X-Auth-Token: $OP" \
 
 ## 1. Watch the queue
 
-`moderation.reports.received` on NATS is best effort and nobody subscribes to it,
-so the queue is the source of truth:
+With `MODERATION_ALERTS=on`, the Arkavo app on a moderator's phone gets a push
+when a report arrives, and again after 12 and 20 hours without a response
+([moderation.md](moderation.md#report-alerts)). A push can fail, and
+`moderation.reports.received` on NATS is best effort with no subscriber, so the
+queue stays the source of truth:
 
 ```sh
 curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports?status=received"
@@ -173,6 +175,24 @@ tokens. The creator's recordings stay up unless they are also taken down.
 
 For a takedown and a suspension together, do steps 3.1–3.2 and 4b–4c, then
 send one PATCH with `"actions":["takedown","suspend"]`.
+
+## Reports about the `arkavo` account
+
+`arkavo` is the only moderator, and arks refuses its response to a report about
+itself or one it filed. The owner handles such a report outside arks:
+
+1. Read it as usual (step 1). arks never changes its status: it stays in
+   `received`, and its alerts end after the 20-hour one.
+2. Decide within 24 hours, like any other report. Reported non-consensual
+   intimate imagery still has to be gone within 48 hours.
+3. If content must come down, take it down with the node calls in step 3, or
+   delete it from the `arkavo` account. For a recording with a policy uuid,
+   also stop new playback keys with a
+   [takedown](moderation.md#takedowns), giving the `reportId`; that call doesn't
+   depend on whose recording it is.
+4. Write down, outside arks: the report ID, when it arrived, when and what you
+   decided, why, and what you did. arks holds no response time for this report,
+   so this note is the evidence.
 
 ## Limits
 
