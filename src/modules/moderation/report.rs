@@ -1,13 +1,10 @@
-//! Report payload (the contract frozen with the iOS viewer), its validation,
-//! and the stored record with its moderation status.
+//! The stored report with its moderation status, and the rules its fields
+//! follow. `document` reads one from what the viewer app signs.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
-/// Note bound, in extended grapheme clusters (the viewer's ARK-280 bound).
-pub const NOTE_LIMIT: usize = 1_000;
 /// Bound for a creator subject or a content ID.
 pub const MAX_IDENTIFIER_LEN: usize = 256;
 pub const MAX_APP_VERSION_LEN: usize = 128;
@@ -30,7 +27,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
     }
 }
@@ -100,33 +97,24 @@ impl Action {
     }
 }
 
-/// The request body. Key names are the viewer's `ModerationReport.jsonPayload()`
-/// keys plus `appVersion` and `note`. Unknown keys are refused, so a client
-/// cannot attach reporter identity to the payload.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReportSubmission {
-    pub id: String,
-    pub reasons: Vec<String>,
-    pub block_user: bool,
-    pub timestamp: String,
-    #[serde(default)]
-    pub content_id: Option<String>,
-    /// The recording's payload hash (BLAKE3 of its TDF), as the viewer's
-    /// catalog entry names it. Optional: older viewers don't send it.
-    #[serde(default)]
-    pub payload_hash: Option<String>,
-    #[serde(default, rename = "blockedPublicID")]
-    pub blocked_public_id: Option<String>,
-    #[serde(default)]
-    pub app_version: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-    /// The recording's TDF policy uuid, as the viewer read it from the
-    /// manifest: lowercase canonical UUID. Optional, and may be the report's
-    /// only target. A takedown action on the report takes this uuid down.
-    #[serde(default)]
-    pub policy_id: Option<String>,
+/// What a report is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetKind {
+    Creator,
+    Recording,
+    /// A file the viewer opened that no catalog names.
+    Imported,
+}
+
+/// The evidence kept with a report, never changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedReport {
+    /// The TDF-JSON document exactly as received.
+    pub document: String,
+    /// SHA-256 of the signed record; the same one is a retry.
+    pub record_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,77 +127,14 @@ pub struct ValidReport {
     pub payload_hash: Option<String>,
     pub creator_subject: Option<String>,
     pub app_version: Option<String>,
-    pub note: Option<String>,
     pub policy_id: Option<String>,
+    pub kind: TargetKind,
+    pub payload_size: Option<u64>,
+    pub signed: SignedReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidReport(pub &'static str);
-
-impl ReportSubmission {
-    pub fn validate(self) -> Result<ValidReport, InvalidReport> {
-        let id = Uuid::parse_str(&self.id).map_err(|_| InvalidReport("id must be a UUID"))?;
-        if self.reasons.is_empty() {
-            return Err(InvalidReport("reasons must not be empty"));
-        }
-        let mut reasons = Vec::with_capacity(self.reasons.len());
-        for raw in &self.reasons {
-            let reason = Reason::parse(raw).ok_or(InvalidReport("unknown reason"))?;
-            if reasons.contains(&reason) {
-                return Err(InvalidReport("duplicate reason"));
-            }
-            reasons.push(reason);
-        }
-        let client_timestamp = DateTime::parse_from_rfc3339(&self.timestamp)
-            .map_err(|_| InvalidReport("timestamp must be RFC 3339"))?
-            .with_timezone(&Utc);
-        let content_id = identifier(self.content_id, "invalid contentId")?;
-        let payload_hash = match self.payload_hash {
-            None => None,
-            Some(h) if is_payload_hash(&h) && content_id.is_some() => Some(h),
-            Some(_) => return Err(InvalidReport("invalid payloadHash")),
-        };
-        let creator_subject = identifier(self.blocked_public_id, "invalid blockedPublicID")?;
-        let app_version = match self.app_version {
-            None => None,
-            Some(v) => {
-                let v = v.trim();
-                if v.chars().count() > MAX_APP_VERSION_LEN || v.chars().any(char::is_control) {
-                    return Err(InvalidReport("invalid appVersion"));
-                }
-                (!v.is_empty()).then(|| v.to_string())
-            }
-        };
-        let note = match self.note {
-            None => None,
-            Some(raw) => {
-                let note = normalised_note(&raw);
-                if note.graphemes(true).count() > NOTE_LIMIT {
-                    return Err(InvalidReport("note exceeds 1000 characters"));
-                }
-                (!note.is_empty()).then_some(note)
-            }
-        };
-        // Only the lowercase canonical form; never parsed out of `contentId`.
-        let policy_id = match self.policy_id {
-            None => None,
-            Some(p) if super::takedown::strict_uuid(&p).is_some() => Some(p),
-            Some(_) => return Err(InvalidReport("invalid policyId")),
-        };
-        Ok(ValidReport {
-            id,
-            reasons,
-            blocked_on_device: self.block_user,
-            client_timestamp,
-            content_id,
-            payload_hash,
-            creator_subject,
-            app_version,
-            note,
-            policy_id,
-        })
-    }
-}
 
 /// Whether two subjects name the same account: the `arkavo:` prefix is
 /// dropped on both sides, and a hyphenated UUID compares in any case.
@@ -227,7 +152,7 @@ pub fn same_account(a: &str, b: &str) -> bool {
 }
 
 /// A BLAKE3 hash as the catalog writes it: 64 lowercase hex characters.
-fn is_payload_hash(s: &str) -> bool {
+pub(crate) fn is_payload_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -252,9 +177,8 @@ pub(crate) fn identifier(
     }
 }
 
-/// The viewer's ARK-280 normalisation, repeated here so a stored note never
-/// holds control characters whatever the client sent: line endings become
-/// line feeds, other control characters go, and the ends are trimmed.
+/// A moderator's note without control characters: line endings become line
+/// feeds, other control characters go, and the ends are trimmed.
 pub fn normalised_note(raw: &str) -> String {
     let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
     let kept: String = lf
@@ -274,11 +198,13 @@ pub struct ReportRecord {
     pub reasons: Vec<Reason>,
     pub creator_subject: Option<String>,
     pub content_id: Option<String>,
-    /// Absent on reports from viewers that predate the field.
     #[serde(default)]
     pub payload_hash: Option<String>,
     pub blocked_on_device: bool,
     pub app_version: Option<String>,
+    /// The note of a report stored before 0.33.0. Never set since: a report's
+    /// note is sealed in its document. Read so that a write keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// When the viewer built the report, as the viewer sent it.
     pub client_timestamp: String,
@@ -301,10 +227,10 @@ pub struct ReportRecord {
     /// The policy uuid as the reporter asserted it (lowercase canonical).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_id: Option<String>,
-    /// The reporter names their own account as the creator (`blockedPublicID`
+    /// The reporter names their own account as the creator (`creator`
     /// equals the reporter's token `sub`): a creator asking for their own
     /// recording to come down. Unverified, since the reporter writes
-    /// `blockedPublicID`; only for sorting and filtering, it triggers nothing.
+    /// `creator`; only for sorting and filtering, it triggers nothing.
     #[serde(default)]
     pub from_creator: bool,
     /// The last alert to moderators' phones about this report while it waited
@@ -312,6 +238,19 @@ pub struct ReportRecord {
     /// next check sends one (`alerts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerted_hours: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TargetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_size: Option<u64>,
+    /// Moderators get it through [`Self::moderator_view`] only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedReport>,
+    /// The attribute values the report is about, as the moderator reviewing
+    /// it read them from the content's manifest. While the report is in
+    /// `reviewing`, the platform lets moderators open what they protect. Only
+    /// ever added to, so the report keeps what was opened.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_attributes: Vec<String>,
 }
 
 impl ReportRecord {
@@ -329,7 +268,7 @@ impl ReportRecord {
             payload_hash: report.payload_hash,
             blocked_on_device: report.blocked_on_device,
             app_version: report.app_version,
-            note: report.note,
+            note: None,
             client_timestamp: report.client_timestamp.to_rfc3339(),
             received_at,
             reporter_subject,
@@ -343,23 +282,40 @@ impl ReportRecord {
             policy_id: report.policy_id,
             from_creator,
             alerted_hours: None,
+            kind: Some(report.kind),
+            payload_size: report.payload_size,
+            signed: Some(report.signed),
+            review_attributes: Vec::new(),
         }
     }
 
-    /// Whether `other` is a resubmission of this report by the same reporter,
-    /// i.e. a retry, and so safe to acknowledge again.
+    /// The report as moderators see it: with its document, for the note, but
+    /// without who reported. Neither the reporter nor the signed record and
+    /// identity's statement, which name them, are in it.
+    pub fn moderator_view(&self) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if let Some(fields) = v.as_object_mut() {
+            fields.remove("signed");
+            fields.remove("reporterSubject");
+            if let Some(signed) = &self.signed {
+                let mut document: serde_json::Value =
+                    serde_json::from_str(&signed.document).unwrap_or_default();
+                if let Some(m) = document["manifest"].as_object_mut() {
+                    m.remove("assertions");
+                }
+                fields.insert("document".into(), document);
+            }
+        }
+        v
+    }
+
+    /// Whether `other` is a retry of this report, and so safe to acknowledge
+    /// again: the same record, signed by the same reporter.
     pub fn same_submission(&self, other: &ReportRecord) -> bool {
         self.id == other.id
             && self.reporter_subject == other.reporter_subject
-            && self.reasons == other.reasons
-            && self.creator_subject == other.creator_subject
-            && self.content_id == other.content_id
-            && self.payload_hash == other.payload_hash
-            && self.blocked_on_device == other.blocked_on_device
-            && self.app_version == other.app_version
-            && self.note == other.note
-            && self.client_timestamp == other.client_timestamp
-            && self.policy_id == other.policy_id
+            && matches!((&self.signed, &other.signed), (Some(a), Some(b))
+                if a.record_sha256 == b.record_sha256)
     }
 }
 
@@ -372,6 +328,51 @@ pub struct StatusUpdate {
     pub actions: Vec<Action>,
     #[serde(default)]
     pub note: Option<String>,
+    /// With `reviewing`: the attribute values of the reported content.
+    #[serde(default)]
+    pub review_attributes: Option<Vec<String>>,
+    /// With a `takedown`: the recording the moderator opened and checked.
+    #[serde(default)]
+    pub verified_target: Option<VerifiedTarget>,
+}
+
+/// What the moderator's app read from the manifest it fetched by hash.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedTarget {
+    pub payload_hash: String,
+    pub policy_id: String,
+    pub policy_bindings: Vec<String>,
+}
+
+/// Most attribute values one report opens for review.
+pub const MAX_REVIEW_ATTRIBUTES: usize = 16;
+
+/// `raw` lowercased, when it is a value moderators may be let into for a
+/// report about `creator`: a campaign, campaign tier, creator or purchase
+/// value, the last two of that creator only, so of nobody when the report
+/// names no creator.
+fn review_attribute(raw: &str, creator: Option<&str>) -> Option<String> {
+    let fqn = raw.to_ascii_lowercase();
+    let digits = |s: &str| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let word = |s: &str| {
+        (1..=128).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let account = |s: &str| {
+        super::takedown::strict_uuid(s).is_some() && creator.is_some_and(|c| same_account(c, s))
+    };
+    let (definition, value) = fqn.split_once("/value/")?;
+    let ok = match definition {
+        "https://patreon.arkavo.com/attr/campaign" => digits(value),
+        "https://patreon.arkavo.com/attr/campaign-tier" => value
+            .split_once('_')
+            .is_some_and(|(campaign, tier)| digits(campaign) && word(tier)),
+        "https://arkavo.net/attr/creator" | "https://arkavo.net/attr/purchase" => account(value),
+        _ => false,
+    };
+    ok.then_some(fqn)
 }
 
 impl StatusUpdate {
@@ -382,7 +383,11 @@ impl StatusUpdate {
         moderator: &str,
         now: i64,
     ) -> Result<ReportRecord, InvalidReport> {
-        if !record.status.can_become(self.status) {
+        // A review may name its attributes again, e.g. after the first look.
+        let renamed = record.status == Status::Reviewing
+            && self.status == Status::Reviewing
+            && self.review_attributes.is_some();
+        if !record.status.can_become(self.status) && !renamed {
             return Err(InvalidReport("status change not allowed"));
         }
         let mut actions = Vec::new();
@@ -400,10 +405,9 @@ impl StatusUpdate {
                 if actions.contains(&Action::Takedown)
                     && record.content_id.is_none()
                     && record.policy_id.is_none()
+                    && record.payload_hash.is_none()
                 {
-                    return Err(InvalidReport(
-                        "takedown requires a reported content ID or policy ID",
-                    ));
+                    return Err(InvalidReport("takedown requires a reported recording"));
                 }
                 if actions.contains(&Action::Suspend) && record.creator_subject.is_none() {
                     return Err(InvalidReport("suspend requires a reported creator"));
@@ -413,6 +417,29 @@ impl StatusUpdate {
                 return Err(InvalidReport("actions are only allowed with actioned"));
             }
             _ => {}
+        }
+        if self.verified_target.is_some() && !actions.contains(&Action::Takedown) {
+            return Err(InvalidReport(
+                "verifiedTarget is only allowed with takedown",
+            ));
+        }
+        let mut review_attributes = record.review_attributes.clone();
+        if let Some(named) = self.review_attributes {
+            if self.status != Status::Reviewing {
+                return Err(InvalidReport(
+                    "reviewAttributes are only allowed with reviewing",
+                ));
+            }
+            for raw in &named {
+                let fqn = review_attribute(raw, record.creator_subject.as_deref())
+                    .ok_or(InvalidReport("invalid reviewAttributes"))?;
+                if !review_attributes.contains(&fqn) {
+                    review_attributes.push(fqn);
+                }
+                if review_attributes.len() > MAX_REVIEW_ATTRIBUTES {
+                    return Err(InvalidReport("too many reviewAttributes"));
+                }
+            }
         }
         let note = match self.note {
             None => None,
@@ -434,6 +461,7 @@ impl StatusUpdate {
             next.resolved_at = Some(now);
         }
         next.actions = actions;
+        next.review_attributes = review_attributes;
         next.moderator_subject = Some(moderator.to_string());
         if note.is_some() {
             next.resolution_note = note;
@@ -444,37 +472,39 @@ impl StatusUpdate {
 
 #[cfg(test)]
 mod tests {
+    use super::super::document;
+    use super::super::document::test_support::{KAS, policy, record as signed_record, seal};
     use super::*;
     use serde_json::json;
 
+    const ID: &str = "6f9619ff-8b86-d011-b42d-00c04fc964ff";
+
+    /// The report in a document carrying the record `v`.
     fn submission(v: serde_json::Value) -> Result<ValidReport, String> {
-        serde_json::from_value::<ReportSubmission>(v)
-            .map_err(|e| e.to_string())?
-            .validate()
+        let policy = policy(v["id"].as_str().unwrap());
+        let doc = seal("u1", v, &policy).to_string();
+        document::parse(doc.as_bytes(), &[KAS.to_string()])
+            .map(|d| d.report)
             .map_err(|e| e.0.to_string())
     }
 
-    /// The bytes `ModerationReport.jsonPayload()` produces (sorted keys, ISO 8601).
-    fn ios_payload() -> serde_json::Value {
-        json!({
-            "blockUser": true,
-            "blockedPublicID": "creator-a",
-            "contentId": "content-1",
-            "id": "6F9619FF-8B86-D011-B42D-00C04FC964FF",
-            "reasons": ["hateSpeech"],
-            "timestamp": "2026-10-02T12:00:00Z"
-        })
+    /// A record with only a creator and a content ID as its target.
+    fn fields() -> serde_json::Value {
+        let mut r = signed_record("u1", ID);
+        for k in ["payloadHash", "payloadSize"] {
+            r.as_object_mut().unwrap().remove(k);
+        }
+        r
     }
 
     #[test]
-    fn accepts_the_ios_payload() {
-        let r = submission(ios_payload()).unwrap();
-        assert_eq!(r.id.to_string(), "6f9619ff-8b86-d011-b42d-00c04fc964ff");
-        assert_eq!(r.reasons, vec![Reason::HateSpeech]);
+    fn a_record_gives_the_report() {
+        let r = submission(fields()).unwrap();
+        assert_eq!(r.id.to_string(), ID);
+        assert_eq!(r.reasons, vec![Reason::Harassment]);
         assert!(r.blocked_on_device);
         assert_eq!(r.creator_subject.as_deref(), Some("creator-a"));
         assert_eq!(r.content_id.as_deref(), Some("content-1"));
-        assert_eq!(r.note, None);
         assert_eq!(r.app_version, None);
     }
 
@@ -482,14 +512,10 @@ mod tests {
 
     #[test]
     fn payload_hash_is_optional_and_strict() {
-        // Older viewers don't send it.
-        assert_eq!(submission(ios_payload()).unwrap().payload_hash, None);
-        let mut p = ios_payload();
+        assert_eq!(submission(fields()).unwrap().payload_hash, None);
+        let mut p = fields();
         p["payloadHash"] = json!(HASH);
         assert_eq!(submission(p).unwrap().payload_hash.as_deref(), Some(HASH));
-        let mut p = ios_payload();
-        p["payloadHash"] = json!(null);
-        assert_eq!(submission(p).unwrap().payload_hash, None);
         for bad in [
             HASH.to_uppercase(),
             HASH[..63].to_string(),
@@ -497,27 +523,14 @@ mod tests {
             format!("{}g", &HASH[..63]),
             String::new(),
         ] {
-            let mut p = ios_payload();
+            let mut p = fields();
             p["payloadHash"] = json!(bad);
             assert_eq!(submission(p).unwrap_err(), "invalid payloadHash", "{bad}");
         }
-        // A hash names a recording, so it needs the recording's contentId.
-        let mut p = ios_payload();
-        p["payloadHash"] = json!(HASH);
-        p["contentId"] = json!(null);
-        assert_eq!(submission(p).unwrap_err(), "invalid payloadHash");
     }
 
     #[test]
-    fn a_stored_report_without_payload_hash_still_reads() {
-        let mut v = serde_json::to_value(record()).unwrap();
-        v.as_object_mut().unwrap().remove("payloadHash");
-        let r: ReportRecord = serde_json::from_value(v).unwrap();
-        assert_eq!(r.payload_hash, None);
-    }
-
-    #[test]
-    fn accepts_every_ios_reason() {
+    fn accepts_every_reason() {
         for raw in [
             "spam",
             "harassment",
@@ -529,17 +542,18 @@ mod tests {
             "misinformation",
             "other",
         ] {
-            let mut p = ios_payload();
+            let mut p = fields();
             p["reasons"] = json!([raw]);
             assert!(submission(p).is_ok(), "{raw}");
         }
     }
 
     #[test]
-    fn accepts_null_targets_for_a_files_import() {
-        let mut p = ios_payload();
-        p["blockedPublicID"] = json!(null);
-        p["contentId"] = json!(null);
+    fn an_import_may_name_no_creator_or_content() {
+        let mut p = fields();
+        p.as_object_mut().unwrap().remove("creator");
+        p.as_object_mut().unwrap().remove("contentId");
+        p["kind"] = json!("imported");
         p["blockUser"] = json!(false);
         let r = submission(p).unwrap();
         assert_eq!(r.creator_subject, None);
@@ -547,55 +561,27 @@ mod tests {
     }
 
     #[test]
-    fn accepts_app_version_and_note() {
-        let mut p = ios_payload();
+    fn accepts_an_app_version() {
+        let mut p = fields();
         p["appVersion"] = json!("App: Arkavo 3.0 (112)");
-        p["note"] = json!("  first\r\nsecond\u{0007}  ");
         let r = submission(p).unwrap();
         assert_eq!(r.app_version.as_deref(), Some("App: Arkavo 3.0 (112)"));
-        assert_eq!(r.note.as_deref(), Some("first\nsecond"));
-    }
-
-    #[test]
-    fn whitespace_note_is_no_note() {
-        let mut p = ios_payload();
-        p["note"] = json!(" \n\t\u{0001} ");
-        assert_eq!(submission(p).unwrap().note, None);
-    }
-
-    #[test]
-    fn note_bound_counts_graphemes() {
-        let mut p = ios_payload();
-        // 1000 family emoji: 7 scalars each, one grapheme each.
-        p["note"] = json!("👨‍👩‍👧‍👦".repeat(NOTE_LIMIT));
-        assert!(submission(p).is_ok());
-        let mut p = ios_payload();
-        p["note"] = json!("a".repeat(NOTE_LIMIT + 1));
-        assert_eq!(submission(p).unwrap_err(), "note exceeds 1000 characters");
-    }
-
-    #[test]
-    fn refuses_a_reporter_field() {
-        let mut p = ios_payload();
-        p["reporter"] = json!("someone");
-        assert!(submission(p).unwrap_err().contains("unknown field"));
     }
 
     #[test]
     fn refuses_bad_fields() {
         let cases: Vec<(&str, serde_json::Value)> = vec![
-            ("id", json!("not-a-uuid")),
             ("reasons", json!([])),
             ("reasons", json!(["nope"])),
             ("reasons", json!(["spam", "spam"])),
             ("timestamp", json!("yesterday")),
             ("contentId", json!("")),
             ("contentId", json!("has space")),
-            ("blockedPublicID", json!("x".repeat(MAX_IDENTIFIER_LEN + 1))),
+            ("creator", json!("x".repeat(MAX_IDENTIFIER_LEN + 1))),
             ("appVersion", json!("bad\u{0000}")),
         ];
         for (k, v) in cases {
-            let mut p = ios_payload();
+            let mut p = fields();
             p[k] = v.clone();
             assert!(submission(p).is_err(), "{k}={v}");
         }
@@ -605,8 +591,8 @@ mod tests {
 
     #[test]
     fn policy_id_is_optional_and_lowercase_canonical() {
-        assert_eq!(submission(ios_payload()).unwrap().policy_id, None);
-        let mut p = ios_payload();
+        assert_eq!(submission(fields()).unwrap().policy_id, None);
+        let mut p = fields();
         p["policyId"] = json!(POLICY);
         assert_eq!(submission(p).unwrap().policy_id.as_deref(), Some(POLICY));
         for bad in [
@@ -616,7 +602,7 @@ mod tests {
             "content-1".into(),
             String::new(),
         ] {
-            let mut p = ios_payload();
+            let mut p = fields();
             p["policyId"] = json!(bad);
             assert_eq!(submission(p).unwrap_err(), "invalid policyId", "{bad}");
         }
@@ -624,16 +610,11 @@ mod tests {
 
     #[test]
     fn a_policy_id_can_be_the_only_target() {
-        let p = json!({
-            "id": "6F9619FF-8B86-D011-B42D-00C04FC964FF",
-            "reasons": ["copyright"],
-            "blockUser": false,
-            "timestamp": "2026-10-02T12:00:00Z",
-            "contentId": null,
-            "blockedPublicID": null,
-            "payloadHash": null,
-            "policyId": POLICY
-        });
+        let mut p = fields();
+        for k in ["creator", "contentId"] {
+            p.as_object_mut().unwrap().remove(k);
+        }
+        p["policyId"] = json!(POLICY);
         let r = ReportRecord::new(submission(p).unwrap(), "u1".into(), 1);
         assert_eq!(r.policy_id.as_deref(), Some(POLICY));
         assert!(!r.from_creator);
@@ -654,25 +635,16 @@ mod tests {
             ("creator-a".to_string(), acct.to_string(), false),
             ("arkavo:".to_string(), String::new(), false),
         ] {
-            let mut p = ios_payload();
-            p["blockedPublicID"] = json!(blocked);
+            let mut p = fields();
+            p["creator"] = json!(blocked);
             p["policyId"] = json!(POLICY);
             let r = ReportRecord::new(submission(p).unwrap(), reporter.clone(), 1);
             assert_eq!(r.from_creator, want, "{blocked} {reporter}");
         }
     }
 
-    #[test]
-    fn an_older_record_is_not_from_a_creator() {
-        let mut v = serde_json::to_value(record()).unwrap();
-        v.as_object_mut().unwrap().remove("fromCreator");
-        let r: ReportRecord = serde_json::from_value(v).unwrap();
-        assert!(!r.from_creator);
-        assert_eq!(r.policy_id, None);
-    }
-
     fn record() -> ReportRecord {
-        ReportRecord::new(submission(ios_payload()).unwrap(), "u1".into(), 1_000)
+        ReportRecord::new(submission(fields()).unwrap(), "u1".into(), 1_000)
     }
 
     #[test]
@@ -689,6 +661,36 @@ mod tests {
 
     fn update(v: serde_json::Value) -> StatusUpdate {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// A report stored before 0.33.0, with a plain note and no document, keeps
+    /// the note through a response and the write after it, and moderators
+    /// still read it.
+    #[test]
+    fn a_stored_plain_note_is_kept() {
+        let mut stored = serde_json::to_value(record()).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert!(!fields.contains_key("note"), "new reports store none");
+        fields.remove("signed");
+        fields.insert("note".into(), json!("an old note"));
+        let old: ReportRecord = serde_json::from_value(stored).unwrap();
+        assert_eq!(old.moderator_view()["note"], "an old note");
+        let next = update(json!({"status": "reviewing"}))
+            .apply(&old, "mod", 2_000)
+            .unwrap();
+        assert_eq!(serde_json::to_value(&next).unwrap()["note"], "an old note");
+    }
+
+    #[test]
+    fn review_attributes_of_an_account_need_it_as_the_creator() {
+        let account = "550e8400-e29b-41d4-a716-446655440000";
+        for definition in ["creator", "purchase"] {
+            let fqn = format!("https://arkavo.net/attr/{definition}/value/{account}");
+            let prefixed = format!("arkavo:{account}");
+            assert_eq!(review_attribute(&fqn, Some(&prefixed)), Some(fqn.clone()));
+            assert_eq!(review_attribute(&fqn, Some("arkavo:someone-else")), None);
+            assert_eq!(review_attribute(&fqn, None), None, "no creator named");
+        }
     }
 
     #[test]

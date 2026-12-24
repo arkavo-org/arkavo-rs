@@ -20,6 +20,46 @@ pub enum Inserted {
     Existing(Box<ReportRecord>),
 }
 
+/// What a stored report must still be for a write to replace it: its status,
+/// and how many attribute values it names for review. Values are only ever
+/// added, so the count shows a concurrent addition a write would drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    pub status: Status,
+    pub reviewed: usize,
+}
+
+impl From<&ReportRecord> for Expected {
+    fn from(r: &ReportRecord) -> Self {
+        Self {
+            status: r.status,
+            reviewed: r.review_attributes.len(),
+        }
+    }
+}
+
+impl Expected {
+    /// The condition on the stored item, with `#s` for `status`, and its
+    /// values. An item naming no values has no `review_count`.
+    fn condition(self) -> (&'static str, HashMap<String, AttributeValue>) {
+        let mut values = HashMap::from([(
+            ":expected".to_string(),
+            AttributeValue::S(self.status.as_str().into()),
+        )]);
+        if self.reviewed == 0 {
+            return (
+                "#s = :expected AND attribute_not_exists(review_count)",
+                values,
+            );
+        }
+        values.insert(
+            ":reviewed".to_string(),
+            AttributeValue::N(self.reviewed.to_string()),
+        );
+        ("#s = :expected AND review_count = :reviewed", values)
+    }
+}
+
 /// Position in a status queue: the last record returned.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cursor {
@@ -32,8 +72,8 @@ pub trait ReportStore: Send + Sync {
     /// Store a new report, never replacing one with the same ID.
     async fn insert(&self, record: &ReportRecord) -> Result<Inserted, StoreError>;
     async fn get(&self, id: &str) -> Result<Option<ReportRecord>, StoreError>;
-    /// Replace the record only while its stored status is still `expected`.
-    async fn update(&self, record: &ReportRecord, expected: Status) -> Result<(), StoreError>;
+    /// Replace the record only while the stored one is still as `expected`.
+    async fn update(&self, record: &ReportRecord, expected: Expected) -> Result<(), StoreError>;
     /// Reports with `status`, oldest first; with `from_creator`, only those
     /// whose `fromCreator` matches. A filtered page may hold fewer than
     /// `limit` reports, or none, and still have a next cursor.
@@ -120,7 +160,7 @@ impl SuspensionHistory {
 
 #[async_trait]
 pub trait SuspensionStore: Send + Sync {
-    /// Store `report` (only while its stored status is still `expected`) and
+    /// Store `report` (only while the stored one is still as `expected`) and
     /// record `suspension` in one atomic write, so an account is never
     /// suspended by a report that wasn't actioned. An account already
     /// suspended keeps its record. `true` when this recorded a new suspension.
@@ -128,7 +168,7 @@ pub trait SuspensionStore: Send + Sync {
         &self,
         suspension: &Suspension,
         report: &ReportRecord,
-        expected: Status,
+        expected: Expected,
     ) -> Result<bool, StoreError>;
     /// The account's stored history and its version.
     async fn history(&self, subject: &str) -> Result<Option<(SuspensionHistory, i64)>, StoreError>;
@@ -272,15 +312,16 @@ impl SuspensionStore for DynamoSuspensionStore {
         &self,
         suspension: &Suspension,
         report: &ReportRecord,
-        expected: Status,
+        expected: Expected,
     ) -> Result<bool, StoreError> {
         use aws_sdk_dynamodb::types::{Put, TransactWriteItem};
+        let (condition, values) = expected.condition();
         let report_put = Put::builder()
             .table_name(&self.table)
             .set_item(Some(report_item(report)?))
-            .condition_expression("#s = :expected")
+            .condition_expression(condition)
             .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":expected", AttributeValue::S(expected.as_str().into()))
+            .set_expression_attribute_values(Some(values))
             .build()
             .map_err(unavailable)?;
         for _ in 0..SUSPENSION_WRITE_ATTEMPTS {
@@ -424,6 +465,12 @@ fn report_item(record: &ReportRecord) -> Result<HashMap<String, AttributeValue>,
             AttributeValue::Bool(record.from_creator),
         ),
     ]);
+    if !record.review_attributes.is_empty() {
+        item.insert(
+            "review_count".to_string(),
+            AttributeValue::N(record.review_attributes.len().to_string()),
+        );
+    }
     if let Some(t) = record.expires_at {
         item.insert("expires_at".to_string(), AttributeValue::N(t.to_string()));
     }
@@ -485,15 +532,16 @@ impl ReportStore for DynamoReportStore {
         out.item().map(Self::record).transpose()
     }
 
-    async fn update(&self, record: &ReportRecord, expected: Status) -> Result<(), StoreError> {
+    async fn update(&self, record: &ReportRecord, expected: Expected) -> Result<(), StoreError> {
+        let (condition, values) = expected.condition();
         let put = self
             .client
             .put_item()
             .table_name(&self.table)
             .set_item(Some(Self::item(record)?))
-            .condition_expression("#s = :expected")
+            .condition_expression(condition)
             .expression_attribute_names("#s", "status")
-            .expression_attribute_values(":expected", AttributeValue::S(expected.as_str().into()))
+            .set_expression_attribute_values(Some(values))
             .send()
             .await;
         match put {
@@ -609,13 +657,13 @@ pub mod memory {
             &self,
             suspension: &Suspension,
             report: &ReportRecord,
-            expected: Status,
+            expected: Expected,
         ) -> Result<bool, StoreError> {
             self.check()?;
             self.reports.check()?;
             let mut reports = self.reports.records.lock().unwrap();
             let mut m = self.records.lock().unwrap();
-            if reports.get(&report.id).map(|r| r.status) != Some(expected) {
+            if reports.get(&report.id).map(Expected::from) != Some(expected) {
                 return Err(StoreError::StatusChanged);
             }
             let existing = m.get(&suspension.subject).cloned();
@@ -709,7 +757,11 @@ pub mod memory {
             Ok(self.records.lock().unwrap().get(id).cloned())
         }
 
-        async fn update(&self, record: &ReportRecord, expected: Status) -> Result<(), StoreError> {
+        async fn update(
+            &self,
+            record: &ReportRecord,
+            expected: Expected,
+        ) -> Result<(), StoreError> {
             self.check()?;
             if *self.fail_update.lock().unwrap() {
                 return Err(StoreError::Unavailable("down".into()));
@@ -719,7 +771,7 @@ pub mod memory {
             }
             let mut m = self.records.lock().unwrap();
             match m.get(&record.id) {
-                Some(cur) if cur.status == expected => {
+                Some(cur) if Expected::from(cur) == expected => {
                     m.insert(record.id.clone(), record.clone());
                     Ok(())
                 }
@@ -772,7 +824,7 @@ pub mod memory {
 #[cfg(test)]
 mod dynamodb_local {
     use super::*;
-    use crate::modules::moderation::report::{Reason, ValidReport};
+    use crate::modules::moderation::report::{Reason, SignedReport, TargetKind, ValidReport};
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType,
         Projection, ProjectionType, ScalarAttributeType,
@@ -796,6 +848,34 @@ mod dynamodb_local {
             .unwrap()
     }
 
+    /// A stored report in `status` that names no values for review.
+    fn at(status: Status) -> Expected {
+        Expected {
+            status,
+            reviewed: 0,
+        }
+    }
+
+    #[test]
+    fn a_write_expects_the_status_and_the_values_it_read() {
+        let mut r = report(100);
+        assert!(!report_item(&r).unwrap().contains_key("review_count"));
+        let (condition, values) = Expected::from(&r).condition();
+        assert!(condition.ends_with("attribute_not_exists(review_count)"));
+        assert_eq!(values.len(), 1, "DynamoDB refuses an unused value");
+
+        r.status = Status::Reviewing;
+        r.review_attributes = vec!["a".into(), "b".into()];
+        let (condition, values) = Expected::from(&r).condition();
+        assert!(condition.ends_with("review_count = :reviewed"));
+        assert_eq!(values[":expected"], AttributeValue::S("reviewing".into()));
+        assert_eq!(values[":reviewed"], AttributeValue::N("2".into()));
+        assert_eq!(
+            report_item(&r).unwrap()["review_count"],
+            values[":reviewed"]
+        );
+    }
+
     fn report(received_at: i64) -> ReportRecord {
         ReportRecord::new(
             ValidReport {
@@ -807,8 +887,13 @@ mod dynamodb_local {
                 payload_hash: None,
                 creator_subject: Some("creator-a".into()),
                 app_version: None,
-                note: Some("look".into()),
                 policy_id: None,
+                kind: TargetKind::Recording,
+                payload_size: None,
+                signed: SignedReport {
+                    document: "{}".into(),
+                    record_sha256: "00".repeat(32),
+                },
             },
             "reporter".into(),
             received_at,
@@ -855,7 +940,7 @@ mod dynamodb_local {
         let first = report(100);
         assert_eq!(store.insert(&first).await.unwrap(), Inserted::Created);
         let mut clash = first.clone();
-        clash.note = Some("changed".into());
+        clash.app_version = Some("changed".into());
         match store.insert(&clash).await.unwrap() {
             Inserted::Existing(e) => assert_eq!(*e, first),
             other => panic!("{other:?}"),
@@ -910,10 +995,20 @@ mod dynamodb_local {
         resolved.status = Status::Dismissed;
         resolved.expires_at = Some(1_000);
         assert_eq!(
-            store.update(&resolved, Status::Reviewing).await,
+            store.update(&resolved, at(Status::Reviewing)).await,
             Err(StoreError::StatusChanged)
         );
-        store.update(&resolved, Status::Received).await.unwrap();
+        // Nor over values another write named for review meanwhile.
+        let mut named = own.clone();
+        named.status = Status::Reviewing;
+        named.review_attributes = vec!["https://patreon.arkavo.com/attr/campaign/value/7".into()];
+        store.update(&named, (&own).into()).await.unwrap();
+        assert_eq!(
+            store.update(&named, at(Status::Reviewing)).await,
+            Err(StoreError::StatusChanged)
+        );
+        store.update(&named, (&named).into()).await.unwrap();
+        store.update(&resolved, at(Status::Received)).await.unwrap();
         let raw = client
             .get_item()
             .table_name(&table)
@@ -995,7 +1090,7 @@ mod dynamodb_local {
         // A report whose status moved on fails the whole write: nothing recorded.
         assert_eq!(
             store
-                .suspend_with_report(&first, &actioned(&r1), Status::Reviewing)
+                .suspend_with_report(&first, &actioned(&r1), at(Status::Reviewing))
                 .await,
             Err(StoreError::StatusChanged)
         );
@@ -1008,7 +1103,7 @@ mod dynamodb_local {
         // Together: the report is actioned and the account suspended.
         assert!(
             store
-                .suspend_with_report(&first, &actioned(&r1), Status::Received)
+                .suspend_with_report(&first, &actioned(&r1), at(Status::Received))
                 .await
                 .unwrap()
         );
@@ -1020,7 +1115,7 @@ mod dynamodb_local {
         // A second report while suspended keeps the first record.
         assert!(
             !store
-                .suspend_with_report(&suspension(&r2, 200), &actioned(&r2), Status::Received)
+                .suspend_with_report(&suspension(&r2, 200), &actioned(&r2), at(Status::Received))
                 .await
                 .unwrap()
         );

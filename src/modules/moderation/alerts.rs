@@ -292,7 +292,7 @@ impl Alerts {
         }
         for (mut r, alert) in reports {
             r.alerted_hours = Some(alert.hours());
-            match self.reports.update(&r, Status::Received).await {
+            match self.reports.update(&r, (&r).into()).await {
                 // Answered meanwhile: the answer stands and needs no alert.
                 Ok(()) | Err(StoreError::StatusChanged) => {}
                 Err(e) => return Err(e),

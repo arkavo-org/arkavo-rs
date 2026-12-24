@@ -5,6 +5,8 @@
 pub mod alerts;
 pub mod api;
 pub mod auth;
+pub mod document;
+pub mod passkey;
 pub mod report;
 pub mod store;
 pub mod takedown;
@@ -44,6 +46,12 @@ pub struct Settings {
     /// Takedowns keyed on the TDF policy uuid, enforced at key release; on
     /// only when `MODERATION_TAKEDOWNS_TABLE` is set.
     pub takedowns: Option<TakedownSettings>,
+    /// `MODERATION_RECORDING_TAKEDOWNS=on`: a takedown can name one recording.
+    /// Off until the platform's KAS reads the scope, which it would otherwise
+    /// apply to the whole policy uuid.
+    pub recording_takedowns: bool,
+    /// Normalised; a report's note must be sealed at one of them.
+    pub kas_urls: Vec<String>,
     /// Report alerts to moderators' phones (arkavo-rs#191); set only with
     /// `MODERATION_ALERTS=on`.
     pub alerts: Option<AlertSettings>,
@@ -167,8 +175,36 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         }),
         Some(other) => return Err(format!("MODERATION_ALERTS must be off or on, got {other}")),
     };
+    let recording_takedowns = match get("MODERATION_RECORDING_TAKEDOWNS")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("off") => false,
+        Some("on") if takedowns.is_some() => true,
+        Some("on") => {
+            return Err(
+                "MODERATION_RECORDING_TAKEDOWNS=on requires MODERATION_TAKEDOWNS_TABLE".into(),
+            );
+        }
+        Some(other) => {
+            return Err(format!(
+                "MODERATION_RECORDING_TAKEDOWNS must be off or on, got {other}"
+            ));
+        }
+    };
+    let kas_urls = get("MEDIA_KAS_URLS")
+        .unwrap_or_else(|| "https://platform.arkavo.net".into())
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            crate::modules::license::tdf_policy::normalize_kas_url(s)
+                .ok_or_else(|| format!("invalid MEDIA_KAS_URLS entry: {s}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(Settings {
         table,
+        recording_takedowns,
+        kas_urls,
         suspension_readers: get("MODERATION_SUSPENSION_READER_IDS")
             .map(|v| auth::parse_client_ids(&v))
             .unwrap_or_default(),
@@ -261,6 +297,22 @@ mod tests {
         assert_eq!(s.dynamodb_endpoint, None);
         assert_eq!(s.takedowns, None);
         assert_eq!(s.alerts, None);
+        assert!(!s.recording_takedowns);
+        assert_eq!(s.kas_urls, ["https://platform.arkavo.net"]);
+    }
+
+    #[test]
+    fn recording_takedowns_are_a_switch() {
+        let mut p = vec![
+            ("MODERATION_INTAKE", "on"),
+            ("MODERATION_REPORTS_TABLE", "t"),
+            ("MODERATION_RECORDING_TAKEDOWNS", "on"),
+        ];
+        assert!(settings(&p).is_err(), "needs the takedown table");
+        p.push(("MODERATION_TAKEDOWNS_TABLE", "t2"));
+        assert!(settings(&p).unwrap().unwrap().recording_takedowns);
+        p[2].1 = "yes";
+        assert!(settings(&p).is_err());
     }
 
     #[test]

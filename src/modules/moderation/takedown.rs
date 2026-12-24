@@ -9,6 +9,8 @@ use super::report::Reason;
 use super::store::StoreError;
 use async_trait::async_trait;
 use aws_sdk_dynamodb::types::AttributeValue;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use nanotdf::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,10 +20,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::takedown_saved::SavedList;
 
-/// A moderator's takedown: every package bound to the uuid is refused. The
-/// only scope written today; the field is kept so an owner scope can be
-/// added without a migration.
+/// Every package bound to the uuid is refused.
 pub const SCOPE_ALL: &str = "all";
+/// Only the recordings in [`Takedown::recordings`] are refused, told apart by
+/// their policy bindings: an HMAC of the policy under the recording's own key,
+/// so another package that names the same uuid never matches.
+pub const SCOPE_RECORDING: &str = "recording";
+/// Most policy bindings one recording's takedown names.
+pub const MAX_POLICY_BINDINGS: usize = 16;
 /// Longest takedown or lift reason, as for suspensions.
 pub const MAX_REASON_LEN: usize = 1_024;
 /// Attempts at a read-modify-write before a concurrent change is reported.
@@ -80,6 +86,67 @@ pub struct HistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
     pub scope: String,
+    /// With `recording`: which one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_hash: Option<String>,
+}
+
+/// One recording of a `recording` takedown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recording {
+    /// BLAKE3 of its TDF.
+    pub payload_hash: String,
+    /// Its manifest's policy bindings, each the standard base64 of 32 bytes.
+    pub policy_bindings: Vec<String>,
+}
+
+/// A policy binding in either form a manifest writes it, base64 of the 32
+/// bytes or of their hex, as bytes.
+pub fn binding_bytes(binding: &str) -> Option<[u8; 32]> {
+    let raw = STANDARD.decode(binding.trim()).ok()?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .ok()
+        .or_else(|| hex::decode(&raw).ok()?.try_into().ok())
+}
+
+/// What an active takedown refuses under its uuid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coverage {
+    pub scope: String,
+    /// The refused bindings when only recordings are; empty: everything.
+    pub bindings: Vec<[u8; 32]>,
+}
+
+impl Coverage {
+    /// An unknown scope, or a `recording` one without usable bindings,
+    /// refuses everything under the uuid.
+    pub fn new<'a>(scope: &str, bindings: impl IntoIterator<Item = &'a String>) -> Self {
+        let decoded: Option<Vec<[u8; 32]>> = if scope == SCOPE_RECORDING {
+            bindings.into_iter().map(|b| binding_bytes(b)).collect()
+        } else {
+            None
+        };
+        Self {
+            scope: scope.to_string(),
+            bindings: decoded.unwrap_or_default(),
+        }
+    }
+
+    fn whole(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    fn covers(&self, bindings: &[[u8; 32]]) -> bool {
+        self.whole() || self.bindings.iter().any(|b| bindings.contains(b))
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Coverage {
+    fn from(scope: &str) -> Self {
+        Self::new(scope, [])
+    }
 }
 
 /// The stored item for one policy uuid.
@@ -89,9 +156,13 @@ pub struct Takedown {
     /// Lowercase canonical (hyphenated) UUID; the table's partition key.
     pub policy_uuid: String,
     pub state: State,
-    /// `all`. Kept as a string so an item a later version writes with another
-    /// scope still decodes; key release refuses every active item.
+    /// `all` or `recording`. Kept as a string so an item a later version
+    /// writes with another scope still decodes; key release then refuses the
+    /// whole uuid.
     pub scope: String,
+    /// With `recording`: the recordings taken down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<Recording>,
     /// When the current (or last) takedown began, Unix seconds.
     pub since: i64,
     /// The latest takedown's reason.
@@ -118,6 +189,8 @@ pub struct Origin {
     pub report_id: Option<String>,
     pub payload_hash: Option<String>,
     pub report_reasons: Option<Vec<Reason>>,
+    /// Take only this recording down; `None` is the whole uuid.
+    pub recording: Option<Recording>,
 }
 
 impl Origin {
@@ -133,6 +206,25 @@ impl Origin {
 impl Takedown {
     pub fn is_active(&self) -> bool {
         self.state == State::Active
+    }
+
+    pub fn coverage(&self) -> Coverage {
+        Coverage::new(
+            &self.scope,
+            self.recordings.iter().flat_map(|r| &r.policy_bindings),
+        )
+    }
+
+    /// Whether this item already refuses what `origin` asks for.
+    fn covers(&self, origin: &Origin) -> bool {
+        let coverage = self.coverage();
+        match &origin.recording {
+            None => coverage.whole(),
+            Some(r) => r
+                .policy_bindings
+                .iter()
+                .all(|b| binding_bytes(b).is_some_and(|b| coverage.covers(&[b]))),
+        }
     }
 
     /// [`Self::taken_down_by`] for a direct takedown naming at most a report.
@@ -169,18 +261,24 @@ impl Takedown {
         if let Some(t) = existing.as_ref().filter(|t| t.repeats(origin)) {
             return t.clone();
         }
+        let scope = match origin.recording {
+            None => SCOPE_ALL,
+            Some(_) => SCOPE_RECORDING,
+        };
         let entry = HistoryEntry {
             action: HistoryAction::Takedown,
             by: by.to_string(),
             at,
             reason: reason.to_string(),
             report_id: origin.report_id.clone(),
-            scope: SCOPE_ALL.to_string(),
+            scope: scope.to_string(),
+            payload_hash: origin.recording.as_ref().map(|r| r.payload_hash.clone()),
         };
         let mut t = existing.unwrap_or_else(|| Takedown {
             policy_uuid: policy_uuid.to_string(),
             state: State::Lifted,
-            scope: SCOPE_ALL.to_string(),
+            scope: scope.to_string(),
+            recordings: Vec::new(),
             since: at,
             reason: String::new(),
             report_id: None,
@@ -190,10 +288,24 @@ impl Takedown {
         });
         if !t.is_active() {
             t.since = at;
+            t.scope = scope.to_string();
+            t.recordings.clear();
         }
         t.state = State::Active;
-        // A moderator's takedown overrides any narrower scope.
-        t.scope = SCOPE_ALL.to_string();
+        match &origin.recording {
+            // The whole uuid overrides any narrower scope.
+            None => {
+                t.scope = SCOPE_ALL.to_string();
+                t.recordings.clear();
+            }
+            // One recording never narrows a wider takedown.
+            Some(r) if t.scope == SCOPE_RECORDING => {
+                t.recordings
+                    .retain(|old| old.payload_hash != r.payload_hash);
+                t.recordings.push(r.clone());
+            }
+            Some(_) => {}
+        }
         t.reason = reason.to_string();
         t.report_id = origin.report_id.clone();
         t.payload_hash = origin.payload_hash.clone();
@@ -209,6 +321,7 @@ impl Takedown {
     pub fn repeats(&self, origin: &Origin) -> bool {
         origin.report_id.is_some()
             && self.is_active()
+            && self.covers(origin)
             && self.history.last().is_some_and(|h| {
                 h.action == HistoryAction::Takedown && h.report_id == origin.report_id
             })
@@ -227,6 +340,7 @@ impl Takedown {
             reason: reason.to_string(),
             report_id: None,
             scope: self.scope.clone(),
+            payload_hash: None,
         });
         Some(self)
     }
@@ -337,8 +451,9 @@ pub async fn lift(
 }
 
 /// DynamoDB table: hash key `policyUuid` (S). Each item carries `state` (S),
-/// the record JSON in `record` (S) and `version` (N), which guards every
-/// read-modify-write. No TTL: takedowns are never deleted.
+/// the record JSON in `record` (S), `version` (N), which guards every
+/// read-modify-write, and for the platform's KAS, which reads the same table,
+/// `scope` (S) and with `recording` its `policyBindings` (L of S). No TTL: takedowns are never deleted.
 pub struct DynamoTakedownStore {
     client: aws_sdk_dynamodb::Client,
     table: String,
@@ -394,8 +509,18 @@ impl TakedownStore for DynamoTakedownStore {
             .table_name(&self.table)
             .item("policyUuid", AttributeValue::S(item.policy_uuid.clone()))
             .item("state", AttributeValue::S(item.state.as_str().into()))
+            .item("scope", AttributeValue::S(item.scope.clone()))
             .item("record", AttributeValue::S(json))
             .item("version", AttributeValue::N(next.to_string()));
+        if item.scope == SCOPE_RECORDING {
+            let bindings = item
+                .recordings
+                .iter()
+                .flat_map(|r| &r.policy_bindings)
+                .map(|b| AttributeValue::S(b.clone()))
+                .collect();
+            put = put.item("policyBindings", AttributeValue::L(bindings));
+        }
         put = match expected {
             None => put.condition_expression("attribute_not_exists(policyUuid)"),
             Some(v) => put
@@ -454,11 +579,11 @@ impl TakedownStore for DynamoTakedownStore {
     }
 }
 
-/// The active takedowns, `policy uuid -> scope`, swapped whole on each
+/// The active takedowns, `policy uuid -> coverage`, swapped whole on each
 /// refresh so a reader never sees a half-built map.
 #[derive(Default)]
 pub struct TakedownList {
-    map: RwLock<Arc<HashMap<String, String>>>,
+    map: RwLock<Arc<HashMap<String, Coverage>>>,
     /// Bumped by every [`Self::apply`], under the write lock. A refresh
     /// replaces the map only if no local change landed during its scan.
     generation: AtomicU64,
@@ -471,16 +596,16 @@ impl TakedownList {
         list
     }
 
-    fn snapshot(&self) -> Arc<HashMap<String, String>> {
+    fn snapshot(&self) -> Arc<HashMap<String, Coverage>> {
         self.map.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Replace the whole map with the active items in `items`.
     pub fn replace(&self, items: &[Takedown]) {
-        let next: HashMap<String, String> = items
+        let next: HashMap<String, Coverage> = items
             .iter()
             .filter(|t| t.is_active())
-            .map(|t| (t.policy_uuid.clone(), t.scope.clone()))
+            .map(|t| (t.policy_uuid.clone(), t.coverage()))
             .collect();
         *self.map.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
     }
@@ -490,10 +615,10 @@ impl TakedownList {
     /// swapped under one write lock. `false` when it raced and nothing
     /// changed.
     pub fn replace_if_unchanged(&self, items: &[Takedown], generation: u64) -> bool {
-        let next: HashMap<String, String> = items
+        let next: HashMap<String, Coverage> = items
             .iter()
             .filter(|t| t.is_active())
-            .map(|t| (t.policy_uuid.clone(), t.scope.clone()))
+            .map(|t| (t.policy_uuid.clone(), t.coverage()))
             .collect();
         let mut guard = self.map.write().unwrap_or_else(|p| p.into_inner());
         if self.generation.load(Ordering::SeqCst) != generation {
@@ -514,7 +639,7 @@ impl TakedownList {
         let mut guard = self.map.write().unwrap_or_else(|p| p.into_inner());
         let mut next = (**guard).clone();
         if item.is_active() {
-            next.insert(item.policy_uuid.clone(), item.scope.clone());
+            next.insert(item.policy_uuid.clone(), item.coverage());
         } else {
             next.remove(&item.policy_uuid);
         }
@@ -522,13 +647,21 @@ impl TakedownList {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// The uuid when it is taken down. O(1), no I/O. Exact match: callers pass
-    /// the lowercase hyphenated form (key release's verified policy uuid, the
-    /// session-start hint's `assetId`, both via `hyphenated_uuid`).
+    /// The uuid when all of it is taken down. O(1), no I/O. Exact match:
+    /// callers pass the lowercase hyphenated form, via `hyphenated_uuid`.
+    /// For the session-start hint, which knows no policy binding.
     pub fn taken_down(&self, policy_uuid: &str) -> Option<String> {
-        self.snapshot()
-            .contains_key(policy_uuid)
+        self.refuses(policy_uuid, &[])
             .then(|| policy_uuid.to_string())
+    }
+
+    /// Whether a takedown covers a package with this policy uuid and these
+    /// verified policy bindings. O(1), no I/O; the uuid as for
+    /// [`Self::taken_down`].
+    pub fn refuses(&self, policy_uuid: &str, bindings: &[[u8; 32]]) -> bool {
+        self.snapshot()
+            .get(policy_uuid)
+            .is_some_and(|c| c.covers(bindings))
     }
 
     /// How many takedowns are active.
@@ -536,8 +669,8 @@ impl TakedownList {
         self.snapshot().len()
     }
 
-    /// `(policy uuid, scope)` for every active takedown, for the saved copy.
-    pub fn entries(&self) -> Vec<(String, String)> {
+    /// Every active takedown, for the saved copy.
+    pub fn entries(&self) -> Vec<(String, Coverage)> {
         self.snapshot()
             .iter()
             .map(|(u, s)| (u.clone(), s.clone()))
@@ -545,7 +678,7 @@ impl TakedownList {
     }
 
     /// A list holding exactly `entries`, from the saved copy.
-    pub fn from_entries(entries: Vec<(String, String)>) -> Self {
+    pub fn from_entries(entries: Vec<(String, Coverage)>) -> Self {
         let list = Self::default();
         *list.map.write().unwrap_or_else(|p| p.into_inner()) =
             Arc::new(entries.into_iter().collect());
@@ -705,8 +838,7 @@ impl Refresher {
 }
 
 /// Write the saved copy, if configured. A failure is logged and never stops
-/// enforcement: the in-memory list is what key release reads.
-/// Write the saved copy on the blocking pool: the write ends in two fsyncs,
+/// enforcement: the in-memory list is what key release reads. It is written on the blocking pool: the write ends in two fsyncs,
 /// which must not hold a runtime worker that serves key release.
 async fn save_copy(saved: Option<&Arc<SavedList>>, list: &TakedownList) {
     let Some(saved) = saved.cloned() else {
@@ -791,6 +923,87 @@ async fn first_load(
                 .started_from_saved();
             Ok((list, refresher))
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::memory::MemoryTakedownStore;
+    use super::*;
+
+    const U: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+    fn recording(n: u8) -> Origin {
+        Origin {
+            report_id: Some(format!("r-{n}")),
+            recording: Some(Recording {
+                payload_hash: hex::encode([n; 32]),
+                policy_bindings: vec![STANDARD.encode([n; 32])],
+            }),
+            ..Origin::default()
+        }
+    }
+
+    async fn down(store: &MemoryTakedownStore, at: i64, origin: &Origin) -> Takedown {
+        take_down_by(store, U, "m1", at, "why", origin)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recordings_add_up_and_never_narrow_a_whole_takedown() {
+        let store = MemoryTakedownStore::default();
+        let list = TakedownList::default();
+        list.apply(&down(&store, 1, &recording(1)).await);
+        assert!(list.refuses(U, &[[1; 32]]));
+        assert!(list.refuses(U, &[[9; 32], [1; 32]]), "any of several keys");
+        assert!(!list.refuses(U, &[[2; 32]]));
+        assert_eq!(list.taken_down(U), None, "the uuid as a whole is not down");
+
+        let two = down(&store, 2, &recording(2)).await;
+        assert_eq!((two.recordings.len(), two.since), (2, 1));
+        // A retry of the same report changes nothing.
+        assert_eq!(down(&store, 3, &recording(2)).await, two);
+        list.apply(&two);
+        assert!(list.refuses(U, &[[1; 32]]) && list.refuses(U, &[[2; 32]]));
+
+        let whole = down(&store, 4, &Origin::direct(None)).await;
+        assert_eq!(whole.scope, SCOPE_ALL);
+        assert!(whole.recordings.is_empty());
+        let still = down(&store, 5, &recording(3)).await;
+        assert_eq!(still.scope, SCOPE_ALL);
+        assert_eq!(still.history.last().unwrap().scope, SCOPE_RECORDING);
+        list.apply(&still);
+        assert!(list.refuses(U, &[[8; 32]]));
+        assert_eq!(list.taken_down(U).as_deref(), Some(U));
+
+        // A lift ends it; the next recording starts afresh.
+        lift(&store, U, "m1", 6, "ok").await.unwrap();
+        let again = down(&store, 7, &recording(4)).await;
+        assert_eq!((again.scope.as_str(), again.since), (SCOPE_RECORDING, 7));
+        assert_eq!(again.recordings.len(), 1);
+    }
+
+    #[test]
+    fn anything_unclear_covers_the_whole_uuid() {
+        let good = STANDARD.encode([1; 32]);
+        let bad = [good.clone(), "x".into()];
+        for c in [
+            Coverage::new("owner", [&good]),
+            Coverage::new(SCOPE_RECORDING, []),
+            Coverage::new(SCOPE_RECORDING, &bad),
+        ] {
+            assert!(c.covers(&[]) && c.covers(&[[7; 32]]), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_binding_reads_in_both_written_forms() {
+        let raw = [0xabu8; 32];
+        assert_eq!(binding_bytes(&STANDARD.encode(raw)), Some(raw));
+        assert_eq!(binding_bytes(&STANDARD.encode(hex::encode(raw))), Some(raw));
+        assert_eq!(binding_bytes(&STANDARD.encode([1; 31])), None);
+        assert_eq!(binding_bytes("not base64"), None);
     }
 }
 
@@ -925,6 +1138,7 @@ mod tests {
             report_id: Some("r1".into()),
             payload_hash: Some("ab".repeat(32)),
             report_reasons: Some(vec![Reason::Copyright, Reason::Spam]),
+            recording: None,
         };
         let t = Takedown::taken_down_by(None, U, "m", 1, "r", &from_report);
         assert_eq!(t.payload_hash, from_report.payload_hash);
@@ -939,6 +1153,7 @@ mod tests {
             report_id: Some("r2".into()),
             payload_hash: None,
             report_reasons: Some(vec![Reason::Violence]),
+            recording: None,
         };
         let t = Takedown::taken_down_by(Some(t), U, "m", 2, "r", &later);
         assert_eq!(t.report_id.as_deref(), Some("r2"));
@@ -1265,6 +1480,7 @@ mod dynamodb_local {
             report_id: Some("r2".into()),
             payload_hash: Some("ab".repeat(32)),
             report_reasons: Some(vec![Reason::Copyright]),
+            recording: None,
         };
         let from_report = take_down_by(&store, b, "m1", 30, "other", &origin)
             .await
@@ -1366,7 +1582,7 @@ mod saved_copy_tests {
             .unwrap();
         assert!(list.taken_down(U).is_some());
         let loaded = saved.load(SystemTime::now()).unwrap();
-        assert_eq!(loaded.entries, vec![(U.to_string(), SCOPE_ALL.to_string())]);
+        assert_eq!(loaded.entries, vec![(U.to_string(), SCOPE_ALL.into())]);
     }
 
     #[tokio::test]
@@ -1474,12 +1690,12 @@ mod saved_copy_tests {
         assert!(!r.from_saved);
         assert!(list.taken_down(V).is_some());
         let mut entries = saved.load(SystemTime::now()).unwrap().entries;
-        entries.sort();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             entries,
             vec![
-                (V.to_string(), SCOPE_ALL.to_string()),
-                (U.to_string(), SCOPE_ALL.to_string())
+                (V.to_string(), SCOPE_ALL.into()),
+                (U.to_string(), SCOPE_ALL.into())
             ]
         );
     }

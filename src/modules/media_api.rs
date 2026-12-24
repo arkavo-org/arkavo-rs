@@ -323,13 +323,16 @@ pub async fn authorize_license(
         }
     })?;
     // A takedown, looked up by the verified policy uuid (already lowercase)
-    // in memory (no I/O), before the platform decision.
-    if let Some(policy_uuid) = state
+    // and policy bindings in memory (no I/O), before the platform decision.
+    if state
         .takedowns
         .as_ref()
-        .and_then(|t| t.taken_down(&policy.policy_uuid))
+        .is_some_and(|t| t.refuses(&policy.policy_uuid, &policy.policy_bindings))
     {
-        info!("license {rid}: refused takedown policy={policy_uuid}");
+        info!(
+            "license {rid}: refused takedown policy={}",
+            policy.policy_uuid
+        );
         return Err(crate::modules::license::CONTENT_REMOVED);
     }
     // A v2 request without a component, naming another, or for another asset
@@ -2009,6 +2012,47 @@ mod license_pipeline_tests {
         authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid")
             .await
             .unwrap();
+    }
+
+    /// A `recording` takedown refuses the package whose verified binding it
+    /// lists, and no other under the same policy uuid.
+    #[tokio::test]
+    async fn a_recording_takedown_refuses_only_that_recording() {
+        use crate::modules::moderation::takedown::{Origin, Recording, Takedown, TakedownList};
+        let server = platform("DECISION_PERMIT").await;
+        let binding = |m: &str| {
+            let m: serde_json::Value = serde_json::from_str(m).unwrap();
+            let kao = &m["encryptionInformation"]["keyAccess"][0];
+            let hash = kao["policyBinding"]["hash"].as_str();
+            hash.or(kao["policyBinding"].as_str()).unwrap().to_string()
+        };
+        // The same uuid in upper case: another policy string, so another binding.
+        let other = with_policy_uuid(manifest(), &UUID.to_uppercase(), &[&v1_dek()]);
+        for (listed, refused) in [(binding(manifest()), true), (binding(&other), false)] {
+            let mut st = state(&server, Arc::new(FakeIssuer::new(Some(UUID))));
+            st.takedowns = Some(Arc::new(TakedownList::from_items(&[
+                Takedown::taken_down_by(
+                    None,
+                    UUID,
+                    "m1",
+                    1,
+                    "why",
+                    &Origin {
+                        recording: Some(Recording {
+                            payload_hash: "ab".repeat(32),
+                            policy_bindings: vec![listed],
+                        }),
+                        ..Origin::default()
+                    },
+                ),
+            ])));
+            let got =
+                authorize_license(&st, &person(), &payload(manifest()), SESSION_ASSET, "rid").await;
+            assert_eq!(
+                got.err(),
+                refused.then_some(crate::modules::license::CONTENT_REMOVED)
+            );
+        }
     }
 
     // ---- An uppercase policy uuid ----

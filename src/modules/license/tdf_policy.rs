@@ -62,6 +62,9 @@ pub struct CheckedPolicy {
     pub keys: PolicyKeys,
     pub policy_uuid: String,
     pub fqns: Vec<String>,
+    /// Every key access's verified policy binding, which names this package
+    /// among any others with the same policy uuid (takedowns).
+    pub policy_bindings: Vec<[u8; 32]>,
     /// Key-envelope profile: the playback session must have been started
     /// for this policy uuid (the envelope's authenticated `contentKeyId`).
     pub session_bound: bool,
@@ -188,6 +191,7 @@ pub fn check_manifest_with_payload(
         keys,
         policy_uuid,
         fqns,
+        policy_bindings: kaos.iter().map(policy_binding).collect::<Result<_, _>>()?,
         session_bound: false,
         evidence: None,
     })
@@ -334,6 +338,15 @@ pub(super) fn verify_policy_binding(
     key: &[u8],
     policy_b64: &str,
 ) -> Result<(), LicenseError> {
+    let expected = policy_binding(kao)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| FORBIDDEN_MANIFEST)?;
+    mac.update(policy_b64.as_bytes());
+    mac.verify_slice(&expected)
+        .map_err(|_| LicenseError::Forbidden("policy binding mismatch"))
+}
+
+/// The key access's binding as written, not yet verified.
+pub(super) fn policy_binding(kao: &Value) -> Result<[u8; 32], LicenseError> {
     let binding = match kao.get("policyBinding") {
         Some(Value::String(s)) => s.as_str(),
         Some(Value::Object(o)) => o
@@ -342,12 +355,10 @@ pub(super) fn verify_policy_binding(
             .ok_or(FORBIDDEN_MANIFEST)?,
         _ => return Err(FORBIDDEN_MANIFEST),
     };
-    let expected = STANDARD
+    STANDARD
         .decode(binding.trim())
-        .map_err(|_| FORBIDDEN_MANIFEST)?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| FORBIDDEN_MANIFEST)?;
-    mac.update(policy_b64.as_bytes());
-    mac.verify_slice(&expected)
+        .map_err(|_| FORBIDDEN_MANIFEST)?
+        .try_into()
         .map_err(|_| LicenseError::Forbidden("policy binding mismatch"))
 }
 
