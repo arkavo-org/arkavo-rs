@@ -151,7 +151,10 @@ from `received` straight to `actioned` or `dismissed`. `actioned` and
   `reviewing`, the platform lets moderators open what they protect (see
   [Review access](#review-access)). Accepted are Patreon `campaign` and
   `campaign-tier` values, and the `creator` and `purchase` values of the
-  reported creator; anything else is a 400. Sending `reviewing` again with
+  reported creator; anything else is a 400, so a report that names no creator
+  takes no `creator` or `purchase` value. arks can't tell whose a campaign is:
+  that a campaign value is the reported content's is the moderator's word,
+  kept with the report. Sending `reviewing` again with
   `reviewAttributes` replaces the list.
 - `actioned` needs at least one action. `takedown` needs a reported recording
   and usually a `verifiedTarget` (see [Takedowns](#takedowns)),

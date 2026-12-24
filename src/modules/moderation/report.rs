@@ -202,6 +202,10 @@ pub struct ReportRecord {
     pub payload_hash: Option<String>,
     pub blocked_on_device: bool,
     pub app_version: Option<String>,
+    /// The note of a report stored before 0.33.0. Never set since: a report's
+    /// note is sealed in its document. Read so that a write keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// When the viewer built the report, as the viewer sent it.
     pub client_timestamp: String,
     /// Unix seconds; the authoritative receive time.
@@ -263,6 +267,7 @@ impl ReportRecord {
             payload_hash: report.payload_hash,
             blocked_on_device: report.blocked_on_device,
             app_version: report.app_version,
+            note: None,
             client_timestamp: report.client_timestamp.to_rfc3339(),
             received_at,
             reporter_subject,
@@ -344,7 +349,8 @@ pub const MAX_REVIEW_ATTRIBUTES: usize = 16;
 
 /// `raw` lowercased, when it is a value moderators may be let into for a
 /// report about `creator`: a campaign, campaign tier, creator or purchase
-/// value, the last two of that creator only.
+/// value, the last two of that creator only, so of nobody when the report
+/// names no creator.
 fn review_attribute(raw: &str, creator: Option<&str>) -> Option<String> {
     let fqn = raw.to_ascii_lowercase();
     let digits = |s: &str| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
@@ -354,7 +360,7 @@ fn review_attribute(raw: &str, creator: Option<&str>) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
     let account = |s: &str| {
-        super::takedown::strict_uuid(s).is_some() && creator.is_none_or(|c| same_account(c, s))
+        super::takedown::strict_uuid(s).is_some() && creator.is_some_and(|c| same_account(c, s))
     };
     let (definition, value) = fqn.split_once("/value/")?;
     let ok = match definition {
@@ -655,6 +661,36 @@ mod tests {
 
     fn update(v: serde_json::Value) -> StatusUpdate {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// A report stored before 0.33.0, with a plain note and no document, keeps
+    /// the note through a response and the write after it, and moderators
+    /// still read it.
+    #[test]
+    fn a_stored_plain_note_is_kept() {
+        let mut stored = serde_json::to_value(record()).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert!(!fields.contains_key("note"), "new reports store none");
+        fields.remove("signed");
+        fields.insert("note".into(), json!("an old note"));
+        let old: ReportRecord = serde_json::from_value(stored).unwrap();
+        assert_eq!(old.moderator_view()["note"], "an old note");
+        let next = update(json!({"status": "reviewing"}))
+            .apply(&old, "mod", 2_000)
+            .unwrap();
+        assert_eq!(serde_json::to_value(&next).unwrap()["note"], "an old note");
+    }
+
+    #[test]
+    fn review_attributes_of_an_account_need_it_as_the_creator() {
+        let account = "550e8400-e29b-41d4-a716-446655440000";
+        for definition in ["creator", "purchase"] {
+            let fqn = format!("https://arkavo.net/attr/{definition}/value/{account}");
+            let prefixed = format!("arkavo:{account}");
+            assert_eq!(review_attribute(&fqn, Some(&prefixed)), Some(fqn.clone()));
+            assert_eq!(review_attribute(&fqn, Some("arkavo:someone-else")), None);
+            assert_eq!(review_attribute(&fqn, None), None, "no creator named");
+        }
     }
 
     #[test]
