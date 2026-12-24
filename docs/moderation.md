@@ -138,7 +138,7 @@ people and may change:
 
 | `code` | Meaning |
 |---|---|
-| `not_moderator` | The person has no `moderator` role |
+| `not_moderator` | The caller isn't a moderator: a person without the role, or on the takedown routes a service client that isn't a listed reader |
 | `own_report` | The moderator filed this report, whoever it is about |
 | `own_account` | The report, or the suspension to lift, is about the moderator's own account |
 
@@ -610,7 +610,7 @@ applies it to the whole uuid. This prints each scope in use:
 ```sh
 aws dynamodb scan --region us-east-1 --table-name prod-moderation-takedowns \
     --projection-expression '#s' --expression-attribute-names '{"#s":"scope"}' \
-    --query 'Items[].scope.S || `none`' --output text | tr '\t' '\n' | sort | uniq -c
+    --query 'Items[].[scope.S || `"none"`]' --output text | sort | uniq -c
 ```
 
 There is no TTL.
