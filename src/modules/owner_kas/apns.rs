@@ -22,12 +22,31 @@ pub enum PushOutcome {
     Failed,
 }
 
+/// What an alert is about, so the app can open the right screen on a tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Someone waits for the owner's answer (owner KAS).
+    AccessRequest,
+    /// A report waits for a moderator.
+    Report,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::AccessRequest => "access-request",
+            Kind::Report => "report",
+        }
+    }
+}
+
 #[async_trait]
 pub trait Pusher: Send + Sync {
     /// `text` passes through Apple, so it must name no one and nothing.
     /// `expires_at`: unix seconds after which APNs should drop the alert.
     async fn alert(
         &self,
+        kind: Kind,
         text: &str,
         device_token: &str,
         environment: &str,
@@ -87,8 +106,10 @@ impl ApnsPusher {
         Some(t)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
+        kind: Kind,
         text: &str,
         device_token: &str,
         environment: &str,
@@ -110,7 +131,7 @@ impl ApnsPusher {
             .header("apns-collapse-id", collapse_id)
             .header("apns-priority", "10")
             .header("apns-expiration", expires_at.to_string())
-            .json(&payload(text))
+            .json(&payload(kind, text))
             .send()
             .await
             .map_err(|e| e.without_url().to_string())?;
@@ -128,8 +149,13 @@ impl ApnsPusher {
     }
 }
 
-pub fn payload(text: &str) -> serde_json::Value {
-    serde_json::json!({ "aps": { "alert": { "body": text } } })
+/// A report alert makes a sound: a moderator has 24 hours to answer.
+pub fn payload(kind: Kind, text: &str) -> serde_json::Value {
+    let mut aps = serde_json::json!({ "alert": { "body": text } });
+    if kind == Kind::Report {
+        aps["sound"] = "default".into();
+    }
+    serde_json::json!({ "aps": aps, "kind": kind.as_str() })
 }
 
 /// What an APNs answer means for the token. A wrong topic or provider token is
@@ -146,6 +172,7 @@ pub fn classify(status: u16, reason: &str) -> PushOutcome {
 impl Pusher for ApnsPusher {
     async fn alert(
         &self,
+        kind: Kind,
         text: &str,
         device_token: &str,
         environment: &str,
@@ -159,6 +186,7 @@ impl Pusher for ApnsPusher {
             };
             match self
                 .send(
+                    kind,
                     text,
                     device_token,
                     environment,
@@ -200,10 +228,23 @@ mod tests {
     #[test]
     fn the_payload_names_no_one() {
         assert_eq!(
-            payload(ALERT_TEXT),
-            serde_json::json!({ "aps": { "alert": {
-                "body": "Someone is asking to open a file you protected."
-            } } })
+            payload(Kind::AccessRequest, ALERT_TEXT),
+            serde_json::json!({
+                "aps": { "alert": {
+                    "body": "Someone is asking to open a file you protected."
+                } },
+                "kind": "access-request"
+            })
+        );
+        assert_eq!(
+            payload(Kind::Report, "A new report is waiting for review."),
+            serde_json::json!({
+                "aps": {
+                    "alert": { "body": "A new report is waiting for review." },
+                    "sound": "default"
+                },
+                "kind": "report"
+            })
         );
     }
 
@@ -284,6 +325,7 @@ mod probe {
         let exp = chrono::Utc::now().timestamp() + 60;
         let (status, reason) = pusher
             .send(
+                Kind::AccessRequest,
                 ALERT_TEXT,
                 &fake,
                 "production",

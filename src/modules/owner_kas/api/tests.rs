@@ -30,12 +30,14 @@ struct RecordingPusher {
 impl Pusher for RecordingPusher {
     async fn alert(
         &self,
+        kind: Kind,
         text: &str,
         token: &str,
         env: &str,
         collapse: &str,
         exp: i64,
     ) -> PushOutcome {
+        assert_eq!(kind, Kind::AccessRequest);
         assert_eq!(text, ALERT_TEXT);
         self.sent
             .lock()

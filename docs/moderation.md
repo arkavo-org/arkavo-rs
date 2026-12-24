@@ -170,7 +170,10 @@ push to the Arkavo app on moderators' phones:
 | Still `received` after 20 hours | A report has been waiting over 20 hours. Please respond within 24 hours. |
 
 The texts are fixed. They pass through Apple, so they name no reporter,
-creator, recording or reason.
+creator, recording or reason. The payload is
+`{"aps":{"alert":{"body":"<text>"},"sound":"default"},"kind":"report"}`; the
+app opens the queue on a tap. An owner-KAS alert has another `kind`
+([owner-kas.md](owner-kas.md)), and an app ignores a `kind` it doesn't know.
 
 - **Which phones:** identity holds them (authnz-rs `docs/moderator-push.md`,
   identity 0.59.0). For each alert, arks reads `GET {OIDC_ISSUER}/moderators/push`
