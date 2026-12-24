@@ -1065,6 +1065,9 @@ async fn run(
     )
     .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if license_authz.is_some() && rewrap_state.kas_rsa_private_key.is_none() {
+        info!("FairPlay profiles v1 and v2 are refused: no KAS RSA key is loaded");
+    }
     modules::license::config::check_rewrap_exposure(
         license_authz.is_some(),
         rewrap_state.kas_rsa_private_key.is_some(),

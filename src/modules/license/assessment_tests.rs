@@ -50,7 +50,7 @@ fn open(manifest: &str, payload: &str) -> Result<CheckedPolicy, LicenseError> {
     check_manifest_with_payload(
         &manifest,
         Some(&read(payload)),
-        &rsa,
+        Some(&rsa),
         Some(&keys),
         &[KAS_URL.into()],
     )

@@ -68,7 +68,7 @@ Settings, read at startup; a malformed one stops startup:
 A DEK that the platform KAS can unwrap is one any entitled viewer can obtain through generic OpenTDF rewrap, and with it the raw track keys, outside FairPlay. The profile therefore uses a dedicated KSM wrapping key that the platform KAS never holds:
 
 - `MEDIA_ENVELOPE_KMS_KEY_ID` names the current key: an AWS KMS `ML_KEM_1024` `ENCAPSULATE_DECAPSULATE` key (key id, ARN, alias or alias ARN; an ARN sets the region), tagged `service=ksm`, whose policy lets only the arks AWS user `Decapsulate`, `GetPublicKey` and `DescribeKey`. The platform KAS's ML-KEM key is a different key: at startup arks fetches the platform's `mlkem:1024` public key from `OPENTDF_PLATFORM_URL` and refuses to start if it is the same key (if the platform can't be reached, it logs a warning and starts). arks reads its public key once at startup (`GetPublicKey`, which also checks the key's spec and usage) and fails to start if it can't.
-- `MEDIA_ENVELOPE_RSA_KEY_PATH` names a PKCS#8 RSA private key held only by arks. With `MEDIA_ENVELOPE_KMS_KEY_ID` set it is retired: it only opens `wrapped` packages made before the cutover. Without it, it is the current key, as before the cutover.
+- `MEDIA_ENVELOPE_RSA_KEY_PATH` names a PKCS#8 RSA private key held only by arks. With `MEDIA_ENVELOPE_KMS_KEY_ID` set it is retired: it only opens `wrapped` packages made before the cutover, and may be unset to refuse them ([ML-KEM only](#ml-kem-only)). Without it, it is the current key, as before the cutover.
 - Unset, the profile is off: every envelope manifest is refused with the generic 403 `manifest refused`. Legacy v1/v2 manifests are unaffected.
 - Startup fails if an RSA envelope key, current or retired, is the same as `KAS_RSA_KEY_PATH`.
 - Never import this key into the platform keyring. The KAO `url` still has to be in `MEDIA_KAS_URLS`, but it only routes; the key is the boundary.
@@ -111,6 +111,16 @@ To rotate:
 4. To drop a retired key, first re-wrap every package that names it: unwrap the DEK with the old key, wrap it to the new public key (RSA-OAEP SHA-1), and replace the KAO `wrappedKey` and `kid` in `manifest.json`. The policy binding, segment tags and payload entry depend on the DEK, not the wrapping key, so nothing else changes. Then remove the key from `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS` and restart. A re-wrap tool is not yet provided; until one exists, keep retired keys loaded.
 
 No production deployment or Apple device playback is implied by parser and fake-issuer tests. Release acceptance additionally requires a producer-generated archive, strict OpenTDF SDK validation/decryption under an authorized test identity, denied consumer rewrap, and real video/audio CKCs on a supported Apple device.
+
+### ML-KEM only
+
+To stop opening anything wrapped to an RSA or EC key, unset the keys; there is no separate switch:
+
+1. In arks, unset `KAS_RSA_KEY_PATH`, `MEDIA_ENVELOPE_RSA_KEY_PATH` and `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`, and keep `MEDIA_ENVELOPE_KMS_KEY_ID`. Profiles v1 and v2 and packages under an RSA envelope key are then refused with the generic 403 `manifest refused`. arks logs at startup that v1 and v2 are refused.
+2. In the platform config, remove the `rsa:2048` and `ec:secp256r1` entries from both `services.kas.keyring` and `server.cryptoProvider.standard.keys`, and keep `mlkem:1024`. `GET /kas/v2/kas_public_key` then answers an error unless the request names `algorithm=mlkem:1024`, so health checks must name it.
+3. Restart both.
+
+`/ws` (NanoTDF) still uses the EC key in `KAS_KEY_PATH`, which stays required. To go back, restore the keys and restart. Nothing is re-wrapped, so old packages stay closed while the keys are gone.
 
 ## Producer interoperability test
 
