@@ -120,8 +120,8 @@ impl RtmpServer {
 
         loop {
             match listener.accept().await {
-                Ok((socket, addr)) => {
-                    nanotdf::debug!("Accepted RTMP connection from {}", addr);
+                Ok((socket, _)) => {
+                    nanotdf::debug!("Accepted RTMP connection");
 
                     // Clone shared state for this connection
                     let redis = redis_client.clone();
@@ -134,7 +134,7 @@ impl RtmpServer {
                         let session = RtmpSession::new(redis, kas_key, broadcaster, registry);
 
                         if let Err(e) = session.handle_connection(socket).await {
-                            nanotdf::error!("RTMP session error from {}: {}", addr, e);
+                            nanotdf::error!("RTMP session error: {}", e);
                         }
                     });
                 }
@@ -170,8 +170,8 @@ impl RtmpServer {
             tokio::select! {
                 result = listener.accept() => {
                     match result {
-                        Ok((socket, addr)) => {
-                            nanotdf::debug!("Accepted RTMP connection from {}", addr);
+                        Ok((socket, _)) => {
+                            nanotdf::debug!("Accepted RTMP connection");
 
                             let redis = redis_client.clone();
                             let kas_key = kas_private_key;
@@ -181,7 +181,7 @@ impl RtmpServer {
                             tokio::spawn(async move {
                                 let session = RtmpSession::new(redis, kas_key, broadcaster, registry);
                                 if let Err(e) = session.handle_connection(socket).await {
-                                    nanotdf::error!("RTMP session error from {}: {}", addr, e);
+                                    nanotdf::error!("RTMP session error: {}", e);
                                 }
                             });
                         }

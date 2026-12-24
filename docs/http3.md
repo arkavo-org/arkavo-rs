@@ -140,9 +140,8 @@ single-WAN host.
   **32 bidi + 16 uni streams per connection** (≈64 MiB worst-case buffered per
   connection) and at most **1024 concurrent QUIC connections** (a semaphore in
   the accept loop applies backpressure beyond that).
-- Client IP is preserved: the bridge injects `ConnectInfo(remote_address)` into
-  every request, so IP-dependent policy (e.g. media geo-restriction) behaves the
-  same over H3 as over TCP.
+- No handler sees the client's address, over H3 or TCP, and arks neither logs
+  nor stores one.
 
 ## Testing
 
