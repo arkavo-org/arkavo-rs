@@ -888,16 +888,12 @@ async fn run(
     let (kas_rsa_private_key, kas_rsa_public_key_pem) =
         if let Ok(rsa_key_path) = env::var("KAS_RSA_KEY_PATH") {
             info!("Loading RSA key from: {}", rsa_key_path);
-            match load_rsa_key(&rsa_key_path) {
-                Ok((private_key, public_key_pem)) => {
-                    info!("RSA key loaded successfully");
-                    (Some(private_key), Some(public_key_pem))
-                }
-                Err(e) => {
-                    error!("Failed to load RSA key: {}. RSA support disabled.", e);
-                    (None, None)
-                }
-            }
+            // Unset means "no RSA" on purpose, so a key that is named but does
+            // not load stops startup and --preflight.
+            let (private_key, public_key_pem) = load_rsa_key(&rsa_key_path)
+                .map_err(|e| format!("KAS_RSA_KEY_PATH {rsa_key_path}: {e}"))?;
+            info!("RSA key loaded successfully");
+            (Some(private_key), Some(public_key_pem))
         } else {
             info!("KAS_RSA_KEY_PATH not set. RSA support disabled (EC only).");
             (None, None)
@@ -1066,7 +1062,7 @@ async fn run(
     .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if license_authz.is_some() && rewrap_state.kas_rsa_private_key.is_none() {
-        info!("FairPlay profiles v1 and v2 are refused: no KAS RSA key is loaded");
+        info!("FairPlay profiles v1 and v2 are refused: KAS_RSA_KEY_PATH is not set");
     }
     modules::license::config::check_rewrap_exposure(
         license_authz.is_some(),

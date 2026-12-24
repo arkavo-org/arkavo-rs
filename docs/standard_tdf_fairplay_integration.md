@@ -365,7 +365,7 @@ The server enforces policies via `media_policy_contract.rs`:
 
 ### Production Requirements
 
-- RSA key must be configured (`KAS_RSA_KEY_PATH`)
+- `KAS_RSA_KEY_PATH` must be set to license the RSA-wrapped profiles v1 and v2. Unset, they are refused with 403 "manifest refused", and only ML-KEM key envelopes open ([ML-KEM only](fairplay-key-envelope.md#ml-kem-only)). Set but unreadable, arks does not start
 - A missing `tdfManifest` or `spcData`, bad base64, oversized `spcData`, a manifest that is not JSON, or a non-fairplay session returns 400 `invalid_request`
 - A parseable manifest that fails the checks returns 403 "manifest refused"; a platform deny or refusal returns 403 "platform refused"
 - An SPC the FairPlay SDK refuses as malformed returns 400 `invalid_request`; an SDK or credential fault returns 503
@@ -434,9 +434,9 @@ This integration uses **Standard TDF** because:
 
 ## Troubleshooting
 
-### "RSA key not configured"
+### "manifest refused" for every RSA-wrapped package
 
-Set `KAS_RSA_KEY_PATH` environment variable:
+Without `KAS_RSA_KEY_PATH`, arks refuses RSA-wrapped packages and logs at startup "FairPlay profiles v1 and v2 are refused". To license them, set:
 ```bash
 export KAS_RSA_KEY_PATH=/path/to/kas_rsa_private_pkcs8.pem
 ```

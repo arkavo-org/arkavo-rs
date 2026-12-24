@@ -116,7 +116,7 @@ No production deployment or Apple device playback is implied by parser and fake-
 
 To stop opening anything wrapped to an RSA or EC key, unset the keys; there is no separate switch:
 
-1. In arks, unset `KAS_RSA_KEY_PATH`, `MEDIA_ENVELOPE_RSA_KEY_PATH` and `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`, and keep `MEDIA_ENVELOPE_KMS_KEY_ID`. Profiles v1 and v2 and packages under an RSA envelope key are then refused with the generic 403 `manifest refused`. arks logs at startup that v1 and v2 are refused.
+1. In arks, unset `KAS_RSA_KEY_PATH`, `MEDIA_ENVELOPE_RSA_KEY_PATH` and `MEDIA_ENVELOPE_RSA_RETIRED_KEY_PATHS`, and keep `MEDIA_ENVELOPE_KMS_KEY_ID`. Profiles v1 and v2 and packages under an RSA envelope key are then refused with the generic 403 `manifest refused`. arks logs at startup that v1 and v2 are refused. Unset the variables rather than pointing them at a missing file: a named key that does not load stops startup.
 2. In the platform config, remove the `rsa:2048` and `ec:secp256r1` entries from both `services.kas.keyring` and `server.cryptoProvider.standard.keys`, and keep `mlkem:1024`. `GET /kas/v2/kas_public_key` then answers an error unless the request names `algorithm=mlkem:1024`, so health checks must name it.
 3. Restart both.
 
