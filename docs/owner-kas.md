@@ -105,7 +105,7 @@ Until identity 0.31.0 deploys, the read doesn't exist and every Rewrap is 503.
 On a new request for a route with a token: `apns-push-type: alert`,
 `apns-topic: com.arkavo.Arkavo`, `apns-collapse-id` the route ID,
 `apns-expiration` the deadline, payload
-`{"aps":{"alert":{"body":"Someone is asking to open a file you protected."}}}`.
+`{"aps":{"alert":{"body":"Someone is asking to open a file you protected."}},"kind":"access-request"}`.
 No person, file or route goes to Apple. At most one alert per route per 30 s.
 The alert is sent after the 202 and never fails it. `410` or `400
 BadDeviceToken` makes arks delete the route's push token at identity (since

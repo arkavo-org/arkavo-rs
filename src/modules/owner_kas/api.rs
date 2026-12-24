@@ -5,7 +5,7 @@
 //! are read after the credential verifies, never parsed beyond the Rewrap's
 //! top-level `signed_request_token`, and never logged.
 
-use super::apns::{ALERT_TEXT, PushOutcome, Pusher};
+use super::apns::{ALERT_TEXT, Kind, PushOutcome, Pusher};
 use super::identity::{LookupError, RouteDirectory};
 use super::store::{
     Enqueued, Limits, NewRequest, Push, QueueStore, RETENTION_AFTER_DEADLINE, RespondError,
@@ -277,6 +277,7 @@ async fn alert(
     }
     let outcome = pusher
         .alert(
+            Kind::AccessRequest,
             ALERT_TEXT,
             &push.apns_token,
             &push.environment,

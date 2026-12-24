@@ -8,7 +8,7 @@
 
 use super::report::{ReportRecord, Status};
 use super::store::{Cursor, ReportStore, StoreError};
-use crate::modules::owner_kas::apns::{PushOutcome, Pusher};
+use crate::modules::owner_kas::apns::{Kind, PushOutcome, Pusher};
 use crate::modules::owner_kas::identity::{RelayClient, RelayClientConfig, production_push};
 use crate::modules::owner_kas::store::Push;
 use async_trait::async_trait;
@@ -229,6 +229,7 @@ impl Alerts {
             match self
                 .pusher
                 .alert(
+                    Kind::Report,
                     alert.text(),
                     &p.apns_token,
                     &p.environment,
@@ -376,12 +377,14 @@ pub mod memory {
     impl Pusher for RecordingPusher {
         async fn alert(
             &self,
+            kind: Kind,
             text: &str,
             device_token: &str,
             environment: &str,
             collapse_id: &str,
             _expires_at: i64,
         ) -> PushOutcome {
+            assert_eq!(kind, Kind::Report);
             assert_eq!(environment, "production");
             self.sent
                 .lock()
