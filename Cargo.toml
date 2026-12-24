@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "vendor/fpssdk", "crates/fairplay-wrapper"]
+members = [".", "vendor/fpssdk", "crates/fairplay-wrapper", "crates/session-iroh"]
 resolver = "2"
 
 [package]
