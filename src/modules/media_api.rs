@@ -259,11 +259,6 @@ pub async fn authorize_license(
         .issuer
         .as_ref()
         .ok_or(LicenseError::Unavailable("FairPlay not available"))?;
-    let rsa = state
-        .rewrap_state
-        .kas_rsa_private_key
-        .as_ref()
-        .ok_or(LicenseError::Unavailable("KAS RSA key not configured"))?;
     let manifest_b64 = payload
         .tdf_manifest
         .as_deref()
@@ -306,14 +301,14 @@ pub async fn authorize_license(
     // (a static string, never key material) is logged here.
     // RSA unwrap, AES-GCM over up to 2 MiB and JSON scans: off the async
     // workers, so a key request does not stall unrelated traffic.
-    let rsa = rsa.clone();
+    let rsa = state.rewrap_state.kas_rsa_private_key.clone();
     let envelope_keys = license.envelope_keys.clone();
     let kas_urls = license.kas_urls.clone();
     let policy = tokio::task::spawn_blocking(move || {
         crate::modules::license::tdf_policy::check_manifest_with_payload(
             &manifest,
             encrypted_payload.as_deref(),
-            &rsa,
+            rsa.as_ref(),
             envelope_keys.as_deref(),
             &kas_urls,
         )
@@ -1896,6 +1891,45 @@ mod license_pipeline_tests {
             );
         }
         assert!(issuer.seen_key.lock().unwrap().is_none());
+    }
+
+    // ---- Without the RSA keys: ML-KEM envelopes only ----
+
+    /// With `KAS_RSA_KEY_PATH` and the RSA envelope keys unset, only packages
+    /// wrapped to the ML-KEM envelope key open.
+    #[tokio::test]
+    async fn without_rsa_keys_only_mlkem_envelopes_open() {
+        let server = platform("DECISION_PERMIT").await;
+        let (mut st, issuer, request, uuid) = assessed(&server, "valid-none");
+        let mut license = Arc::into_inner(st.license.take().unwrap()).unwrap();
+        license.assessment = None;
+        st.license = Some(Arc::new(license));
+        let with_rsa = Arc::into_inner(st.rewrap_state).unwrap();
+        st.rewrap_state = Arc::new(RewrapState {
+            kas_rsa_private_key: None,
+            ..with_rsa
+        });
+        for (form, old) in [
+            ("v1", payload(manifest())),
+            ("v2", payload_v2(UUID, Some("video"))),
+            ("RSA envelope", envelope_request("video")),
+        ] {
+            let err = authorize_license(&st, &person(), &old, SESSION_ASSET, "rid")
+                .await
+                .err();
+            assert_eq!(
+                err,
+                Some(LicenseError::Forbidden("manifest refused")),
+                "{form}"
+            );
+        }
+        assert!(issuer.seen_key.lock().unwrap().is_none());
+        // Refused before the platform was asked anything.
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let out = authorize_license(&st, &person(), &request, &uuid, "rid").await;
+        assert!(out.is_ok());
+        assert!(issuer.seen_key.lock().unwrap().is_some());
     }
 
     // ---- Takedowns at key release ----

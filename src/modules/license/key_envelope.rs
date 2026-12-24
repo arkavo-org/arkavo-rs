@@ -524,7 +524,7 @@ pub(crate) mod tests {
         check_manifest_with_payload(
             &serde_json::to_vec(manifest).unwrap(),
             payload,
-            &kas_key(),
+            Some(&kas_key()),
             Some(keys),
             &["https://platform.arkavo.net".into()],
         )
@@ -533,7 +533,7 @@ pub(crate) mod tests {
         check_manifest_with_payload(
             &serde_json::to_vec(manifest).unwrap(),
             payload,
-            &kas_key(),
+            Some(&kas_key()),
             Some(&envelope_keys()),
             &["https://platform.arkavo.net".into()],
         )
@@ -553,7 +553,7 @@ pub(crate) mod tests {
         let checked = check_manifest_with_payload(
             &manifest,
             Some(&encrypted),
-            &key,
+            Some(&key),
             Some(&EnvelopeKeys::new(key.clone(), vec![]).unwrap()),
             &["https://platform.arkavo.net".into()],
         )
@@ -723,7 +723,7 @@ pub(crate) mod tests {
         let err = check_manifest_with_payload(
             &serde_json::to_vec(&manifest).unwrap(),
             Some(&payload),
-            &kas_key(),
+            Some(&kas_key()),
             None,
             &["https://platform.arkavo.net".into()],
         )

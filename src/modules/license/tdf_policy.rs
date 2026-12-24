@@ -90,7 +90,7 @@ pub fn check_manifest(
     rsa: &RsaPrivateKey,
     kas_urls: &[String],
 ) -> Result<CheckedPolicy, LicenseError> {
-    check_manifest_with_payload(manifest_json, None, rsa, None, kas_urls)
+    check_manifest_with_payload(manifest_json, None, Some(rsa), None, kas_urls)
 }
 
 /// The encrypted payload is transported separately from the unchanged manifest.
@@ -99,10 +99,13 @@ pub fn check_manifest(
 /// Key-envelope manifests unwrap only with `envelope_keys`, the KSM-only
 /// wrapping keys the platform KAS does not hold; without them they are
 /// refused, so a viewer's raw platform rewrap can never yield the track keys.
+///
+/// `rsa` is the KAS RSA key, which opens only the older profiles v1 and v2.
+/// Without it they are refused, and key envelopes are unaffected.
 pub fn check_manifest_with_payload(
     manifest_json: &[u8],
     payload: Option<&[u8]>,
-    rsa: &RsaPrivateKey,
+    rsa: Option<&RsaPrivateKey>,
     envelope_keys: Option<&super::key_envelope::EnvelopeKeys>,
     kas_urls: &[String],
 ) -> Result<CheckedPolicy, LicenseError> {
@@ -154,6 +157,9 @@ pub fn check_manifest_with_payload(
     if payload.is_some() {
         return Err(FORBIDDEN_MANIFEST);
     }
+    let rsa = rsa.ok_or(LicenseError::Forbidden(
+        "RSA-wrapped profile, and no KAS RSA key is loaded",
+    ))?;
     let components = policy.get(COMPONENTS_KEY);
     // The IV is not secret. A broken v1 package is a 400, so the viewer does
     // not tell the person they lack access; a v2 manifest is one of the
