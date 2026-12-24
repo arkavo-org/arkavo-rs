@@ -418,8 +418,9 @@ async fn a_late_poll_is_gone_not_unauthorized() {
     assert_eq!(res.json()["status"], "expired");
     // Past the skew, the same route and submitter still read the 410 within
     // the grace...
-    let mut late = Mint::new(ROUTE, now() - LIFETIME - 300);
-    late.exp = now() - 300;
+    let t = now();
+    let mut late = Mint::new(ROUTE, t - LIFETIME - 300);
+    late.exp = t - 300;
     let res = call(&h.app, Method::GET, &uri, Some(&late.token()), vec![]).await;
     assert_eq!(res.status, StatusCode::GONE);
     // The owner's late answer is refused as expired.
@@ -442,8 +443,9 @@ async fn a_token_past_its_exp_queues_nothing() {
         apns_token: APNS_TOKEN.into(),
         environment: "production".into(),
     }));
-    let mut m = Mint::new(ROUTE, now() - LIFETIME - 30);
-    m.exp = now() - 30;
+    let t = now();
+    let mut m = Mint::new(ROUTE, t - LIFETIME - 30);
+    m.exp = t - 30;
     let res = submit(&h, &m, "a").await;
     assert_eq!(res.status, StatusCode::UNAUTHORIZED);
     let list = call(
@@ -458,8 +460,9 @@ async fn a_token_past_its_exp_queues_nothing() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(h.pusher.sent.lock().unwrap().is_empty());
     // Way past the skew: refused as before.
-    let mut late = Mint::new(ROUTE, now() - LIFETIME - 300);
-    late.exp = now() - 300;
+    let t = now();
+    let mut late = Mint::new(ROUTE, t - LIFETIME - 300);
+    late.exp = t - 300;
     assert_eq!(
         submit(&h, &late, "b").await.status,
         StatusCode::UNAUTHORIZED
