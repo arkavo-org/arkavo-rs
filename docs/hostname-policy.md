@@ -56,6 +56,9 @@ certificate carries a single SAN, so any client still dialing them fails at DNS
   terminates TLS itself (`production/start.sh`). There is no intermediary that
   could swallow `Connection` / `Upgrade` / `Sec-WebSocket-*`. If one is ever
   introduced, it must forward those headers verbatim.
+- **A connection ends with its session token.** When the `X-Auth-Token` it was
+  opened with expires (about an hour), arks closes it with code 1008, reason
+  `session expired`. The client renews its token and connects again.
 - **HTTP/2 cannot carry the upgrade.** arks offers ALPN `h2, http/1.1`; a client
   that negotiates `h2` and sends `Upgrade: websocket` gets `400 Connection header
   did not include 'upgrade'`. **This is correct — do not "fix" it** by enabling

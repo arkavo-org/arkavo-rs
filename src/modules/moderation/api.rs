@@ -1438,6 +1438,7 @@ mod tests {
             verifier: SessionVerifier {
                 issuer: ISS.into(),
                 audience: "arkavo".into(),
+                platform_audience: PLATFORM_AUD.into(),
                 keys: CoseKeyCache::with_static_keys(vec![(KID.to_vec(), vk)]),
             },
             limiter: limiter.clone(),
@@ -1489,6 +1490,7 @@ mod tests {
                 verifier: SessionVerifier {
                     issuer: ISS.into(),
                     audience: "arkavo".into(),
+                    platform_audience: PLATFORM_AUD.into(),
                     keys: CoseKeyCache::with_static_keys(vec![(KID.to_vec(), vk)]),
                 },
                 passkeys: PasskeyVerifier::new(ISS, Box::new(self.passkey_status.clone())).unwrap(),
@@ -1803,43 +1805,47 @@ mod tests {
         if sub == MODERATOR {
             return token_with(sub, &["user", "moderator"], &[]);
         }
-        let (sk, _) = keypair();
         let now = chrono::Utc::now().timestamp();
-        mint(
-            &sk,
-            KID,
-            ISS,
-            sub,
-            "arkavo",
-            now,
-            now + 3_600,
-            sub.as_bytes(),
-        )
+        session(sub, both_audiences(), now, vec![])
     }
 
-    /// A passkey session token with `arkavo_roles` and any extra claims.
-    fn token_with(sub: &str, roles: &[&str], extra: &[(&str, Cbor)]) -> String {
+    /// The `aud` of a session token.
+    fn both_audiences() -> Cbor {
+        Cbor::Array(vec![
+            Cbor::Text("arkavo".into()),
+            Cbor::Text(PLATFORM_AUD.into()),
+        ])
+    }
+
+    /// An hour-long token issued at `iat`.
+    fn session(sub: &str, aud: Cbor, iat: i64, extra: Vec<(Cbor, Cbor)>) -> String {
         let (sk, _) = keypair();
-        let now = chrono::Utc::now().timestamp();
         let mut claims = vec![
             (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
             (Cbor::Integer(2.into()), Cbor::Text(sub.into())),
-            (Cbor::Integer(3.into()), Cbor::Text("arkavo".into())),
-            (Cbor::Integer(4.into()), Cbor::Integer((now + 3_600).into())),
-            (Cbor::Integer(6.into()), Cbor::Integer(now.into())),
+            (Cbor::Integer(3.into()), aud),
+            (Cbor::Integer(4.into()), Cbor::Integer((iat + 3_600).into())),
+            (Cbor::Integer(6.into()), Cbor::Integer(iat.into())),
             (
                 Cbor::Integer(7.into()),
                 Cbor::Bytes(sub.as_bytes().to_vec()),
             ),
-            (
-                Cbor::Text("arkavo_roles".into()),
-                Cbor::Array(roles.iter().map(|r| Cbor::Text(r.to_string())).collect()),
-            ),
         ];
+        claims.extend(extra);
+        mint_map(&sk, KID, claims)
+    }
+
+    /// A passkey session token with `arkavo_roles` and any extra claims.
+    fn token_with(sub: &str, roles: &[&str], extra: &[(&str, Cbor)]) -> String {
+        let mut claims = vec![(
+            Cbor::Text("arkavo_roles".into()),
+            Cbor::Array(roles.iter().map(|r| Cbor::Text(r.to_string())).collect()),
+        )];
         for (k, v) in extra {
             claims.push((Cbor::Text(k.to_string()), v.clone()));
         }
-        mint_map(&sk, KID, claims)
+        let now = chrono::Utc::now().timestamp();
+        session(sub, both_audiences(), now, claims)
     }
 
     /// The record of VIEWER's standard report. `call` seals and signs a record
@@ -1956,69 +1962,53 @@ mod tests {
                 .0,
             StatusCode::UNAUTHORIZED
         );
-        let (sk, _) = keypair();
         let now = chrono::Utc::now().timestamp();
-        let expired = mint(
-            &sk,
-            KID,
-            ISS,
-            VIEWER,
-            "arkavo",
-            now - 7_200,
-            now - 3_600,
-            b"x",
-        );
-        assert_eq!(
-            call(&h.app, "POST", uri, Some(&expired), p.clone()).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let wrong_aud = mint(&sk, KID, ISS, VIEWER, "other", now, now + 60, b"y");
-        assert_eq!(
-            call(&h.app, "POST", uri, Some(&wrong_aud), p.clone())
-                .await
-                .0,
-            StatusCode::UNAUTHORIZED
-        );
-        let service = token("client:catalog-node");
-        assert_eq!(
-            call(&h.app, "POST", uri, Some(&service), p.clone()).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let access = mint_map(
-            &sk,
-            KID,
-            vec![
-                (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
-                (Cbor::Integer(2.into()), Cbor::Text(VIEWER.into())),
-                (Cbor::Integer(3.into()), Cbor::Text("arkavo".into())),
-                (Cbor::Integer(4.into()), Cbor::Integer((now + 60).into())),
-                (Cbor::Integer(6.into()), Cbor::Integer(now.into())),
-                (Cbor::Integer(7.into()), Cbor::Bytes(vec![9; 16])),
-                (Cbor::Text("scope".into()), Cbor::Text("openid".into())),
-            ],
-        );
-        assert_eq!(
-            call(&h.app, "POST", uri, Some(&access), p.clone()).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        // An agent's token, marked by `arkavo_npe` with no `agent` role.
-        let agent = mint_map(
-            &sk,
-            KID,
-            vec![
-                (Cbor::Integer(1.into()), Cbor::Text(ISS.into())),
-                (Cbor::Integer(2.into()), Cbor::Text(VIEWER.into())),
-                (Cbor::Integer(3.into()), Cbor::Text("arkavo".into())),
-                (Cbor::Integer(4.into()), Cbor::Integer((now + 60).into())),
-                (Cbor::Integer(6.into()), Cbor::Integer(now.into())),
-                (Cbor::Integer(7.into()), Cbor::Bytes(vec![8; 16])),
-                (Cbor::Text("arkavo_npe".into()), Cbor::Bool(true)),
-            ],
-        );
-        assert_eq!(
-            call(&h.app, "POST", uri, Some(&agent), p).await.0,
-            StatusCode::UNAUTHORIZED
-        );
+        let text = |t: &str| Cbor::Text(t.into());
+        for (why, refused) in [
+            (
+                "expired",
+                session(VIEWER, both_audiences(), now - 7_200, vec![]),
+            ),
+            (
+                "another audience",
+                session(VIEWER, text("other"), now, vec![]),
+            ),
+            // Identity's registration token, which lives for decades.
+            (
+                "no platform audience",
+                session(VIEWER, text("arkavo"), now, vec![]),
+            ),
+            (
+                "platform audience alone",
+                session(VIEWER, text(PLATFORM_AUD), now, vec![]),
+            ),
+            ("a service", token("client:catalog-node")),
+            (
+                "an OIDC access token",
+                session(
+                    VIEWER,
+                    both_audiences(),
+                    now,
+                    vec![(text("scope"), text("openid"))],
+                ),
+            ),
+            // An agent's token, marked by `arkavo_npe` with no `agent` role.
+            (
+                "an agent",
+                session(
+                    VIEWER,
+                    both_audiences(),
+                    now,
+                    vec![(text("arkavo_npe"), Cbor::Bool(true))],
+                ),
+            ),
+        ] {
+            assert_eq!(
+                call(&h.app, "POST", uri, Some(&refused), p.clone()).await.0,
+                StatusCode::UNAUTHORIZED,
+                "{why}"
+            );
+        }
         assert!(h.store.records.lock().unwrap().is_empty());
     }
 

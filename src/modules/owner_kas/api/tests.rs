@@ -581,6 +581,7 @@ async fn an_owner_kas_token_is_refused_elsewhere() {
     let moderation = crate::modules::moderation::auth::SessionVerifier {
         issuer: ISS.into(),
         audience: "arkavo".into(),
+        platform_audience: PLATFORM.into(),
         keys: keys(),
     };
     let mut headers = HeaderMap::new();

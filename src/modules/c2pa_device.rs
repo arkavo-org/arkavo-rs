@@ -214,6 +214,7 @@ pub mod tests {
 
     fn person() -> Person {
         Person {
+            exp: i64::MAX,
             sub: format!("arkavo:{ACCOUNT}"),
             entitlements: vec![],
             iss: ISS.into(),

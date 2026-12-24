@@ -25,6 +25,10 @@ pub struct SessionVerifier {
     pub issuer: String,
     /// Required in the token's `aud`; the passkey auth CWT carries `arkavo`.
     pub audience: String,
+    /// This server, also required in the token's `aud`. Identity's
+    /// registration token names only `arkavo` and lives for decades, so it is
+    /// refused here as on every other person route.
+    pub platform_audience: String,
     pub keys: CoseKeyCache,
 }
 
@@ -33,7 +37,7 @@ impl SessionVerifier {
     /// and OIDC access tokens are refused: a report comes from a person who
     /// signed in to the app.
     pub async fn person(&self, headers: &HeaderMap) -> Result<String, AuthError> {
-        let claims = self.verified(headers, Some(&self.audience)).await?;
+        let claims = self.session(headers).await?;
         person_subject(&claims).ok_or(AuthError::Unauthenticated)
     }
 
@@ -42,7 +46,7 @@ impl SessionVerifier {
     /// identity grants the role (authnz-rs#182); arks keeps no list of its
     /// own. Any other person is `Forbidden`.
     pub async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
-        let claims = self.verified(headers, Some(&self.audience)).await?;
+        let claims = self.session(headers).await?;
         let sub = person_subject(&claims).ok_or(AuthError::Unauthenticated)?;
         if is_moderator(&claims) {
             Ok(sub)
@@ -68,6 +72,17 @@ impl SessionVerifier {
             Ok(id.to_string())
         } else {
             Err(AuthError::Forbidden)
+        }
+    }
+
+    /// A verified token whose `aud` names both [`Self::audience`] and
+    /// [`Self::platform_audience`], as a session token's does.
+    async fn session(&self, headers: &HeaderMap) -> Result<DecodedClaims, AuthError> {
+        let claims = self.verified(headers, Some(&self.audience)).await?;
+        if claims.aud.contains(&self.platform_audience) {
+            Ok(claims)
+        } else {
+            Err(AuthError::Unauthenticated)
         }
     }
 

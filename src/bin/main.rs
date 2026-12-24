@@ -55,6 +55,7 @@ use tokio::fs;
 use tokio::sync::{Mutex, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tower::ServiceExt;
 
 #[allow(dead_code)]
@@ -287,29 +288,112 @@ const WS_SESSION_TOKEN_HEADER: &str = "x-auth-token";
 /// (`arkavo` and the platform), a person subject, no agent marker. A registration
 /// token (no platform audience), a device or purpose token (another audience or a
 /// content type) and a missing header are refused. No passkey session is
-/// required. Returns the refusal, or `None` when the handshake may proceed.
-async fn refuse_bad_session_token(
+/// required. Returns the token's `exp`, when the connection must end, or the
+/// refusal.
+async fn session_token_expiry(
     headers: &HeaderMap,
     verifier: &modules::license::person_token::PersonTokenVerifier,
-) -> Option<axum::response::Response> {
+) -> Result<i64, Box<axum::response::Response>> {
     let Some(token) = headers.get(WS_SESSION_TOKEN_HEADER) else {
         warn!("/ws handshake refused: no session token");
-        return Some((StatusCode::UNAUTHORIZED, "session token required").into_response());
+        return Err((StatusCode::UNAUTHORIZED, "session token required")
+            .into_response()
+            .into());
     };
     let token = match token.to_str().map(str::trim) {
         Ok(t) if !t.is_empty() => t,
-        _ => return Some((StatusCode::UNAUTHORIZED, "invalid session token").into_response()),
+        _ => {
+            return Err((StatusCode::UNAUTHORIZED, "invalid session token")
+                .into_response()
+                .into());
+        }
     };
     match verifier
         .verify_token(token, chrono::Utc::now().timestamp())
         .await
     {
-        Ok(_) => None,
+        Ok(person) => Ok(person.exp),
         Err(e) => {
             warn!("/ws session token refused: {}", e.reason());
-            Some((e.status(), e.reason()).into_response())
+            Err((e.status(), e.reason()).into_response().into())
         }
     }
+}
+
+/// What a `/ws` connection's receive loop gets next.
+enum Incoming {
+    Message(Result<AxumMessage, axum::Error>),
+    Closed,
+    /// The session token the connection was opened with has expired.
+    Expired,
+}
+
+async fn next_incoming(
+    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    deadline: tokio::time::Instant,
+) -> Incoming {
+    // Checked first: `timeout_at` returns a ready message even past the deadline,
+    // so a client that never pauses would keep an expired connection open.
+    if tokio::time::Instant::now() >= deadline {
+        return Incoming::Expired;
+    }
+    match tokio::time::timeout_at(deadline, receiver.next()).await {
+        Ok(Some(message)) => Incoming::Message(message),
+        Ok(None) => Incoming::Closed,
+        Err(_) => Incoming::Expired,
+    }
+}
+
+/// The instant a token's `exp` (Unix seconds) falls on.
+fn deadline_at(exp: i64) -> tokio::time::Instant {
+    let left = exp.saturating_sub(chrono::Utc::now().timestamp()).max(0);
+    tokio::time::Instant::now() + Duration::from_secs(left.unsigned_abs())
+}
+
+/// Sends queued messages to the client, ending after a close.
+async fn forward_outgoing(
+    mut sender: futures_util::stream::SplitSink<WebSocket, AxumMessage>,
+    mut outgoing: mpsc::UnboundedReceiver<Message>,
+) {
+    while let Some(msg) = outgoing.recv().await {
+        let (axum_msg, last) = match msg {
+            Message::Binary(data) => (AxumMessage::Binary(data), false),
+            Message::Text(text) => (AxumMessage::Text(text), false),
+            Message::Close(frame) => {
+                let frame = frame.map(|f| axum::extract::ws::CloseFrame {
+                    code: f.code.into(),
+                    reason: f.reason,
+                });
+                (AxumMessage::Close(frame), true)
+            }
+            _ => continue,
+        };
+        if sender.send(axum_msg).await.is_err() {
+            eprintln!("Failed to send outgoing message through WebSocket");
+            break;
+        }
+        if last {
+            break;
+        }
+    }
+}
+
+/// Ends the sending side: an expired connection is told why, with close code
+/// 1008 (policy violation), and given a second to take it.
+async fn finish_outgoing(
+    expired: bool,
+    outgoing_tx: &mpsc::UnboundedSender<Message>,
+    mut outgoing_task: tokio::task::JoinHandle<()>,
+) {
+    if expired {
+        info!("/ws connection closed: session token expired");
+        let _ = outgoing_tx.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "session expired".into(),
+        })));
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut outgoing_task).await;
+    }
+    outgoing_task.abort();
 }
 
 async fn ws_handler(
@@ -317,9 +401,10 @@ async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    if let Some(refusal) = refuse_bad_session_token(&headers, &state.session_tokens).await {
-        return refusal;
-    }
+    let deadline = match session_token_expiry(&headers, &state.session_tokens).await {
+        Ok(exp) => deadline_at(exp),
+        Err(refusal) => return *refusal,
+    };
     // Check for NTDF token in Authorization header
     if let Some(auth_header) = headers.get(AUTHORIZATION)
         && let Ok(auth_str) = auth_header.to_str()
@@ -360,7 +445,7 @@ async fn ws_handler(
                         info!("NTDF token validated");
                         return ws
                             .on_upgrade(move |socket| {
-                                handle_websocket_axum_with_ntdf(socket, state, claims)
+                                handle_websocket_axum_with_ntdf(socket, state, claims, deadline)
                             })
                             .into_response();
                     }
@@ -382,17 +467,22 @@ async fn ws_handler(
     }
 
     // Session token verified above; no NTDF token.
-    ws.on_upgrade(move |socket| handle_websocket_axum(socket, state))
+    ws.on_upgrade(move |socket| handle_websocket_axum(socket, state, deadline))
         .into_response()
 }
 
-/// Handle WebSocket connection using Axum's WebSocket type
-async fn handle_websocket_axum(ws: WebSocket, state: Arc<WebSocketState>) {
+/// Handle WebSocket connection using Axum's WebSocket type, until `deadline`
+/// (its session token's expiry)
+async fn handle_websocket_axum(
+    ws: WebSocket,
+    state: Arc<WebSocketState>,
+    deadline: tokio::time::Instant,
+) {
     // Split the WebSocket into sender and receiver
-    let (mut ws_sender, mut ws_receiver) = ws.split();
+    let (ws_sender, mut ws_receiver) = ws.split();
 
     // Create channel for outgoing messages
-    let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
+    let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
 
     // Create ConnectionState with the outgoing channel
     let connection_state = Arc::new(ConnectionState::new(outgoing_tx));
@@ -407,31 +497,21 @@ async fn handle_websocket_axum(ws: WebSocket, state: Arc<WebSocketState>) {
     let mut public_id_nats_task: Option<tokio::task::JoinHandle<()>> = None;
 
     // Spawn task to forward outgoing messages
-    let outgoing_task = tokio::spawn(async move {
-        while let Some(msg) = outgoing_rx.recv().await {
-            // Convert tokio_tungstenite Message to Axum WebSocket message
-            let axum_msg = match msg {
-                Message::Binary(data) => AxumMessage::Binary(data),
-                Message::Text(text) => AxumMessage::Text(text),
-                Message::Close(_) => AxumMessage::Close(None),
-                _ => continue,
-            };
-
-            if ws_sender.send(axum_msg).await.is_err() {
-                eprintln!("Failed to send outgoing message through WebSocket");
-                break;
-            }
-        }
-    });
+    let outgoing_task = tokio::spawn(forward_outgoing(ws_sender, outgoing_rx));
 
     // Handle incoming WebSocket messages
-    while let Some(result) = ws_receiver.next().await {
+    let expired = loop {
+        let result = match next_incoming(&mut ws_receiver, deadline).await {
+            Incoming::Message(result) => result,
+            Incoming::Closed => break false,
+            Incoming::Expired => break true,
+        };
         match result {
             Ok(msg) => {
                 match msg {
                     AxumMessage::Close(_) => {
                         println!("Received a close message.");
-                        break;
+                        break false;
                     }
                     AxumMessage::Text(token) => {
                         // Handle JWT token (never log the token itself)
@@ -482,30 +562,32 @@ async fn handle_websocket_axum(ws: WebSocket, state: Arc<WebSocketState>) {
             }
             Err(e) => {
                 eprintln!("Error reading message: {}", e);
-                break;
+                break false;
             }
         }
-    }
+    };
 
     // Cancel the NATS subscription when the WebSocket connection closes
     nats_task.abort();
     if let Some(task) = public_id_nats_task {
         task.abort();
     }
-    outgoing_task.abort();
+    finish_outgoing(expired, &connection_state.outgoing_tx, outgoing_task).await;
 }
 
-/// Handle WebSocket connection with pre-validated NTDF claims
+/// Handle WebSocket connection with pre-validated NTDF claims, until `deadline`
+/// (its session token's expiry)
 async fn handle_websocket_axum_with_ntdf(
     ws: WebSocket,
     state: Arc<WebSocketState>,
     ntdf_claims: ntdf_token::NtdfTokenPayload,
+    deadline: tokio::time::Instant,
 ) {
     // Split the WebSocket into sender and receiver
-    let (mut ws_sender, mut ws_receiver) = ws.split();
+    let (ws_sender, mut ws_receiver) = ws.split();
 
     // Create channel for outgoing messages
-    let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
+    let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
 
     // Create ConnectionState with NTDF claims
     let connection_state = Arc::new(ConnectionState::new_with_ntdf_claims(
@@ -530,31 +612,21 @@ async fn handle_websocket_axum_with_ntdf(
     )));
 
     // Spawn task to forward outgoing messages
-    let outgoing_task = tokio::spawn(async move {
-        while let Some(msg) = outgoing_rx.recv().await {
-            // Convert tokio_tungstenite Message to Axum WebSocket message
-            let axum_msg = match msg {
-                Message::Binary(data) => AxumMessage::Binary(data),
-                Message::Text(text) => AxumMessage::Text(text),
-                Message::Close(_) => AxumMessage::Close(None),
-                _ => continue,
-            };
-
-            if ws_sender.send(axum_msg).await.is_err() {
-                eprintln!("Failed to send outgoing message through WebSocket");
-                break;
-            }
-        }
-    });
+    let outgoing_task = tokio::spawn(forward_outgoing(ws_sender, outgoing_rx));
 
     // Handle incoming WebSocket messages
-    while let Some(result) = ws_receiver.next().await {
+    let expired = loop {
+        let result = match next_incoming(&mut ws_receiver, deadline).await {
+            Incoming::Message(result) => result,
+            Incoming::Closed => break false,
+            Incoming::Expired => break true,
+        };
         match result {
             Ok(msg) => {
                 match msg {
                     AxumMessage::Close(_) => {
                         info!("Received a close message.");
-                        break;
+                        break false;
                     }
                     AxumMessage::Text(_text) => {
                         // JWT tokens not needed - already authenticated via NTDF
@@ -579,17 +651,17 @@ async fn handle_websocket_axum_with_ntdf(
             }
             Err(e) => {
                 eprintln!("Error reading message: {}", e);
-                break;
+                break false;
             }
         }
-    }
+    };
 
     // Cancel the NATS subscription when the WebSocket connection closes
     nats_task.abort();
     if let Some(task) = public_id_nats_task {
         task.abort();
     }
-    outgoing_task.abort();
+    finish_outgoing(expired, &connection_state.outgoing_tx, outgoing_task).await;
 }
 
 /// Apple App Site Association handler
@@ -1404,11 +1476,12 @@ async fn run(
                 store,
                 suspensions: Arc::new(suspensions),
                 suspension_readers: s.suspension_readers,
-                suspension_reader_audience: s.suspension_reader_audience,
+                suspension_reader_audience: s.suspension_reader_audience.clone(),
                 takedown_readers: s.takedown_readers,
                 verifier: moderation::auth::SessionVerifier {
                     issuer: s.issuer,
                     audience: s.audience,
+                    platform_audience: s.suspension_reader_audience,
                     keys: authzen::cose_keys::CoseKeyCache::new(s.cose_keys_url),
                 },
                 limiter: Arc::new(moderation::api::RedisRateLimiter::new(
@@ -3761,8 +3834,9 @@ mod ws_session_token_tests {
     }
 
     async fn status(token: Option<&str>) -> Option<StatusCode> {
-        refuse_bad_session_token(&headers(token), &verifier())
+        session_token_expiry(&headers(token), &verifier())
             .await
+            .err()
             .map(|r| r.status())
     }
 
@@ -3771,6 +3845,67 @@ mod ws_session_token_tests {
         let now = chrono::Utc::now().timestamp();
         let live = session(now + 1800, &["arkavo", PLATFORM], KID);
         assert_eq!(status(Some(&live)).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_connection_ends_with_its_token() {
+        let exp = chrono::Utc::now().timestamp() + 1800;
+        let live = session(exp, &["arkavo", PLATFORM], KID);
+        let got = session_token_expiry(&headers(Some(&live)), &verifier()).await;
+        assert_eq!(got.unwrap(), exp);
+        let left = deadline_at(exp) - tokio::time::Instant::now();
+        assert!((1795..=1800).contains(&left.as_secs()), "{left:?}");
+    }
+
+    /// Opens a socket whose session ends in `left`; `chatty` clients send
+    /// without pausing. Returns the close frame the client got.
+    async fn close_after(left: Duration, chatty: bool) -> (u16, String) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Client;
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |socket| async move {
+                    let deadline = tokio::time::Instant::now() + left;
+                    let (sender, mut receiver) = socket.split();
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let task = tokio::spawn(forward_outgoing(sender, rx));
+                    let expired = loop {
+                        match next_incoming(&mut receiver, deadline).await {
+                            Incoming::Message(Ok(_)) => {}
+                            Incoming::Message(Err(_)) | Incoming::Closed => break false,
+                            Incoming::Expired => break true,
+                        }
+                    };
+                    finish_outgoing(expired, &tx, task).await;
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (mut tx, mut rx) = client.split();
+        if chatty {
+            tokio::spawn(async move { while tx.send(Client::text("x")).await.is_ok() {} });
+        }
+        let wait = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Client::Close(Some(f)) = rx.next().await.unwrap().unwrap() {
+                    return (u16::from(f.code), f.reason.to_string());
+                }
+            }
+        });
+        wait.await.expect("the server closes an expired session")
+    }
+
+    /// An open socket used to outlive its token for as long as the client kept it.
+    #[tokio::test]
+    async fn an_expired_session_is_closed() {
+        for chatty in [false, true] {
+            let got = close_after(Duration::from_millis(300), chatty).await;
+            assert_eq!(got, (1008, "session expired".to_string()), "{chatty}");
+        }
     }
 
     /// A handshake with no session token used to open the socket.
@@ -3786,8 +3921,9 @@ mod ws_session_token_tests {
         let mut h = headers(None);
         h.insert(AUTHORIZATION, "NTDF abc".parse().unwrap());
         assert_eq!(
-            refuse_bad_session_token(&h, &verifier())
+            session_token_expiry(&h, &verifier())
                 .await
+                .err()
                 .map(|r| r.status()),
             Some(StatusCode::UNAUTHORIZED)
         );

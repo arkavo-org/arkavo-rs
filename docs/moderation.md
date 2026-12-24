@@ -18,7 +18,7 @@ below returns 404, except the suspension read route, which returns 503 (see
 |---|---|
 | Transport | HTTPS, `POST https://platform.arkavo.net/moderation/v1/reports`. Not `/ws`: a report is one request with a JSON reply, and `/ws` has no per-request status code. |
 | Signed-out reporters | Refused (401). The product owner decided on 2026-10-02 that reporting requires sign-in (ADR-0043). |
-| Credential | `Authorization: Bearer <session CWT>`, the `identity.arkavo.net` passkey auth token that the app already sends to the KAS. It must carry `aud` `arkavo`. Service-account, `client:` and OIDC access tokens (those with `scope`) are refused; a passkey token renewed through identity's `POST /session/refresh` (it carries `auth_time`) is accepted, and so is any token with an agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version` or the `agent` role). |
+| Credential | `Authorization: Bearer <session CWT>`, the `identity.arkavo.net` passkey auth token that the app already sends to the KAS. Its `aud` must name both `arkavo` and `MEDIA_PLATFORM_AUDIENCE`, as every session token's does. Service-account, `client:` and OIDC access tokens (those with `scope`) are refused; a passkey token renewed through identity's `POST /session/refresh` (it carries `auth_time`) is accepted, and so is any token with an agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version` or the `agent` role). |
 | Reporter identity | Taken only from the token's `sub` and stored with the report. The signed record names the same account, and any other is refused. |
 | One record per report | Keyed by the report ID with a conditional put. A second report about the same recording is a new record. A resubmission of the same ID by the same account with the same content returns 200 with the original receipt, before any rate limit is applied. Any other reuse of an ID returns 409. |
 | Abuse limits | 10 reports per account per hour and 50 per day, counted in Redis. Over a limit returns 429 with `Retry-After`. Only new reports are counted: a retry of a stored report, or a request that fails because the store is down, uses no quota. If Redis is unreachable, the report is accepted, because losing a report is worse than accepting one more. The body is capped at 64 KiB, which holds any note the viewer accepts. |
@@ -777,7 +777,7 @@ MODERATION_INTAKE=on                              # off (default) | on
 MODERATION_REPORTS_TABLE=prod-moderation-reports  # required when on
 MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that may read suspensions; empty = none
 MODERATION_TAKEDOWN_READER_IDS=catalog-node       # service clients that may list active takedowns; empty = none
-MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also required in a suspension reader token's aud
+MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also required in the aud of every token these routes take
 MODERATION_STATUS_INDEX=status-received_at-index  # default shown
 MODERATION_EXPECTED_AUD=arkavo                    # default shown
 MODERATION_COSE_KEYS_URL=…                        # default ${OIDC_ISSUER}/.well-known/cose-keys

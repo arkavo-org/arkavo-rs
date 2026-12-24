@@ -15,6 +15,8 @@ pub const PASSKEY_AUD: &str = "arkavo";
 #[derive(Debug, Clone)]
 pub struct Person {
     pub sub: String,
+    /// The token's `exp`, Unix seconds. A `/ws` connection ends at it.
+    pub exp: i64,
     /// The token's `arkavo_entitlements` (attribute value FQNs), empty when absent.
     /// Read by C2PA signing (arkavo-rs#120), which is behind the `c2pa_signing` feature.
     #[cfg_attr(not(feature = "c2pa_signing"), allow(dead_code))]
@@ -101,6 +103,7 @@ impl PersonTokenVerifier {
         }
         Ok(Person {
             sub: claims.sub,
+            exp: i64::try_from(claims.exp).unwrap_or(i64::MAX),
             entitlements: claims.arkavo_entitlements.unwrap_or_default(),
             iss: claims.iss,
             arkavo_account_id: claims.arkavo_account_id,
