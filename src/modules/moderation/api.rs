@@ -764,12 +764,12 @@ pub async fn update_report(
     let stored = match &suspension {
         Some(s) => state
             .suspensions
-            .suspend_with_report(s, &next, current.status)
+            .suspend_with_report(s, &next, (&current).into())
             .await
             .map(Some),
         None => state
             .store
-            .update(&next, current.status)
+            .update(&next, (&current).into())
             .await
             .map(|_| None),
     };
@@ -1642,13 +1642,23 @@ mod tests {
                 {"fqn": own, "reportId": SIGNED_ID},
             ]})
         );
+        // A later list adds to it; what was opened stays on record, closed too.
+        let more = "https://patreon.arkavo.com/attr/campaign/value/7";
+        for list in [json!([more]), json!([])] {
+            let body = json!({"status": "reviewing", "reviewAttributes": list});
+            let (status, v) = patch(&h, body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                v["reviewAttributes"],
+                json!([campaign.to_lowercase(), own, more])
+            );
+        }
         for bearer in [token(MODERATOR), service_token(NODE)] {
             assert_ne!(review_list(&h, &bearer).await.0, StatusCode::OK);
         }
-        assert_eq!(
-            patch(&h, json!({"status": "dismissed"})).await.0,
-            StatusCode::OK
-        );
+        let (status, v) = patch(&h, json!({"status": "dismissed"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["reviewAttributes"].as_array().unwrap().len(), 3);
         assert_eq!(review_list(&h, &platform).await.1, none);
     }
 
@@ -2876,7 +2886,14 @@ mod tests {
         };
         assert_eq!(
             h.suspensions
-                .suspend_with_report(&suspension, &actioned, Status::Received)
+                .suspend_with_report(
+                    &suspension,
+                    &actioned,
+                    super::super::store::Expected {
+                        status: Status::Received,
+                        reviewed: 0
+                    },
+                )
                 .await,
             Err(StoreError::StatusChanged)
         );

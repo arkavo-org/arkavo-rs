@@ -247,7 +247,8 @@ pub struct ReportRecord {
     pub signed: Option<SignedReport>,
     /// The attribute values the report is about, as the moderator reviewing
     /// it read them from the content's manifest. While the report is in
-    /// `reviewing`, the platform lets moderators open what they protect.
+    /// `reviewing`, the platform lets moderators open what they protect. Only
+    /// ever added to, so the report keeps what was opened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub review_attributes: Vec<String>,
 }
@@ -429,15 +430,14 @@ impl StatusUpdate {
                     "reviewAttributes are only allowed with reviewing",
                 ));
             }
-            if named.len() > MAX_REVIEW_ATTRIBUTES {
-                return Err(InvalidReport("too many reviewAttributes"));
-            }
-            review_attributes.clear();
             for raw in &named {
                 let fqn = review_attribute(raw, record.creator_subject.as_deref())
                     .ok_or(InvalidReport("invalid reviewAttributes"))?;
                 if !review_attributes.contains(&fqn) {
                     review_attributes.push(fqn);
+                }
+                if review_attributes.len() > MAX_REVIEW_ATTRIBUTES {
+                    return Err(InvalidReport("too many reviewAttributes"));
                 }
             }
         }
