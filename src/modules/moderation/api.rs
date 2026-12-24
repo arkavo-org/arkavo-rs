@@ -670,6 +670,7 @@ pub async fn update_report(
                     report_id: Some(next.id.clone()),
                     payload_hash: next.payload_hash.clone(),
                     report_reasons: Some(next.reasons.clone()),
+                    recording: None,
                 };
                 match takedown::take_down_by(
                     t.store.as_ref(),
@@ -984,6 +985,7 @@ pub async fn list_takedowns(
 /// in-memory map, sorted by policy uuid. Only what an enforcer needs: no
 /// history, no moderator, no free-text reason. A scan that cannot finish is
 /// a 503, never a partial list, because the reader treats absence as a lift.
+/// A `recording` takedown is left out: the reader blocks whole uuids.
 async fn reader_list(store: &dyn TakedownStore, limits: ReaderLimits) -> Response {
     let mut items = match takedown::scan_active(store).await {
         Ok(items) => items,
@@ -992,7 +994,7 @@ async fn reader_list(store: &dyn TakedownStore, limits: ReaderLimits) -> Respons
     items.sort_by(|a, b| a.policy_uuid.cmp(&b.policy_uuid));
     let takedowns: Vec<Value> = items
         .iter()
-        .filter(|t| t.is_active())
+        .filter(|t| t.is_active() && t.scope != takedown::SCOPE_RECORDING)
         .map(|t| {
             let mut v = json!({ "policyId": t.policy_uuid, "decidedAt": t.since });
             if let Some(r) = &t.report_id {

@@ -6,7 +6,8 @@ use super::envelope_mlkem::MlKemEnvelopeKey;
 use super::strict_json::has_unique_keys;
 use super::tdf_policy::{
     COMPONENTS_KEY, CheckedComponent, CheckedPolicy, FORBIDDEN_MANIFEST, KEY_BINDING_PREFIX,
-    PolicyKeys, check_kas_url, component_shape, policy_subject, unwrap_key, verify_policy_binding,
+    PolicyKeys, check_kas_url, component_shape, policy_binding, policy_subject, unwrap_key,
+    verify_policy_binding,
 };
 use crate::modules::rsa_key::{RsaPrivateKey, RsaPublicKey};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
@@ -387,6 +388,7 @@ pub(super) fn check(
         keys: PolicyKeys::Components(components),
         policy_uuid,
         fqns,
+        policy_bindings: vec![policy_binding(kao)?],
         session_bound: true,
         evidence: Some(Evidence {
             dek,

@@ -7,14 +7,17 @@
 //! `TAKEDOWN_SAVED_LIST_MAX_AGE_SECS`; otherwise it refuses to start, as it
 //! does with no saved copy configured.
 //!
-//! The file holds policy uuids and scopes only, no reasons or report ids:
+//! The file holds policy uuids, scopes and policy bindings only, no reasons or report ids:
 //!
 //! ```text
 //! arks-takedowns 1 sha256=<hex of the body>\n
-//! {"readAt":<unix seconds>,"takedowns":[{"policyUuid":"…","scope":"all"}]}
+//! {"readAt":<unix seconds>,"takedowns":[{"policyUuid":"…","scope":"all"},
+//!  {"policyUuid":"…","scope":"recording","policyBindings":["<base64>"]}]}
 //! ```
 
-use super::takedown::strict_uuid;
+use super::takedown::{Coverage, strict_uuid};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -39,13 +42,15 @@ struct Body {
 struct Entry {
     policy_uuid: String,
     scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    policy_bindings: Vec<String>,
 }
 
 /// A copy loaded at startup.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Loaded {
-    /// `(policy uuid, scope)`, as the in-memory list keeps them.
-    pub entries: Vec<(String, String)>,
+    /// As the in-memory list keeps them.
+    pub entries: Vec<(String, Coverage)>,
     /// How long before startup the table was last read.
     pub age: Duration,
 }
@@ -66,7 +71,7 @@ impl SavedList {
     }
 
     /// Write the list read at `read_at`, replacing the old copy in one rename.
-    pub fn save(&self, entries: &[(String, String)], read_at: SystemTime) -> Result<(), String> {
+    pub fn save(&self, entries: &[(String, Coverage)], read_at: SystemTime) -> Result<(), String> {
         let bytes = encode(entries, read_at)?;
         let dir = self
             .path
@@ -134,12 +139,13 @@ fn unix_secs(t: SystemTime) -> Result<u64, String> {
         .map_err(|_| "clock is before 1970".to_string())
 }
 
-fn encode(entries: &[(String, String)], read_at: SystemTime) -> Result<Vec<u8>, String> {
+fn encode(entries: &[(String, Coverage)], read_at: SystemTime) -> Result<Vec<u8>, String> {
     let mut takedowns: Vec<Entry> = entries
         .iter()
         .map(|(u, s)| Entry {
             policy_uuid: u.clone(),
-            scope: s.clone(),
+            scope: s.scope.clone(),
+            policy_bindings: s.bindings.iter().map(|b| STANDARD.encode(b)).collect(),
         })
         .collect();
     takedowns.sort_by(|a, b| a.policy_uuid.cmp(&b.policy_uuid));
@@ -188,7 +194,8 @@ fn decode(bytes: &[u8], now: SystemTime, max_age: Duration) -> Result<Loaded, St
         if t.scope.is_empty() || !t.scope.bytes().all(|b| b.is_ascii_lowercase()) {
             return Err("saved takedown list holds a malformed scope".into());
         }
-        entries.push((t.policy_uuid, t.scope));
+        let coverage = Coverage::new(&t.scope, &t.policy_bindings);
+        entries.push((t.policy_uuid, coverage));
     }
     Ok(Loaded { entries, age })
 }
@@ -204,7 +211,7 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
-    fn entries() -> Vec<(String, String)> {
+    fn entries() -> Vec<(String, Coverage)> {
         vec![(B.into(), "all".into()), (A.into(), "all".into())]
     }
 
@@ -240,6 +247,16 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_scope_survives_the_round_trip() {
+        let binding = STANDARD.encode([7u8; 32]);
+        let saved = vec![(A.to_string(), Coverage::new("recording", [&binding]))];
+        let bytes = encode(&saved, at(100)).unwrap();
+        let loaded = decode(&bytes, at(110), Duration::from_secs(60)).unwrap();
+        assert_eq!(loaded.entries, saved);
+        assert_eq!(loaded.entries[0].1.bindings, vec![[7u8; 32]]);
+    }
+
+    #[test]
     fn a_saved_list_loads_back_sorted_with_its_age() {
         let dir = tempdir();
         let s = saved(&dir, 86_400);
@@ -247,10 +264,7 @@ mod tests {
         let loaded = s.load(at(1_000_600)).unwrap();
         assert_eq!(
             loaded.entries,
-            vec![
-                (A.to_string(), "all".to_string()),
-                (B.to_string(), "all".to_string())
-            ]
+            vec![(A.to_string(), "all".into()), (B.to_string(), "all".into())]
         );
         assert_eq!(loaded.age, Duration::from_secs(600));
     }
