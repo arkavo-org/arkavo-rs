@@ -201,12 +201,7 @@ impl RtmpSession {
 
     /// Handle an incoming RTMP connection
     pub async fn handle_connection(mut self, mut socket: TcpStream) -> Result<(), SessionError> {
-        let peer_addr = socket
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-
-        nanotdf::info!("RTMP connection from {}", peer_addr);
+        nanotdf::info!("RTMP connection opened");
 
         // Phase 1: RTMP Handshake
         let mut handshake = Handshake::new(PeerType::Server);
@@ -239,7 +234,7 @@ impl RtmpSession {
                 }) => {
                     socket.write_all(&response_bytes).await?;
                     remaining_bytes = leftover;
-                    nanotdf::debug!("RTMP handshake completed for {}", peer_addr);
+                    nanotdf::debug!("RTMP handshake completed");
                     break;
                 }
                 Err(e) => {
@@ -338,7 +333,7 @@ impl RtmpSession {
                     read_result = socket.read(&mut buf) => {
                         let n = read_result?;
                         if n == 0 {
-                            nanotdf::info!("RTMP connection closed: {}", peer_addr);
+                            nanotdf::info!("RTMP connection closed");
                             break;
                         }
 
@@ -394,7 +389,7 @@ impl RtmpSession {
             // For publishers and subscribers without active stream - just read socket
             let n = socket.read(&mut buf).await?;
             if n == 0 {
-                nanotdf::info!("RTMP connection closed: {}", peer_addr);
+                nanotdf::info!("RTMP connection closed");
                 break;
             }
 

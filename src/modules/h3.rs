@@ -4,13 +4,11 @@
 //! request/response traffic here — the `/ws` NanoTDF channel stays on TCP/HTTP-1.1
 //! because classic WebSockets cannot ride HTTP/3.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::modules::tls_mtc::MtcStore;
 use crate::modules::tls_profile;
 use axum::Router;
-use axum::extract::ConnectInfo;
 use bytes::Buf;
 #[cfg(test)]
 use crypto_profile_awslc4::rustls;
@@ -92,9 +90,8 @@ pub async fn run_h3_server(
             let _permit = permit;
             match connecting.await {
                 Ok(conn) => {
-                    let remote = conn.remote_address();
-                    if let Err(e) = handle_h3_connection(conn, app, remote).await {
-                        debug!("HTTP/3 connection error from {}: {}", remote, e);
+                    if let Err(e) = handle_h3_connection(conn, app).await {
+                        debug!("HTTP/3 connection error: {}", e);
                     }
                 }
                 Err(e) => debug!("HTTP/3 connection failed: {}", e),
@@ -107,7 +104,6 @@ pub async fn run_h3_server(
 async fn handle_h3_connection(
     conn: quinn::Connection,
     app: Router,
-    remote: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await?;
     loop {
@@ -117,7 +113,7 @@ async fn handle_h3_connection(
                 tokio::spawn(async move {
                     match resolver.resolve_request().await {
                         Ok((req, stream)) => {
-                            if let Err(e) = handle_h3_request(req, stream, app, remote).await {
+                            if let Err(e) = handle_h3_request(req, stream, app).await {
                                 debug!("HTTP/3 request error: {}", e);
                             }
                         }
@@ -140,7 +136,6 @@ async fn handle_h3_request(
     req: http::Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
     app: Router,
-    remote: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const MAX_H3_BODY: usize = 2 * 1024 * 1024; // 2 MiB
 
@@ -202,8 +197,7 @@ async fn handle_h3_request(
     let is_head = req.method() == Method::HEAD;
 
     // 2. Rebuild as an axum request. The QUIC stream framed the body, so the
-    //    buffered length is authoritative — normalize Content-Length. Inject
-    //    ConnectInfo so client-IP-dependent handlers (media_api) work over H3.
+    //    buffered length is authoritative — normalize Content-Length.
     let (mut parts, _) = req.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
     if !body_bytes.is_empty() {
@@ -212,7 +206,6 @@ async fn handle_h3_request(
             http::HeaderValue::from(body_bytes.len() as u64),
         );
     }
-    parts.extensions.insert(ConnectInfo(remote));
     let axum_req = http::Request::from_parts(parts, axum::body::Body::from(body_bytes));
 
     // 3. Drive the router (error type is Infallible).

@@ -10,7 +10,7 @@ use crate::modules::license::person_token::Person;
 use crate::modules::license::tdf_policy::{CheckedPolicy, ComponentKind, PolicyKeys};
 use axum::{
     Json, async_trait,
-    extract::{ConnectInfo, FromRequestParts, Path, State},
+    extract::{FromRequestParts, Path, State},
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
@@ -20,7 +20,6 @@ use nanotdf::{error, info, warn};
 #[cfg(test)]
 use p256::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -99,8 +98,6 @@ pub struct SessionStartRequest {
     pub _user_id: String,
     pub asset_id: String,
     pub protocol: Option<MediaProtocol>, // Auto-detected if not specified
-    pub geo_region: Option<String>,
-    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -615,7 +612,6 @@ pub async fn envelope_key(
 /// Initialize a new playback session
 pub async fn session_start(
     State(state): State<Arc<MediaApiState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(payload): Json<SessionStartRequest>,
 ) -> Result<Json<SessionStartResponse>, ErrorResponse> {
@@ -633,8 +629,6 @@ pub async fn session_start(
         info!("session start refused: takedown policy={policy_uuid}");
         return Err(crate::modules::license::CONTENT_REMOVED.into());
     }
-    // Extract real client IP from connection (not from untrusted payload)
-    let client_ip = addr.ip().to_string();
     // Generate cryptographically secure session ID with UUID v4
     let session_id = format!("{}:{}:{}", person.sub, payload.asset_id, Uuid::new_v4());
 
@@ -651,9 +645,6 @@ pub async fn session_start(
         start_timestamp: Utc::now().timestamp(),
         first_play_timestamp: None,
         last_heartbeat_timestamp: Utc::now().timestamp(),
-        client_ip: client_ip.clone(),
-        geo_region: payload.geo_region.clone(),
-        user_agent: payload.user_agent.clone(),
         c2pa_metadata: None, // C2PA metadata populated during key requests
     };
 
@@ -664,9 +655,6 @@ pub async fn session_start(
                 session_id: session_id.clone(),
                 user_id: person.sub.clone(),
                 asset_id: payload.asset_id.clone(),
-                client_ip: client_ip.clone(),
-                geo_region: payload.geo_region.clone(),
-                user_agent: payload.user_agent.clone(),
                 timestamp: Utc::now().timestamp(),
             };
             state.media_metrics.publish_event(event.clone()).await;
@@ -2306,9 +2294,7 @@ mod session_auth_tests {
         if let Some(t) = tok {
             b = b.header("authorization", format!("Bearer {t}"));
         }
-        let mut req = b.body(Body::from(body.to_string())).unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        let req = b.body(Body::from(body.to_string())).unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
@@ -2350,6 +2336,45 @@ mod session_auth_tests {
             let res = app.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         }
+    }
+
+    /// What a playback session keeps about its viewer: no address, region or user
+    /// agent, whatever the app sends.
+    #[tokio::test]
+    async fn a_session_record_holds_no_address_region_or_user_agent() {
+        let sub = Uuid::new_v4().to_string();
+        let body = json!({"assetId": "a", "protocol": "fairplay", "userAgent": "Arkavo/112", "geoRegion": "US"});
+        let (st, v) = send(&app(), "POST", "/start", Some(&token(&sub)), body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let key = format!("session:{}", v["sessionId"].as_str().unwrap());
+        let mut conn = redis::Client::open(redis_url())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let raw: String = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let mut names: Vec<_> = record.as_object().unwrap().keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "asset_id",
+                "c2pa_metadata",
+                "first_play_timestamp",
+                "last_heartbeat_timestamp",
+                "protocol",
+                "segment_index",
+                "session_id",
+                "start_timestamp",
+                "state",
+                "user_id",
+            ]
+        );
     }
 
     #[tokio::test]

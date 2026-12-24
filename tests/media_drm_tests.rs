@@ -94,7 +94,6 @@ async fn test_session_lifecycle() {
         user_id.to_string(),
         "test-asset-1".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     session_manager
@@ -164,7 +163,6 @@ async fn test_concurrency_limits() {
             user_id.to_string(),
             format!("test-asset-{}", i),
             MediaProtocol::TDF3,
-            "127.0.0.1".to_string(),
         );
 
         session_manager
@@ -186,7 +184,6 @@ async fn test_concurrency_limits() {
         user_id.to_string(),
         "test-asset-excess".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     let result = session_manager.create_session(excess_session).await;
@@ -204,7 +201,6 @@ async fn test_concurrency_limits() {
         user_id.to_string(),
         "test-asset-new".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     session_manager
@@ -273,7 +269,6 @@ async fn test_session_heartbeat_timeout() {
         user_id.to_string(),
         "test-asset-timeout".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     session_manager
@@ -369,7 +364,6 @@ async fn test_session_state_transitions() {
         user_id.to_string(),
         "test-asset-states".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     session_manager
@@ -444,7 +438,6 @@ async fn test_get_user_sessions() {
             user_id.to_string(),
             format!("test-asset-{}", i),
             MediaProtocol::TDF3,
-            "127.0.0.1".to_string(),
         );
         session_manager
             .create_session(session)
@@ -486,7 +479,6 @@ async fn test_cleanup_expired_sessions() {
         user_id.to_string(),
         "test-asset-cleanup".to_string(),
         MediaProtocol::TDF3,
-        "127.0.0.1".to_string(),
     );
 
     session_manager
@@ -553,7 +545,6 @@ mod benchmarks {
                 user_id.to_string(),
                 format!("bench-asset-{}", i),
                 MediaProtocol::TDF3,
-                "127.0.0.1".to_string(),
             );
 
             session_manager
@@ -594,7 +585,6 @@ mod benchmarks {
             user_id.to_string(),
             "bench-heartbeat-asset".to_string(),
             MediaProtocol::TDF3,
-            "127.0.0.1".to_string(),
         );
 
         session_manager

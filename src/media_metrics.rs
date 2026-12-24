@@ -26,9 +26,6 @@ pub enum MediaEvent {
         session_id: String,
         user_id: String,
         asset_id: String,
-        client_ip: String,
-        geo_region: Option<String>,
-        user_agent: Option<String>,
         timestamp: i64,
     },
     SessionEnd {

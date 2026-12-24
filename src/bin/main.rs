@@ -1789,11 +1789,7 @@ async fn run(
         // Graceful shutdown on the signal, then at most DRAIN for open
         // connections, as on the TLS path.
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
+        let server = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async {
             let _ = stop_rx.await;
         });
         let mut serving = tokio::spawn(async move { server.await });
@@ -1870,7 +1866,7 @@ async fn serve_tls_listener(
     let (open_tx, mut open_rx) = tokio::sync::mpsc::channel::<()>(1);
     tokio::pin!(shutdown);
     loop {
-        let (tcp_stream, remote_addr) = tokio::select! {
+        let (tcp_stream, _) = tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok(conn) => conn,
                 Err(e) => {
@@ -1885,7 +1881,7 @@ async fn serve_tls_listener(
         let stop = stop_rx.clone();
         let open = open_tx.clone();
         tokio::spawn(async move {
-            serve_tls_connection(tls_acceptor, tcp_stream, remote_addr, app, stop).await;
+            serve_tls_connection(tls_acceptor, tcp_stream, app, stop).await;
             drop(open);
         });
     }
@@ -1900,11 +1896,11 @@ async fn serve_tls_listener(
 }
 
 /// Handshakes one accepted TCP connection and serves HTTP/1.1 or HTTP/2 on it
-/// (ALPN from `rustls_server_config`), including the `/ws` upgrade.
+/// (ALPN from `rustls_server_config`), including the `/ws` upgrade. The peer's
+/// address is neither logged nor given to a handler.
 async fn serve_tls_connection(
     tls_acceptor: TlsAcceptor,
     tcp_stream: tokio::net::TcpStream,
-    remote_addr: std::net::SocketAddr,
     app: axum::Router,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1917,11 +1913,11 @@ async fn serve_tls_connection(
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            error!("TLS handshake failed from {}: {}", remote_addr, e);
+            error!("TLS handshake failed: {}", e);
             return;
         }
         Err(_) => {
-            warn!("TLS handshake timeout from {}", remote_addr);
+            warn!("TLS handshake timeout");
             return;
         }
     };
@@ -1929,11 +1925,7 @@ async fn serve_tls_connection(
     let io = hyper_util::rt::TokioIo::new(tls_stream);
 
     let hyper_service =
-        hyper::service::service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
-            // Inject ConnectInfo so handlers can extract the client address
-            request
-                .extensions_mut()
-                .insert(axum::extract::ConnectInfo(remote_addr));
+        hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             let tower_service = app.clone();
             async move { tower_service.oneshot(request).await }
         });
@@ -1966,7 +1958,7 @@ async fn serve_tls_connection(
             && !err_str.contains("closed")
             && !err_str.contains("shutting down")
         {
-            error!("HTTP connection error from {}: {}", remote_addr, e);
+            error!("HTTP connection error: {}", e);
         }
     }
 }

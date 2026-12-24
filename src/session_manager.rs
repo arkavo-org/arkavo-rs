@@ -75,9 +75,6 @@ pub struct PlaybackSession {
     pub start_timestamp: i64, // Unix timestamp
     pub first_play_timestamp: Option<i64>,
     pub last_heartbeat_timestamp: i64,
-    pub client_ip: String,
-    pub geo_region: Option<String>, // ISO 3166-1 alpha-2
-    pub user_agent: Option<String>,
     pub c2pa_metadata: Option<C2paSessionMetadata>, // C2PA provenance metadata
 }
 
@@ -87,7 +84,6 @@ impl PlaybackSession {
         user_id: String,
         asset_id: String,
         protocol: MediaProtocol,
-        client_ip: String,
     ) -> Self {
         let now = Utc::now().timestamp();
         Self {
@@ -100,9 +96,6 @@ impl PlaybackSession {
             start_timestamp: now,
             first_play_timestamp: None,
             last_heartbeat_timestamp: now,
-            client_ip,
-            geo_region: None,
-            user_agent: None,
             c2pa_metadata: None,
         }
     }
@@ -427,7 +420,6 @@ mod tests {
             "user-1".to_string(),
             "asset-1".to_string(),
             MediaProtocol::TDF3,
-            "192.168.1.1".to_string(),
         );
 
         // Fresh session should not be expired
@@ -447,7 +439,6 @@ mod tests {
             "user-1".to_string(),
             "asset-1".to_string(),
             MediaProtocol::TDF3,
-            "192.168.1.1".to_string(),
         );
 
         assert!(session.first_play_timestamp.is_none());
