@@ -138,6 +138,21 @@ The report names the recording by `contentId` and, from viewers on arks
      "$ARKS/moderation/v1/reports/<id>"
    ```
 
+This takedown covers that one recording, so a mistaken or hostile report can't
+take down another creator's recording that carries the same policy uuid. The
+creator can evade it by publishing the recording again under the same uuid:
+the new copy has another policy binding, so its keys are released. If that
+happens, take the whole uuid down, and suspend the creator (step 4):
+
+```sh
+curl -s -X PUT -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
+  -d '{"reason":"<short reason>","reportId":"<report id>"}' \
+  "$ARKS/moderation/v1/takedowns/<policy uuid>"
+```
+
+It refuses every recording under that uuid, whoever made it, so first check
+that no other creator uses the uuid.
+
 **Without `payloadHash`**, or when the node refuses the hash: block the
 creator's whole catalog. arks records no takedown without a verified recording,
 so close the report as `dismissed` with a note saying what was blocked, or as

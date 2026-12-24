@@ -229,10 +229,20 @@ fn err_json(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+/// A 403 a moderator's app tells apart by `code`, which never changes; the
+/// message may.
+fn forbidden(code: &str, message: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": message, "code": code })),
+    )
+        .into_response()
+}
+
 fn auth_fail(e: AuthError) -> Response {
     match e {
         AuthError::Unauthenticated => err_json(StatusCode::UNAUTHORIZED, "sign in required"),
-        AuthError::Forbidden => err_json(StatusCode::FORBIDDEN, "not a moderator"),
+        AuthError::Forbidden => forbidden("not_moderator", "not a moderator"),
         AuthError::KeySet => err_json(StatusCode::SERVICE_UNAVAILABLE, "key set unavailable"),
     }
 }
@@ -631,10 +641,16 @@ pub async fn update_report(
     let me = account_id(&moderator).unwrap_or_else(|| moderator.clone());
     let reporter = account_id(&current.reporter_subject);
     let creator = current.creator_subject.as_deref().and_then(account_id);
-    if reporter.as_deref() == Some(me.as_str()) || creator.as_deref() == Some(me.as_str()) {
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "a moderator can't respond to their own report or one about their own account",
+    if reporter.as_deref() == Some(me.as_str()) {
+        return forbidden(
+            "own_report",
+            "a moderator can't respond to their own report",
+        );
+    }
+    if creator.as_deref() == Some(me.as_str()) {
+        return forbidden(
+            "own_account",
+            "a moderator can't respond to a report about their own account",
         );
     }
     // A suspend carries its own reason in this request; a note left by an
@@ -1048,10 +1064,7 @@ pub async fn lift_suspension(
         return err_json(StatusCode::BAD_REQUEST, "invalid subject");
     };
     if Some(account.as_str()) == account_id(&moderator).as_deref() {
-        return err_json(
-            StatusCode::FORBIDDEN,
-            "a moderator can't lift their own suspension",
-        );
+        return forbidden("own_account", "a moderator can't lift their own suspension");
     }
     let reason = match serde_json::from_slice::<LiftRequest>(&body) {
         Ok(r) => normalised_note(&r.reason),
@@ -2183,7 +2196,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"], "not a moderator");
+        assert_eq!(
+            body,
+            json!({"error": "not a moderator", "code": "not_moderator"})
+        );
     }
 
     #[tokio::test]
@@ -2649,7 +2665,7 @@ mod tests {
         let h = harness(20);
         // Their own report, about anyone.
         submit(&h, MODERATOR, REPORT_ID).await;
-        let (status, _, _) = call(
+        let (status, _, body) = call(
             &h.app,
             "PATCH",
             &format!("/moderation/v1/reports/{}", REPORT_ID.to_lowercase()),
@@ -2658,6 +2674,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "own_report");
 
         // A viewer's report about the moderator.
         let other = "7A9619FF-8B86-D011-B42D-00C04FC964FF";
@@ -2672,7 +2689,7 @@ mod tests {
             Some(p),
         )
         .await;
-        let (status, _, _) = call(
+        let (status, _, body) = call(
             &h.app,
             "PATCH",
             &format!("/moderation/v1/reports/{}", other.to_lowercase()),
@@ -2681,9 +2698,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "own_account");
         assert!(h.suspensions.records.lock().unwrap().is_empty());
 
-        let (status, _, _) = call(
+        let (status, _, body) = call(
             &h.app,
             "DELETE",
             &format!("/moderation/v1/suspensions/{MODERATOR}"),
@@ -2692,6 +2710,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "own_account");
     }
 
     #[tokio::test]

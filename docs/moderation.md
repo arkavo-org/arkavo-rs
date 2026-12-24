@@ -119,7 +119,8 @@ never delegated to agents (authnz-rs#182). arks keeps no list of its own
 moderator screens. A token with the role is still refused (401) unless it is a
 person's session: an agent marker, the `agent` or `service-account` role,
 `scope` (an OIDC access token) or a `client:` subject each rule it out.
-Without the role, a person gets `403 {"error":"not a moderator"}`.
+Without the role, a person gets
+`403 {"error":"not a moderator","code":"not_moderator"}`.
 
 Removing the role takes effect when the moderator's current token expires,
 since arks reads it from the token and doesn't ask identity on each request:
@@ -131,6 +132,15 @@ The production moderator is the official `arkavo` account.
 A moderator never acts for themselves (403): they can't respond in any way to
 a report they filed or one about their own account, and can't lift their own
 suspension.
+
+These refusals carry a `code`, which is the contract; the `error` text is for
+people and may change:
+
+| `code` | Meaning |
+|---|---|
+| `not_moderator` | The person has no `moderator` role |
+| `own_report` | The moderator filed this report, whoever it is about |
+| `own_account` | The report, or the suspension to lift, is about the moderator's own account |
 
 - `GET /moderation/v1/reports?status=received&limit=50&cursor=…` lists a status
   queue, oldest first. `limit` is at most 100. Pass `nextCursor` as `cursor` to
@@ -193,8 +203,8 @@ client in `MODERATION_SUSPENSION_READER_IDS`. 200
 `{"attributes": [{"fqn", "reportId"}]}` lists every value that a report in
 `reviewing` names, lowercased, each once with one such report; none is an empty
 list. Over 4,096 values, or a store failure, is a 503, never a partial list.
-Closing the report removes its values, and the platform follows within its
-cache, at most 5 seconds.
+Closing the report removes its values, and the platform follows within about 7
+seconds: it reuses an answer for at most 5, and a grant lasts 2 more.
 
 ## Report alerts
 
@@ -583,7 +593,27 @@ filters on), `scope` (S), `record` (S, the item as JSON) and `version` (N), and
 with scope `recording` also `policyBindings` (L of S, standard base64). The
 platform's KAS reads the same table and uses `scope` and `policyBindings`; a
 platform that predates them applies every active item to the whole uuid, so turn
-`MODERATION_RECORDING_TAKEDOWNS` on only after it reads them. There is no TTL.
+`MODERATION_RECORDING_TAKEDOWNS` on only after it reads them. Before turning it
+on, check that the live table's only key is `policyUuid`, so a uuid can't have
+two items; this must print just `policyUuid HASH`:
+
+```sh
+aws dynamodb describe-table --region us-east-1 \
+    --table-name prod-moderation-takedowns \
+    --query 'Table.KeySchema[].[AttributeName,KeyType]' --output text
+```
+
+Check the scopes too. arks only ever writes `all` or `recording`; the platform
+logs an ERROR at each load for an item with any other scope, or none, and
+applies it to the whole uuid. This prints each scope in use:
+
+```sh
+aws dynamodb scan --region us-east-1 --table-name prod-moderation-takedowns \
+    --projection-expression '#s' --expression-attribute-names '{"#s":"scope"}' \
+    --query 'Items[].scope.S || `none`' --output text | tr '\t' '\n' | sort | uniq -c
+```
+
+There is no TTL.
 For DynamoDB Local, run the same `create-table` through the `ddb` alias
 above.
 
