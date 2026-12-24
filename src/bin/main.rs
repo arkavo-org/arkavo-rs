@@ -344,10 +344,14 @@ async fn next_incoming(
     }
 }
 
-/// The instant a token's `exp` (Unix seconds) falls on.
+/// The instant a token's `exp` (Unix seconds) falls on. An `exp` too far off
+/// for the clock to hold is 30 years from now.
 fn deadline_at(exp: i64) -> tokio::time::Instant {
+    const FAR: Duration = Duration::from_secs(86_400 * 365 * 30);
     let left = exp.saturating_sub(chrono::Utc::now().timestamp()).max(0);
-    tokio::time::Instant::now() + Duration::from_secs(left.unsigned_abs())
+    let now = tokio::time::Instant::now();
+    now.checked_add(Duration::from_secs(left.unsigned_abs()))
+        .unwrap_or(now + FAR)
 }
 
 /// Sends queued messages to the client, ending after a close.
@@ -3855,6 +3859,8 @@ mod ws_session_token_tests {
         assert_eq!(got.unwrap(), exp);
         let left = deadline_at(exp) - tokio::time::Instant::now();
         assert!((1795..=1800).contains(&left.as_secs()), "{left:?}");
+        // Past what the clock can hold: far off, not a panic.
+        assert!(deadline_at(i64::MAX) > tokio::time::Instant::now());
     }
 
     /// Opens a socket whose session ends in `left`; `chatty` clients send
