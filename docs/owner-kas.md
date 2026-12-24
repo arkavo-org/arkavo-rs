@@ -55,8 +55,8 @@ every `/owner-kas/` path answers 503.
 ### Credentials
 
 **Receiver routes** take only the owner-KAS token, verified as authnz-rs's
-reference `owner_kas_token::verify`: tag 61, COSE_Sign1 ES256 under identity's
-COSE key set, protected content type `application/owner-kas+cwt`, exactly the
+reference `owner_kas_token::verify`: tag 61, COSE_Sign1 (ES256 or ML-DSA-87)
+under identity's COSE key set, protected content type `application/owner-kas+cwt`, exactly the
 contract's eight payload keys, `iss`, `aud` `owner-kas:<route_id>`,
 `exp - iat ≤ 900`, ±60 s. On a Rewrap, the body's top-level
 `signed_request_token` must be an ES256 JWT under the token's `cnf` key with

@@ -1,6 +1,7 @@
 //! COSE_Key Set cache (catalog CwtVerifier algorithm: 60s min refresh, 10s fetch).
 
 use crate::modules::authzen::cwt_verify::VerifyError;
+use crate::modules::authzen::identity_key::IdentityKey;
 use ciborium::value::Value;
 use coset::AsCborValue;
 use p256::ecdsa::VerifyingKey;
@@ -15,7 +16,7 @@ const FAILED_FETCH_COOLDOWN: Duration = Duration::from_secs(1);
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct KeyCache {
-    keys: HashMap<Vec<u8>, VerifyingKey>,
+    keys: HashMap<Vec<u8>, IdentityKey>,
     last_fetch: Option<Instant>,
     /// When the last fetch failed; cleared by a successful fetch.
     last_failed: Option<Instant>,
@@ -63,12 +64,12 @@ impl CoseKeyCache {
     }
 
     #[cfg(test)]
-    pub fn with_static_keys(keys: Vec<(Vec<u8>, VerifyingKey)>) -> Self {
+    pub fn with_static_keys<K: Into<IdentityKey>>(keys: Vec<(Vec<u8>, K)>) -> Self {
         Self {
             cose_keys_url: None,
             http: bounded_http_client(),
             cache: RwLock::new(KeyCache {
-                keys: keys.into_iter().collect(),
+                keys: keys.into_iter().map(|(kid, k)| (kid, k.into())).collect(),
                 last_fetch: None,
                 last_failed: None,
             }),
@@ -77,7 +78,7 @@ impl CoseKeyCache {
         }
     }
 
-    pub async fn resolve(&self, kid: &[u8]) -> Result<VerifyingKey, VerifyError> {
+    pub async fn resolve(&self, kid: &[u8]) -> Result<IdentityKey, VerifyError> {
         if let Some(k) = self.fresh_lookup(kid).await {
             return Ok(k);
         }
@@ -91,16 +92,16 @@ impl CoseKeyCache {
         KEY_REFRESH_MIN_INTERVAL.min(self.max_age)
     }
 
-    async fn lookup(&self, kid: &[u8]) -> Option<VerifyingKey> {
-        self.cache.read().await.keys.get(kid).copied()
+    async fn lookup(&self, kid: &[u8]) -> Option<IdentityKey> {
+        self.cache.read().await.keys.get(kid).cloned()
     }
 
     /// A hit only counts while the set it came from is younger than `max_age`.
-    async fn fresh_lookup(&self, kid: &[u8]) -> Option<VerifyingKey> {
+    async fn fresh_lookup(&self, kid: &[u8]) -> Option<IdentityKey> {
         let cache = self.cache.read().await;
         let fresh = cache.last_fetch.is_some_and(|t| t.elapsed() < self.max_age);
         if fresh {
-            cache.keys.get(kid).copied()
+            cache.keys.get(kid).cloned()
         } else {
             None
         }
@@ -146,7 +147,8 @@ impl CoseKeyCache {
         let mut cache = self.cache.write().await;
         match fetched {
             Ok(keys) => {
-                nanotdf::info!("Refreshed COSE key set ({} keys)", keys.len());
+                let names: Vec<String> = keys.iter().map(|(kid, k)| describe(kid, k)).collect();
+                nanotdf::info!("Refreshed COSE key set: {}", names.join(", "));
                 cache.keys = keys.into_iter().collect();
                 cache.last_fetch = Some(Instant::now());
                 cache.last_failed = None;
@@ -159,7 +161,7 @@ impl CoseKeyCache {
         }
     }
 
-    async fn fetch(&self, url: &str) -> Result<Vec<(Vec<u8>, VerifyingKey)>, VerifyError> {
+    async fn fetch(&self, url: &str) -> Result<Vec<(Vec<u8>, IdentityKey)>, VerifyError> {
         let resp = self.http.get(url).send().await.map_err(|e| {
             nanotdf::warn!("cose-keys GET {url}: {e}");
             VerifyError::KeySet
@@ -180,7 +182,14 @@ impl CoseKeyCache {
     }
 }
 
-pub fn parse_cose_key_set(bytes: &[u8]) -> Result<Vec<(Vec<u8>, VerifyingKey)>, String> {
+/// `ML-DSA-87 kid 3f2a…`: which keys this process has loaded, for a rotation.
+fn describe(kid: &[u8], key: &IdentityKey) -> String {
+    let short = hex::encode(&kid[..kid.len().min(8)]);
+    format!("{} kid {short}", key.alg_name())
+}
+
+/// Entries this server can't use are skipped, so identity may publish others.
+pub fn parse_cose_key_set(bytes: &[u8]) -> Result<Vec<(Vec<u8>, IdentityKey)>, String> {
     let value: Value = ciborium::de::from_reader(bytes).map_err(|e| e.to_string())?;
     let Value::Array(entries) = value else {
         return Err("key set is not a CBOR array".into());
@@ -194,14 +203,14 @@ pub fn parse_cose_key_set(bytes: &[u8]) -> Result<Vec<(Vec<u8>, VerifyingKey)>, 
                 continue;
             }
         };
-        match p256_from_cose_key(&key) {
+        match IdentityKey::from_cose_key(&key) {
             Ok(vk) if !key.key_id.is_empty() => out.push((key.key_id.clone(), vk)),
             Ok(_) => nanotdf::warn!("Skipping COSE key without kid"),
-            Err(e) => nanotdf::warn!("Skipping non-P-256 COSE key: {e}"),
+            Err(e) => nanotdf::warn!("Skipping unusable COSE key: {e}"),
         }
     }
     if out.is_empty() {
-        return Err("no usable P-256 keys in key set".into());
+        return Err("no usable keys in key set".into());
     }
     Ok(out)
 }
@@ -278,14 +287,14 @@ mod tests {
         let keys = parse_cose_key_set(&bytes).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].0, b"kid-1".to_vec());
-        assert_eq!(keys[0].1, vk);
+        assert_eq!(keys[0].1, vk.into());
     }
 
     #[tokio::test]
     async fn static_keys_resolve() {
         let (_, vk) = keypair();
         let cache = CoseKeyCache::with_static_keys(vec![(b"kid-1".to_vec(), vk)]);
-        assert_eq!(cache.resolve(b"kid-1").await.unwrap(), vk);
+        assert_eq!(cache.resolve(b"kid-1").await.unwrap(), vk.into());
         assert_eq!(
             cache.resolve(b"missing").await.unwrap_err(),
             VerifyError::UnknownKid
@@ -334,7 +343,7 @@ mod tests {
         // Within the cooldown a miss fails fast; after it, the next miss
         // fetches again and recovers.
         tokio::time::sleep(FAILED_FETCH_COOLDOWN + Duration::from_millis(100)).await;
-        assert_eq!(cache.resolve(b"kid-1").await.unwrap(), vk);
+        assert_eq!(cache.resolve(b"kid-1").await.unwrap(), vk.into());
     }
 
     fn key_set_bytes(kid: &[u8]) -> Vec<u8> {
@@ -452,5 +461,104 @@ mod tests {
             "8 concurrent misses issued {} fetches; expected single-flight",
             got.len()
         );
+    }
+
+    /// The run-up set lists ES256 and ML-DSA-87; an entry this server can't
+    /// use beside them is skipped. After the cutover only ML-DSA-87 is listed.
+    #[test]
+    fn a_set_may_mix_algorithms() {
+        use crate::modules::authzen::identity_key::test_support::{
+            PQ_KID, ml_dsa_cose_key, ml_dsa_keypair,
+        };
+        let (_, vk) = keypair();
+        let point = vk.to_sec1_point(false);
+        let es = coset::CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            point.x().unwrap().to_vec(),
+            point.y().unwrap().to_vec(),
+        )
+        .algorithm(coset::iana::Algorithm::ES256)
+        .key_id(b"kid-1".to_vec())
+        .build();
+        let mut es384 = es.clone();
+        es384.alg = Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES384));
+        es384.key_id = b"kid-2".to_vec();
+        let mut other_akp = ml_dsa_cose_key();
+        other_akp.alg = Some(coset::Algorithm::Assigned(
+            coset::iana::Algorithm::ML_DSA_65,
+        ));
+        let unknown = Value::Map(vec![(Value::Integer(1.into()), Value::Integer(99.into()))]);
+        let encode = |entries: Vec<Value>| {
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&Value::Array(entries), &mut bytes).unwrap();
+            bytes
+        };
+        let pq = ml_dsa_cose_key().to_cbor_value().unwrap();
+        let set = encode(vec![
+            es.to_cbor_value().unwrap(),
+            pq.clone(),
+            es384.to_cbor_value().unwrap(),
+            other_akp.to_cbor_value().unwrap(),
+            unknown.clone(),
+        ]);
+        let pq_entry = (PQ_KID.to_vec(), ml_dsa_keypair().1);
+        assert_eq!(
+            parse_cose_key_set(&set).unwrap(),
+            vec![(b"kid-1".to_vec(), vk.into()), pq_entry.clone()]
+        );
+        assert_eq!(
+            parse_cose_key_set(&encode(vec![pq])).unwrap(),
+            vec![pq_entry]
+        );
+        assert!(parse_cose_key_set(&encode(vec![unknown])).is_err());
+    }
+
+    /// Once identity stops listing a key, its tokens stop verifying when the
+    /// cached set ages out: no setting is needed to refuse ES256 afterwards.
+    #[tokio::test]
+    async fn a_key_dropped_from_the_set_stops_resolving() {
+        use crate::modules::authzen::identity_key::test_support::{PQ_KID, ml_dsa_cose_key};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (_, vk) = keypair();
+        let point = vk.to_sec1_point(false);
+        let es = coset::CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            point.x().unwrap().to_vec(),
+            point.y().unwrap().to_vec(),
+        )
+        .key_id(b"kid-1".to_vec())
+        .build();
+        let encode = |keys: Vec<coset::CoseKey>| {
+            let set = keys
+                .into_iter()
+                .map(|k| k.to_cbor_value().unwrap())
+                .collect();
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&Value::Array(set), &mut bytes).unwrap();
+            bytes
+        };
+        let upstream = MockServer::start().await;
+        for (body, times) in [
+            (encode(vec![es, ml_dsa_cose_key()]), 1),
+            (encode(vec![ml_dsa_cose_key()]), 10),
+        ] {
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .up_to_n_times(times)
+                .mount(&upstream)
+                .await;
+        }
+        let max_age = Duration::from_millis(200);
+        let cache = CoseKeyCache::with_max_age(upstream.uri(), max_age);
+        assert!(cache.resolve(b"kid-1").await.is_ok());
+        assert!(cache.resolve(PQ_KID).await.is_ok());
+        tokio::time::sleep(max_age * 2).await;
+        assert_eq!(
+            cache.resolve(b"kid-1").await.unwrap_err(),
+            VerifyError::UnknownKid
+        );
+        assert!(cache.resolve(PQ_KID).await.is_ok());
     }
 }

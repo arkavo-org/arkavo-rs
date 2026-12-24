@@ -77,7 +77,7 @@ person's request carries no device, so values guarded by the policy's
 `device_rules` (`arkavo-creator/value/publish`) are always denied here.
 
 Every request must be Connect JSON (`Content-Type: application/json`, camelCase
-field names) of at most 64 KiB, with no other fields: `fulfillableObligationFqns` may only be
+field names) of at most 256 KiB, with no other fields: `fulfillableObligationFqns` may only be
 absent or `[]`, and no registered resources. No `Connect-Protocol-Version`
 header is needed. Refusals use Connect's error body: 401
 `unauthenticated` (no or undecodable bearer), 400 `invalid_argument`, 404
@@ -178,6 +178,22 @@ fork's `CWTVerifier` checks `aud` against that value.
 
 The identifier charset is enforced on mapped OpenTDF action names and derived
 attribute values regardless.
+
+## Identity's signing keys
+
+Every token of identity's that arks verifies is checked against its
+`cose-keys` set, by `kid`. Two entry types are used, and others are skipped:
+
+| Entry | Algorithm |
+|---|---|
+| EC2, P-256 | ES256 |
+| AKP (RFC 9964) naming `alg` -50, with only a 2,592-byte `pub` | ML-DSA-87, pure, empty context |
+
+The key decides the algorithm: a token whose protected `alg` is not its key's
+is refused, and an ML-DSA-87 token must have an empty unprotected header.
+The set is read again after 5 minutes, and on an unknown `kid` at most once a
+minute, so a key identity stops listing stops verifying within 5 minutes with
+no restart. Each read logs the algorithm and the start of the `kid` of every key.
 
 ## What is NOT proxied
 

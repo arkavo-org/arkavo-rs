@@ -5,6 +5,7 @@ pub mod cwt_subject;
 pub mod cwt_verify;
 pub mod discovery;
 pub mod facade;
+pub mod identity_key;
 pub mod translate;
 
 #[cfg(test)]

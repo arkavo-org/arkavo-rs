@@ -25,7 +25,8 @@ const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
 const MAX_AUTHENTICATOR_DATA_BYTES: usize = 4096;
 const MAX_CLIENT_DATA_BYTES: usize = 4096;
 const MAX_SIGNATURE_BYTES: usize = 80;
-const MAX_ATTESTATION_BYTES: usize = 4096;
+/// An ML-DSA-87 attestation is about 5 KB; identity guarantees 8,192 at most.
+const MAX_ATTESTATION_BYTES: usize = 16384;
 
 /// WebAuthn authenticator data flags (WebAuthn L2 §6.1).
 const FLAG_UP: u8 = 0x01;
@@ -238,9 +239,6 @@ impl PasskeyVerifier {
                 "credential content type must be \"{CREDENTIAL_CONTENT_TYPE}\""
             )));
         }
-        if header.alg != Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256)) {
-            return Err(invalid("credential must be ES256"));
-        }
         if !header.crit.is_empty() {
             return Err(invalid("credential has critical headers"));
         }
@@ -248,11 +246,10 @@ impl PasskeyVerifier {
             VerifyError::KeySet => PasskeyError::Unavailable("identity's key set".into()),
             _ => invalid("credential signed by an unknown key"),
         })?;
-        sign1
-            .verify_signature(b"", |sig, data| {
-                key.verify(data, &Signature::from_slice(sig)?)
-            })
-            .map_err(|_| invalid("credential signature does not verify"))?;
+        key.verify_sign1(&sign1).map_err(|e| match e {
+            VerifyError::UnsupportedAlg => invalid("credential alg is not its key's"),
+            _ => invalid("credential signature does not verify"),
+        })?;
         let payload = sign1
             .payload
             .as_deref()
@@ -776,5 +773,33 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         s.credential = URL_SAFE_NO_PAD.encode(&bytes);
         assert!(v.verify(SIGNED, &s, SUB, &keys, NOW).await.is_err());
+    }
+
+    /// The attestation under identity's ML-DSA-87 key, past the old 4 KB cap.
+    /// The passkey itself stays P-256.
+    #[tokio::test]
+    async fn an_ml_dsa_87_attestation_verifies() {
+        use crate::modules::authzen::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
+        let sign1 = coset::CoseSign1::from_tagged_slice(&attestation("u1", 9)).unwrap();
+        let credential = resign(sign1).to_tagged_vec().unwrap();
+        assert!(credential.len() > 4096);
+        let s = PasskeySignature {
+            credential: URL_SAFE_NO_PAD.encode(credential),
+            ..sign("u1", SIGNED)
+        };
+        let check = |keys: CoseKeyCache, s: PasskeySignature| async move {
+            PasskeyVerifier::new(ISS, Box::new(FakeStatus::held("u1")))
+                .unwrap()
+                .verify(SIGNED, &s, "u1", &keys, NOW)
+                .await
+        };
+        let pq = CoseKeyCache::with_static_keys(vec![(PQ_KID.to_vec(), ml_dsa_keypair().1)]);
+        assert_eq!(check(pq, s.clone()).await, Ok(()));
+        // The same kid naming an ES256 key.
+        let es = CoseKeyCache::with_static_keys(vec![(PQ_KID.to_vec(), keypair().1)]);
+        assert_eq!(
+            check(es, s).await,
+            Err(invalid("credential alg is not its key's"))
+        );
     }
 }

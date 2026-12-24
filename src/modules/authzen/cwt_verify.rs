@@ -6,12 +6,11 @@
 #![allow(dead_code)]
 
 use crate::modules::authzen::cwt_subject::{Aud, DecodedClaims};
+use crate::modules::authzen::identity_key::IdentityKey;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1, TaggedCborSerializable};
-use p256::ecdsa::signature::Verifier;
-use p256::ecdsa::{Signature, VerifyingKey};
 use std::collections::HashSet;
 
 const CWT_TAG_PREFIX: [u8; 2] = [0xD8, 0x3D];
@@ -63,10 +62,10 @@ pub fn header_kid(token_b64: &str) -> Result<Vec<u8>, VerifyError> {
     Ok(sign1.protected.header.key_id.clone())
 }
 
-/// Verify unpadded-base64url CWT (tag 61 + COSE_Sign1 ES256).
+/// Verify unpadded-base64url CWT (tag 61 + COSE_Sign1 under identity's key).
 pub fn verify_header_token(
     token_b64: &str,
-    key: &VerifyingKey,
+    key: &IdentityKey,
     opts: VerifyOpts<'_>,
 ) -> Result<DecodedClaims, VerifyError> {
     let bytes = URL_SAFE_NO_PAD
@@ -77,7 +76,7 @@ pub fn verify_header_token(
 
 pub fn verify_tagged_bytes(
     bytes: &[u8],
-    key: &VerifyingKey,
+    key: &IdentityKey,
     opts: VerifyOpts<'_>,
 ) -> Result<DecodedClaims, VerifyError> {
     let inner = bytes
@@ -85,7 +84,10 @@ pub fn verify_tagged_bytes(
         .ok_or(VerifyError::Malformed)?;
     let sign1 = parse_sign1(inner)?;
     match sign1.protected.header.alg {
-        Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256)) => {}
+        // Which of the two is the key's to say (`verify_sign1`).
+        Some(coset::Algorithm::Assigned(
+            coset::iana::Algorithm::ES256 | coset::iana::Algorithm::ML_DSA_87,
+        )) => {}
         _ => return Err(VerifyError::UnsupportedAlg),
     }
     // RFC 9052 3.1: a recipient MUST reject a message carrying a `crit` label
@@ -111,19 +113,7 @@ pub fn verify_tagged_bytes(
     {
         return Err(VerifyError::UnknownKid);
     }
-    sign1
-        .verify_signature(b"", |sig, data| {
-            let sig = Signature::from_slice(sig).map_err(|_| ())?;
-            // Deliberately accept both low-S and high-S. ECDSA does not mandate
-            // low-S (that is a BIP-62 convention) and the RustCrypto signer does
-            // not normalize, so rejecting high-S would reject tokens this repo's
-            // own minter produces. The consequence is that a token is malleable
-            // into a byte-distinct form with identical claims, so replay and
-            // dedup MUST key on `cti` (required non-empty above), never on the
-            // token string or its hash.
-            key.verify(data, &sig).map_err(|_| ())
-        })
-        .map_err(|_| VerifyError::Signature)?;
+    key.verify_sign1(&sign1)?;
     let payload = sign1.payload.as_deref().ok_or(VerifyError::Malformed)?;
     let claims = parse_claims(payload)?;
     if let Some(want) = opts.expected_iss
@@ -411,8 +401,8 @@ fn cbor_to_json(v: &Value) -> serde_json::Value {
 pub mod test_support {
     use super::*;
     use coset::{CoseSign1Builder, HeaderBuilder, iana};
-    use p256::ecdsa::SigningKey;
     use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
     pub fn keypair() -> (SigningKey, VerifyingKey) {
         let sk = SigningKey::from_slice(&[0x17u8; 32]).expect("scalar");
@@ -531,7 +521,7 @@ mod tests {
     #[test]
     fn verify_roundtrip() {
         let (sk, vk) = keypair();
-        let claims = verify_header_token(&token(&sk), &vk, opts()).unwrap();
+        let claims = verify_header_token(&token(&sk), &vk.into(), opts()).unwrap();
         assert_eq!(claims.sub, "arkavo:u1");
         assert_eq!(claims.cti, vec![7u8; 16]);
         match claims.aud {
@@ -548,7 +538,7 @@ mod tests {
         let inner = &raw[2..];
         let b64 = URL_SAFE_NO_PAD.encode(inner);
         assert!(matches!(
-            verify_header_token(&b64, &vk, opts()),
+            verify_header_token(&b64, &vk.into(), opts()),
             Err(VerifyError::Malformed)
         ));
     }
@@ -568,7 +558,7 @@ mod tests {
         );
         // exp == now - 60 → Expired (union uses <=)
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::Expired)
         ));
     }
@@ -587,7 +577,7 @@ mod tests {
             &[1u8; 16],
         );
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::Malformed)
         ));
     }
@@ -613,7 +603,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::MissingClaim("cti"))
         ));
     }
@@ -625,7 +615,7 @@ mod tests {
         let mut o = opts();
         o.expected_kid = Some(b"other");
         assert!(matches!(
-            verify_header_token(&t, &vk, o),
+            verify_header_token(&t, &vk.into(), o),
             Err(VerifyError::UnknownKid)
         ));
     }
@@ -644,7 +634,7 @@ mod tests {
             &[1u8; 16],
         );
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::Audience)
         ));
     }
@@ -675,7 +665,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::DuplicateKey)
         ));
     }
@@ -711,7 +701,7 @@ mod tests {
         let (_, vk) = keypair();
         let (other_sk, _) = super::test_support::other_keypair();
         assert!(matches!(
-            verify_header_token(&token(&other_sk), &vk, opts()),
+            verify_header_token(&token(&other_sk), &vk.into(), opts()),
             Err(VerifyError::Signature)
         ));
     }
@@ -725,7 +715,7 @@ mod tests {
             .build();
         let t = super::test_support::mint_with_protected(&sk, protected, base_entries());
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::UnsupportedAlg)
         ));
     }
@@ -738,7 +728,7 @@ mod tests {
             .build();
         let t = super::test_support::mint_with_protected(&sk, protected, base_entries());
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::MissingProtectedKid)
         ));
     }
@@ -753,7 +743,7 @@ mod tests {
         );
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::Issuer)
         ));
     }
@@ -769,7 +759,7 @@ mod tests {
             .build();
         let t = super::test_support::mint_with_protected(&sk, protected, base_entries());
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::UnsupportedCritical)
         ));
     }
@@ -790,7 +780,7 @@ mod tests {
                 .build();
             let t = super::test_support::mint_with_protected(&sk, protected, base_entries());
             assert!(matches!(
-                verify_header_token(&t, &vk, opts()),
+                verify_header_token(&t, &vk.into(), opts()),
                 Err(VerifyError::ContentType)
             ));
         }
@@ -824,7 +814,7 @@ mod tests {
         let mut out = CWT_TAG_PREFIX.to_vec();
         out.extend_from_slice(&sign1.to_vec().unwrap());
         assert!(matches!(
-            verify_header_token(&URL_SAFE_NO_PAD.encode(out), &vk, opts()),
+            verify_header_token(&URL_SAFE_NO_PAD.encode(out), &vk.into(), opts()),
             Err(VerifyError::ContentType)
         ));
     }
@@ -851,7 +841,7 @@ mod tests {
                 base_entries(),
             );
             assert!(matches!(
-                verify_header_token(&t, &vk, opts()),
+                verify_header_token(&t, &vk.into(), opts()),
                 Err(VerifyError::Typ)
             ));
         }
@@ -869,7 +859,7 @@ mod tests {
         ));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::NotYetValid)
         ));
     }
@@ -883,7 +873,7 @@ mod tests {
             Value::Integer((NOW - 3600).into()),
         ));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
-        assert!(verify_header_token(&t, &vk, opts()).is_ok());
+        assert!(verify_header_token(&t, &vk.into(), opts()).is_ok());
     }
 
     // --- NumericDate may be a CBOR float (RFC 8392) ---
@@ -895,7 +885,8 @@ mod tests {
         e[3] = (Value::Integer(4.into()), Value::Float((NOW + 3600) as f64));
         e[4] = (Value::Integer(6.into()), Value::Float(NOW as f64));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
-        let claims = verify_header_token(&t, &vk, opts()).expect("float NumericDate is valid");
+        let claims =
+            verify_header_token(&t, &vk.into(), opts()).expect("float NumericDate is valid");
         assert_eq!(claims.exp, (NOW + 3600) as u64);
         assert_eq!(claims.iat, NOW as u64);
     }
@@ -920,7 +911,7 @@ mod tests {
             )]),
         ));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
-        let claims = verify_header_token(&t, &vk, opts()).expect("must not panic");
+        let claims = verify_header_token(&t, &vk.into(), opts()).expect("must not panic");
         let p = claims.arkavo_patreon.expect("patreon present");
         assert_eq!(p["huge"], serde_json::json!("-9223372036854775809"));
     }
@@ -937,7 +928,7 @@ mod tests {
             )]),
         ));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
-        let claims = verify_header_token(&t, &vk, opts()).expect("float value is valid");
+        let claims = verify_header_token(&t, &vk.into(), opts()).expect("float value is valid");
         let p = claims.arkavo_patreon.expect("patreon present");
         assert_eq!(p["verified_at"].as_f64(), Some(1779996400.5));
     }
@@ -949,7 +940,7 @@ mod tests {
         e.push((Value::Integer(5.into()), Value::Text("1900086400".into())));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
         assert!(
-            verify_header_token(&t, &vk, opts()).is_err(),
+            verify_header_token(&t, &vk.into(), opts()).is_err(),
             "a present-but-unparseable nbf must fail closed, not be ignored"
         );
     }
@@ -961,7 +952,7 @@ mod tests {
         e[5] = (Value::Integer(7.into()), Value::Bytes(Vec::new()));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::MissingClaim("cti"))
         ));
     }
@@ -973,7 +964,7 @@ mod tests {
         e[1] = (Value::Integer(2.into()), Value::Text(String::new()));
         let t = super::test_support::mint_with_protected(&sk, es256_header(), e);
         assert!(matches!(
-            verify_header_token(&t, &vk, opts()),
+            verify_header_token(&t, &vk.into(), opts()),
             Err(VerifyError::MissingClaim("sub"))
         ));
     }
@@ -1002,8 +993,8 @@ mod tests {
         out.extend_from_slice(&sign1.to_vec().unwrap());
         let malleated = URL_SAFE_NO_PAD.encode(out);
         assert_ne!(malleated, t, "malleation must produce a distinct token");
-        let a = verify_header_token(&t, &vk, opts()).unwrap();
-        let b = verify_header_token(&malleated, &vk, opts()).unwrap();
+        let a = verify_header_token(&t, &vk.into(), opts()).unwrap();
+        let b = verify_header_token(&malleated, &vk.into(), opts()).unwrap();
         assert_eq!(a.cti, b.cti);
     }
 
@@ -1020,7 +1011,7 @@ mod tests {
         out.extend_from_slice(&sign1.to_tagged_vec().unwrap());
         let tagged = URL_SAFE_NO_PAD.encode(out);
         assert_ne!(tagged, t);
-        let claims = verify_header_token(&tagged, &vk, opts())
+        let claims = verify_header_token(&tagged, &vk.into(), opts())
             .expect("61(18(COSE_Sign1)) is RFC 8392 legal");
         assert_eq!(claims.sub, "arkavo:u1");
     }
@@ -1051,7 +1042,11 @@ mod tests {
     fn agent_marker_false_for_plain_person() {
         let (sk, vk) = keypair();
         let t = mint_map(&sk, KID, base_entries_with(vec![]));
-        assert!(!verify_header_token(&t, &vk, opts()).unwrap().agent_marker);
+        assert!(
+            !verify_header_token(&t, &vk.into(), opts())
+                .unwrap()
+                .agent_marker
+        );
     }
 
     #[test]
@@ -1085,7 +1080,9 @@ mod tests {
         for (k, v) in cases {
             let t = mint_map(&sk, KID, base_entries_with(vec![(k.clone(), v)]));
             assert!(
-                verify_header_token(&t, &vk, opts()).unwrap().agent_marker,
+                verify_header_token(&t, &vk.into(), opts())
+                    .unwrap()
+                    .agent_marker,
                 "{k:?}"
             );
         }
@@ -1110,7 +1107,12 @@ mod tests {
         let device = npe(vec![("type", "device"), ("class", "attested")]);
         let (sk, vk) = keypair();
         let claims = |extra: Vec<(Value, Value)>| {
-            verify_header_token(&mint_map(&sk, KID, base_entries_with(extra)), &vk, opts()).unwrap()
+            verify_header_token(
+                &mint_map(&sk, KID, base_entries_with(extra)),
+                &vk.into(),
+                opts(),
+            )
+            .unwrap()
         };
         let plain_device = claims(vec![device.clone()]);
         assert!(plain_device.agent_marker);
@@ -1168,5 +1170,46 @@ mod tests {
         for (why, extra) in cases {
             assert!(claims(extra).non_device_agent_marker, "{why}");
         }
+    }
+
+    /// A CWT signed with identity's ML-DSA-87 key passes the same checks, and
+    /// each key verifies only its own algorithm.
+    #[test]
+    fn ml_dsa_87_tokens_verify() {
+        use crate::modules::authzen::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
+        let (sk, vk) = keypair();
+        let (_, pq) = ml_dsa_keypair();
+        let es = token(&sk);
+        let bytes = URL_SAFE_NO_PAD.decode(&es).unwrap();
+        let sign1 = resign(parse_sign1(&bytes[2..]).unwrap());
+        let mut out = CWT_TAG_PREFIX.to_vec();
+        out.extend(sign1.to_vec().unwrap());
+        let t = URL_SAFE_NO_PAD.encode(out);
+
+        let o = VerifyOpts {
+            expected_kid: Some(PQ_KID),
+            ..opts()
+        };
+        assert_eq!(header_kid(&t).unwrap(), PQ_KID);
+        assert_eq!(
+            verify_header_token(&t, &pq, o).unwrap().sub,
+            verify_header_token(&es, &vk.into(), opts()).unwrap().sub
+        );
+        assert!(matches!(
+            verify_header_token(&t, &vk.into(), o),
+            Err(VerifyError::UnsupportedAlg)
+        ));
+        assert!(matches!(
+            verify_header_token(&es, &pq, opts()),
+            Err(VerifyError::UnsupportedAlg)
+        ));
+        let late = VerifyOpts {
+            now: o.now + 1_000_000_000,
+            ..o
+        };
+        assert!(matches!(
+            verify_header_token(&t, &pq, late),
+            Err(VerifyError::Expired)
+        ));
     }
 }
