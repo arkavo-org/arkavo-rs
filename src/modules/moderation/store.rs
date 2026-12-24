@@ -772,7 +772,7 @@ pub mod memory {
 #[cfg(test)]
 mod dynamodb_local {
     use super::*;
-    use crate::modules::moderation::report::{Reason, ValidReport};
+    use crate::modules::moderation::report::{Reason, SignedReport, TargetKind, ValidReport};
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType,
         Projection, ProjectionType, ScalarAttributeType,
@@ -807,8 +807,13 @@ mod dynamodb_local {
                 payload_hash: None,
                 creator_subject: Some("creator-a".into()),
                 app_version: None,
-                note: Some("look".into()),
                 policy_id: None,
+                kind: TargetKind::Recording,
+                payload_size: None,
+                signed: SignedReport {
+                    document: "{}".into(),
+                    record_sha256: "00".repeat(32),
+                },
             },
             "reporter".into(),
             received_at,
@@ -855,7 +860,7 @@ mod dynamodb_local {
         let first = report(100);
         assert_eq!(store.insert(&first).await.unwrap(), Inserted::Created);
         let mut clash = first.clone();
-        clash.note = Some("changed".into());
+        clash.app_version = Some("changed".into());
         match store.insert(&clash).await.unwrap() {
             Inserted::Existing(e) => assert_eq!(*e, first),
             other => panic!("{other:?}"),

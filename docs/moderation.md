@@ -19,7 +19,7 @@ below returns 404, except the suspension read route, which returns 503 (see
 | Transport | HTTPS, `POST https://platform.arkavo.net/moderation/v1/reports`. Not `/ws`: a report is one request with a JSON reply, and `/ws` has no per-request status code. |
 | Signed-out reporters | Refused (401). The product owner decided on 2026-10-02 that reporting requires sign-in (ADR-0043). |
 | Credential | `Authorization: Bearer <session CWT>`, the `identity.arkavo.net` passkey auth token that the app already sends to the KAS. It must carry `aud` `arkavo`. Service-account, `client:` and OIDC access tokens (those with `scope`) are refused; a passkey token renewed through identity's `POST /session/refresh` (it carries `auth_time`) is accepted, and so is any token with an agent marker (`arkavo_npe`, `arkavo_swarm`, `arkavo_state_version` or the `agent` role). |
-| Reporter identity | Taken only from the token's `sub` and stored with the report. The payload has no reporter field, and unknown keys are refused. |
+| Reporter identity | Taken only from the token's `sub` and stored with the report. The signed record names the same account, and any other is refused. |
 | One record per report | Keyed by the report ID with a conditional put. A second report about the same recording is a new record. A resubmission of the same ID by the same account with the same content returns 200 with the original receipt, before any rate limit is applied. Any other reuse of an ID returns 409. |
 | Abuse limits | 10 reports per account per hour and 50 per day, counted in Redis. Over a limit returns 429 with `Retry-After`. Only new reports are counted: a retry of a stored report, or a request that fails because the store is down, uses no quota. If Redis is unreachable, the report is accepted, because losing a report is worse than accepting one more. The body is capped at 64 KiB, which holds any note the viewer accepts. |
 | Retention | 365 days after the report is resolved (`MODERATION_RETENTION_DAYS`), enforced by DynamoDB TTL on `expires_at`. An open report never expires. |
@@ -27,75 +27,88 @@ below returns 404, except the suspension read route, which returns 503 (see
 | Suspensions | `suspend` also records a per-account suspension, read by the OpenTDF platform's `constraints.publishing_status` (opentdf-platform#59) and lifted by a moderator. See [Suspensions](#suspensions) (arkavo-rs#93). |
 | Actions | Takedown and suspend are published to NATS as `moderation.actions.takedown` and `moderation.actions.suspend` for the enforcing services (tdf-iroh-s3#17, authnz-rs#91). They are sent before the report is stored as actioned; if they cannot be delivered, the PATCH returns 503 and the report is unchanged. |
 
-## Report payload (frozen contract)
+## Report format
 
-These are the keys of the viewer's `ModerationReport.jsonPayload()` plus
-`appVersion`, `note` and, since arks 0.13.0, `payloadHash`. Any other key is
-refused.
+The viewer app sends a report as a TDF-JSON document signed with the
+reporter's passkey, the way Creator signs a catalog. Nothing else is accepted.
+At most 64 KiB.
 
-```json
-{
-  "id": "6F9619FF-8B86-D011-B42D-00C04FC964FF",
-  "reasons": ["harassment"],
-  "blockUser": true,
-  "timestamp": "2026-10-02T12:00:00Z",
-  "contentId": "content-1",
-  "payloadHash": "4f8a0c1e…64 lowercase hex…",
-  "blockedPublicID": "creator-subject",
-  "appVersion": "App: Arkavo 3.0 (112)",
-  "note": "optional, up to 1000 characters",
-  "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b"
-}
-```
+**The document.** `tdf` is `json`.
 
-Since 0.19.0 these shapes are accepted too:
+- `payload`: `inline`, `base64`, encrypted, `mimeType`
+  `application/vnd.arkavo.report-note+json`. It seals `{"note": "…" or null}`.
+  arks can't read it.
+- `encryptionInformation.keyAccess`: exactly one, `mlkem-wrapped`, with a
+  `kid`, for a KAS in `MEDIA_KAS_URLS`.
+- The policy: `uuid` is the report's `id` (any case), the one data attribute is
+  `https://arkavo.net/attr/moderation/value/report`, and `dissem` is empty. The
+  platform grants that attribute to the moderator role.
+- `assertions`: exactly one. `id` `report`, `type` `other`, `scope` `tdo`,
+  `appliesToState` `unencrypted`, `statement` `{format: string, schema:
+  urn:arkavo:viewer:report:1, value: <the record's JSON text>}`, `binding`
+  `{method: arkavo-passkey, signature}`.
 
-```json
-{"id": "…", "reasons": ["copyright"], "blockUser": false, "timestamp": "…",
- "contentId": null, "blockedPublicID": null, "payloadHash": null,
- "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b"}
-```
-
-The first names the recording only by its policy uuid. The second is a
-creator asking for their own recording to come down. Its `blockedPublicID`
-is the reporter's own account, and arks stores it with `fromCreator: true`:
-
-```json
-{"id": "…", "reasons": ["other"], "blockUser": false, "timestamp": "…",
- "blockedPublicID": "arkavo:<own account uuid>",
- "policyId": "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b",
- "note": "please take my recording down"}
-```
+**The record.** Strict JSON: no repeated or unknown key, and an absent value is
+left out, never `null`.
 
 | Key | Rule |
 |---|---|
-| `id` | A UUID in any case. It is stored lowercase. |
-| `reasons` | Non-empty, no duplicates, each one of `spam`, `harassment`, `hateSpeech`, `violence`, `adultContent`, `copyright`, `privacy`, `misinformation`, `other`. |
-| `blockUser` | Whether the creator is blocked on the reporter's device. |
-| `timestamp` | RFC 3339; the time the viewer built the report. The server's receive time is the authoritative one. |
-| `contentId`, `blockedPublicID` | Optional, and `null` means absent. When present: 1–256 bytes, with no whitespace or control characters. Both are `null` for a recording imported from Files that has no valid asset ID. |
-| `payloadHash` | Optional (0.13.0); `null` means absent. The recording's payload hash as its catalog entry names it: exactly 64 lowercase hex characters (BLAKE3 of the TDF). Only with `contentId`. A moderator's takedown blocks this hash on the node, which checks that the hash is `blockedPublicID`'s recording. A report without it (older viewers) gets the creator's catalog block instead. |
-| `appVersion` | Optional, up to 128 characters. |
-| `note` | Optional. It is normalised as on the device (ARK-280) and must be at most 1,000 extended grapheme clusters. A note that is empty after normalisation counts as no note. |
-| `policyId` | Optional (0.19.0); `null` means absent. The recording's TDF policy uuid as the viewer read it from the manifest, as a lowercase canonical UUID; any other form is a 400 (`invalid policyId`). It is stored as the reporter asserted it, with nothing checked against a package, and it may be the report's only target. A `takedown` action on the report takes the uuid down (see [Takedowns](#takedowns)). `contentId` is never parsed as a uuid. |
+| `schema` | `arkavo.moderation-report/1` |
+| `id` | Lowercase UUID |
+| `reporter` | The session token's `sub` |
+| `timestamp` | RFC 3339, whole seconds; when the viewer built the report. The server's receive time is the authoritative one |
+| `kind` | `creator`, `recording` or `imported` (a file no catalog names) |
+| `reasons` | Non-empty, no duplicates, each one of `spam`, `harassment`, `hateSpeech`, `violence`, `adultContent`, `copyright`, `privacy`, `misinformation`, `other` |
+| `blockUser` | Whether the creator is blocked on the reporter's device |
+| `appVersion` | Optional, up to 128 characters |
+| `creator`, `contentId` | Optional, 1–256 bytes, no whitespace or control characters. `contentId` is never parsed as a uuid |
+| `payloadHash` | Optional: the BLAKE3 of the recording's TDF, 64 lowercase hex |
+| `payloadSize` | Optional, only with `payloadHash` |
+| `policyId` | Optional, lowercase UUID; only when read from the recording's own manifest. It may be the only target. On its own it takes nothing down (see [Takedowns](#takedowns)) |
+| `sealed` | `{ciphertextHash, policyHash}`: lowercase hex SHA-256 of the decoded `payload.value` and of the decoded policy, so the signature covers the note |
 
-arks adds `fromCreator` to the stored record (0.19.0). It is true when the
-reporter's token `sub` equals `blockedPublicID`, comparing with any `arkavo:`
-prefix removed on both sides, and a UUID compared in any case. It is
-**unverified**, since the reporter writes `blockedPublicID`. It is used only
-for sorting and filtering and triggers nothing. Records stored earlier read
-as `false`.
+**The signature.** Unpadded base64url of `{"assertion": {credentialId,
+authenticatorData, clientDataJSON, signature}, "credential"}`, each value
+unpadded base64url. The WebAuthn challenge is the SHA-256 of the record's bytes.
+`credential` is identity's attestation that the passkey belongs to the account
+(authnz-rs `docs/passkey-credential-attestation.md`). arks checks, in order:
+
+1. the document and the record, and that `reporter` is the session's account;
+2. the attestation: COSE_Sign1 (never tagged 61), ES256, its content type, no
+   `crit`, a key in identity's `cose-keys`, exactly its seven members, `iss` and
+   `rpId`, `iat` not over 60 s ahead;
+3. the assertion: the attested passkey, `webauthn.get`, the challenge, the
+   origin `https://identity.arkavo.net`, not cross-origin, the RP ID hash, user
+   present and verified, a DER ES256 signature;
+4. the passkey's account is the reporter, and identity's
+   `GET /passkeys/credentials/{id}/status` says it is held and not revoked.
 
 | Response | Meaning |
 |---|---|
-| `201 {"id","status":"received","receivedAt"}` | Stored, and moderators notified. |
-| `200` (same body) | The same report was already stored for this account. |
-| `400 {"error"}` | Invalid payload. |
-| `401` | No valid person's session. |
-| `409` | The report ID is already used by a different report. |
-| `413` | Body over 64 KiB. |
-| `429` + `Retry-After` | Over the account's limit. |
-| `503` | Store or key set unavailable. Not stored; the viewer shows Failed. |
+| `201 {"id","status":"received","receivedAt"}` | Stored, and moderators notified |
+| `200` (same body) | A retry: the same `id` with the same record bytes. Answered without asking identity |
+| `401` | No valid person's session |
+| `403` | Signed by another account, or the passkey was revoked |
+| `409` | The report ID is already used by a different report |
+| `413` | Body over 64 KiB |
+| `422` | Not a signed report, a malformed one, or a signature that doesn't verify |
+| `429` + `Retry-After` | Over the account's limit |
+| `503` | The store or identity can't be reached. Not stored |
+
+Nothing is stored, and no rate limit is used, unless every check passes. The
+document is kept exactly as received. Moderators get it as `document`, without
+`manifest.assertions`, and the report without `reporterSubject`, because both
+name the reporter.
+
+A note opens only while the platform's KAS still holds the ML-KEM key it was
+sealed with. Keep each retired key for as long as reports sealed with it are
+kept.
+
+arks adds `fromCreator` to the stored report: true when the reporter's token
+`sub` equals the record's `creator`, comparing with any `arkavo:` prefix removed
+on both sides, and a UUID compared in any case. It is **unverified**, since the
+reporter writes `creator`. It is used only for sorting and filtering and
+triggers nothing.
 
 ## Moderators
 
@@ -124,16 +137,24 @@ suspension.
   get the next page. `fromCreator=true|false` keeps only reports whose
   (unverified) `fromCreator` matches. The filter applies after `limit`, so a
   filtered page can be short or empty and still have a `nextCursor`.
-- `GET /moderation/v1/reports/{id}` returns the full record, including the note
-  and the reporter.
-- `PATCH /moderation/v1/reports/{id}` with `{"status": "...", "actions": [...], "note": "..."}`.
+- `GET /moderation/v1/reports/{id}` returns the report with its `document`,
+  whose note the moderator's app opens. It doesn't name the reporter.
+- `PATCH /moderation/v1/reports/{id}` with `{"status": "...", "actions": [...], "note": "..."}`,
+  and optionally `reviewAttributes` or `verifiedTarget` (below).
 
 Status moves `received → reviewing → actioned | dismissed`. A report can also go
 from `received` straight to `actioned` or `dismissed`. `actioned` and
 `dismissed` are final (409).
 
-- `actioned` needs at least one action. `takedown` needs a reported `contentId`
-  or `policyId` (with `policyId`, it also records a [takedown](#takedowns)),
+- `reviewing` may carry `reviewAttributes`: at most 16 attribute values the
+  moderator's app read from the content's manifest. While the report is in
+  `reviewing`, the platform lets moderators open what they protect (see
+  [Review access](#review-access)). Accepted are Patreon `campaign` and
+  `campaign-tier` values, and the `creator` and `purchase` values of the
+  reported creator; anything else is a 400. Sending `reviewing` again with
+  `reviewAttributes` replaces the list.
+- `actioned` needs at least one action. `takedown` needs a reported recording
+  and usually a `verifiedTarget` (see [Takedowns](#takedowns)),
   and `suspend` needs a reported creator and a `note` in the same request, of
   at most 1,024 characters, which becomes the suspension's reason (identity's
   publishing-suspension API takes no longer reason). A note left by an earlier
@@ -157,6 +178,18 @@ curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/j
   -d '{"status":"actioned","actions":["takedown"],"note":"violates content standard"}' \
   https://platform.arkavo.net/moderation/v1/reports/<id>
 ```
+
+### Review access
+
+`GET /moderation/v1/review-access` tells the OpenTDF platform what moderators
+are reviewing, for its `moderator-review` source. It takes the same service
+token as the [suspension read](#read-get-moderationv1suspensionssubject), from a
+client in `MODERATION_SUSPENSION_READER_IDS`. 200
+`{"attributes": [{"fqn", "reportId"}]}` lists every value that a report in
+`reviewing` names, lowercased, each once with one such report; none is an empty
+list. Over 4,096 values, or a store failure, is a 503, never a partial list.
+Closing the report removes its values, and the platform follows within its
+cache, at most 5 seconds.
 
 ## Report alerts
 
@@ -303,13 +336,14 @@ reports table, because each refresh scans the whole table.
 |---|---|
 | `policyUuid` | Partition key. Lowercase canonical UUID. |
 | `state` | `active` or `lifted`. |
-| `scope` | Always `all`: every package bound to the uuid is refused. The field is kept so that a narrower scope, such as a creator's own, can be added later without a migration. |
+| `scope` | `all`: every package bound to the uuid is refused. `recording`: only the packages in `recordings`. Any other value counts as `all`. |
+| `recordings` | With `recording`: a list of `{payloadHash, policyBindings}`. A policy binding is an HMAC of the policy under the recording's own key, so another package that names the same uuid never matches. |
 | `since` | When the current (or last) takedown began, in Unix seconds. |
 | `reason` | The latest takedown's reason. |
 | `reportId` | Optional. The report that led to the latest takedown. |
 | `payloadHash` | Optional. The `payloadHash` of that report, when a report action made the latest takedown and the report had one. |
 | `reportReasons` | Optional. That report's reason codes, as the report stores them (`["copyright", "spam"]`), when a report action made the latest takedown. |
-| `history` | Append-only list of `{action: takedown\|lift, by, at, reason, reportId?, scope}`. |
+| `history` | Append-only list of `{action: takedown\|lift, by, at, reason, reportId?, scope, payloadHash?}`. |
 
 Rules:
 
@@ -320,6 +354,8 @@ Rules:
   wins, so a direct PUT clears `payloadHash` and `reportReasons`), and the
   history grows. A takedown after a lift starts a new
   `since`.
+- **Scopes.** Recordings under one uuid add up. A takedown of the whole uuid
+  replaces them, and one of a recording never narrows it. A lift ends all of it.
 - **Concurrent writes.** Every write is a read-modify-write guarded by the
   item's `version` (a conditional put). A concurrent change is re-read and
   retried up to 3 times, so no writer loses another's history entry.
@@ -346,11 +382,19 @@ characters.
   default, oldest `since` first. Returns `{"takedowns": [...]}`. This route
   scans the table, so it has no paging. A [takedown reader](#reader-the-catalog-node)
   gets a narrower view of the active list.
-- `PATCH /moderation/v1/reports/{id}` with `takedown`, on a report that has a
-  `policyId`, also records a takedown of that uuid with the report's ID,
-  `payloadHash` (if any) and reason codes. The
-  takedown's reason is the moderator's note, cut to 1,024 characters, or
-  `report <id>` when there is no note. It is written after the action events
+- `PATCH /moderation/v1/reports/{id}` with `takedown`. What a report says about
+  its content is the reporter's word, so the moderator's app names what the
+  moderator opened:
+  `"verifiedTarget": {"payloadHash", "policyId", "policyBindings": [...]}`, read
+  from the manifest it fetched by that hash, with the binding of every key
+  access object (base64, of the 32 bytes or of their hex). `payloadHash` must be
+  the report's, and `policyId` too when the report has one (uuids compare in any
+  case); otherwise 409 and nothing changes. It records a `recording` takedown.
+  This needs `MODERATION_RECORDING_TAKEDOWNS=on`, else 409. Without a
+  `verifiedTarget` it is a 409 too, unless the report has a `policyId` that a
+  moderator has already taken down as a whole with the PUT above. The takedown carries the report's
+  ID, `payloadHash` (if any) and reason codes, and its reason is the moderator's
+  note, cut to 1,024 characters, or `report <id>` when there is no note. It is written after the action events
   are delivered and before the report is stored as actioned. If the takedown
   write fails, the PATCH returns 503 and the report is unchanged, so the
   moderator can retry. If the takedown is written but the report write then
@@ -399,6 +443,7 @@ active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
 
 - `policyId` is the lowercase canonical uuid. Each `policyId` appears at most
   once, because it is the table's partition key, and the list is sorted by it.
+- A `recording` takedown is not listed, because a reader blocks whole uuids.
 - `decidedAt` is the item's `since` in Unix seconds: when the current
   takedown began.
 - `reportId`, `payloadHash` and `reportReasons` are omitted, not null, when
@@ -426,12 +471,12 @@ active takedowns: `state=lifted`, `PUT` and `DELETE` are 403 for it.
 ### Creator requests
 
 A creator who wants their own recording taken down files an ordinary report,
-for a moderator to review: `blockedPublicID` set to their own account, and
+for a moderator to review: `creator` set to their own account, and
 `policyId` set to the recording's policy uuid (see
-[Report payload](#report-payload-frozen-contract)). arks marks such a report
+[Report format](#report-format)). arks marks such a report
 `fromCreator`, and moderators can list these with `?fromCreator=true`.
 `fromCreator` is **unverified**, because the reporter writes
-`blockedPublicID`. It is a sorting and filtering aid only and triggers
+`creator`. It is a sorting and filtering aid only and triggers
 nothing. A moderator decides with the usual `takedown` action.
 
 ### Refresh
@@ -529,7 +574,11 @@ aws dynamodb update-continuous-backups --region us-east-1 \
 ```
 
 Each item has the attributes `policyUuid` (S), `state` (S, which the refresh
-filters on), `record` (S, the item as JSON) and `version` (N). There is no TTL.
+filters on), `scope` (S), `record` (S, the item as JSON) and `version` (N), and
+with scope `recording` also `policyBindings` (L of S, standard base64). The
+platform's KAS reads the same table and uses `scope` and `policyBindings`; a
+platform that predates them applies every active item to the whole uuid, so turn
+`MODERATION_RECORDING_TAKEDOWNS` on only after it reads them. There is no TTL.
 For DynamoDB Local, run the same `create-table` through the `ddb` alias
 above.
 
@@ -703,6 +752,7 @@ MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
 MODERATION_ALERTS=on                              # off (default) | on: pushes to moderators' phones; needs APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and OWNER_KAS_RELAY_CLIENT_SECRET (docs/owner-kas.md), not OWNER_KAS=on
+MODERATION_RECORDING_TAKEDOWNS=off                # off (default) | on: a takedown may name one recording; needs MODERATION_TAKEDOWNS_TABLE and a platform KAS that reads the scope
 MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 # development only: DynamoDB Local instead of AWS; unset in production
 MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns # set: takedowns on (key release checks); unset: off
 TAKEDOWN_REFRESH_SECS=30                          # at least 1; scan interval
@@ -717,7 +767,9 @@ Each stored report holds:
 
 - the reporter's account ID;
 - the reported creator and recording;
-- the reasons and the optional note;
+- the reasons and the optional note, sealed to the moderators, in the signed
+  document, which is kept whole, with identity's
+  statement of the account and handle the passkey belongs to;
 - the policy uuid the reporter gave, and whether the reporter named their own
   account as the creator (`fromCreator`);
 - whether the reporter blocked the creator;

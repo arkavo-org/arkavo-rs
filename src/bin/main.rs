@@ -1392,7 +1392,14 @@ async fn run(
                     None
                 }
             };
+            let passkeys = moderation::passkey::PasskeyVerifier::new(
+                &s.issuer,
+                Box::new(moderation::passkey::IdentityStatus::new(&s.issuer)),
+            )?;
             moderation::api::router(Arc::new(moderation::api::ModerationState {
+                passkeys,
+                recording_takedowns: s.recording_takedowns,
+                kas_urls: s.kas_urls,
                 store,
                 suspensions: Arc::new(suspensions),
                 suspension_readers: s.suspension_readers,

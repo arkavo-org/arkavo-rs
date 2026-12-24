@@ -1,6 +1,6 @@
 use super::memory::{MemoryPhones, RecordingPusher};
 use super::*;
-use crate::modules::moderation::report::{Reason, ValidReport};
+use crate::modules::moderation::report::{Reason, SignedReport, TargetKind, ValidReport};
 use crate::modules::moderation::store::memory::MemoryReportStore;
 use crate::modules::owner_kas::identity::test_server::{TOKEN_OK, client_config, server};
 
@@ -52,8 +52,13 @@ impl Fixture {
                 payload_hash: None,
                 creator_subject: Some("creator-a".into()),
                 app_version: None,
-                note: Some("look".into()),
                 policy_id: None,
+                kind: TargetKind::Recording,
+                payload_size: None,
+                signed: SignedReport {
+                    document: "{}".into(),
+                    record_sha256: "00".repeat(32),
+                },
             },
             "reporter".into(),
             received_at,

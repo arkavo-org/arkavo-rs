@@ -168,7 +168,7 @@ checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arkavo-rs"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "aes-gcm",
  "async-nats",
@@ -235,7 +235,6 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "twox-hash",
- "unicode-segmentation",
  "url",
  "uuid",
  "webpki-roots",
@@ -5649,12 +5648,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unicode-segmentation"
-version = "1.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "unicode-xid"

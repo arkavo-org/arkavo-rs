@@ -73,7 +73,7 @@ queue stays the source of truth:
 
 ```sh
 curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports?status=received"
-curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports/<id>"    # full record, with note and reporter
+curl -s -H "Authorization: Bearer $CWT" "$ARKS/moderation/v1/reports/<id>"    # the report and its document; only the moderator's app opens the note
 ```
 
 ## 2. Acknowledge it
@@ -129,15 +129,19 @@ The report names the recording by `contentId` and, from viewers on arks
    current node, and the node will refuse it once it requires the key
    (tdf-iroh-s3#76).
 2. Confirm: `curl -s -H "Authorization: Bearer $OP" "$NODE/moderation/blocks"` lists it.
-3. Record the decision:
+3. Record the decision, with the recording you opened as `verifiedTarget`
+   (see [moderation.md](moderation.md#takedowns)):
    ```sh
    curl -s -X PATCH -H "Authorization: Bearer $CWT" -H 'content-type: application/json' \
-     -d '{"status":"actioned","actions":["takedown"],"note":"<what was done, incl. payloadHash>"}' \
+     -d '{"status":"actioned","actions":["takedown"],"note":"<what was done>",
+          "verifiedTarget":{"payloadHash":"<payloadHash>","policyId":"<policy uuid>","policyBindings":["<hash of each key access object>"]}}' \
      "$ARKS/moderation/v1/reports/<id>"
    ```
 
-**Without `payloadHash`** (an older viewer), or when the node refuses the
-hash: block the creator's whole catalog, then record the decision as above.
+**Without `payloadHash`**, or when the node refuses the hash: block the
+creator's whole catalog. arks records no takedown without a verified recording,
+so close the report as `dismissed` with a note saying what was blocked, or as
+`actioned` with `suspend` when the creator is suspended too.
 
 ```sh
 curl -s -X PUT -H "Authorization: Bearer $OP" -H 'content-type: application/json' \

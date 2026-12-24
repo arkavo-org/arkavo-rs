@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "arkavo-rs"
-version = "0.32.0"
+version = "0.33.0"
 edition = "2024"
 rust-version = "1.96"
 
@@ -68,7 +68,6 @@ chrono = "0.4"
 aws-config = { version = "1.5.13", features = ["behavior-version-latest"] }
 # default-features off: the SDKs' "rustls" default pulls the legacy rustls 0.21 client (#135)
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
-unicode-segmentation = "1"
 uuid = { version = "1.11", features = ["v4"] }
 fairplay-wrapper = { path = "crates/fairplay-wrapper", optional = true }
 # stderr scrubbing for the FairPlay SDK's log lines (#83)

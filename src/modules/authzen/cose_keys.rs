@@ -206,7 +206,7 @@ pub fn parse_cose_key_set(bytes: &[u8]) -> Result<Vec<(Vec<u8>, VerifyingKey)>, 
     Ok(out)
 }
 
-fn p256_from_cose_key(key: &coset::CoseKey) -> Result<VerifyingKey, String> {
+pub(crate) fn p256_from_cose_key(key: &coset::CoseKey) -> Result<VerifyingKey, String> {
     use coset::iana::{Ec2KeyParameter, EnumI64};
 
     if key.kty != coset::KeyType::Assigned(coset::iana::KeyType::EC2) {
