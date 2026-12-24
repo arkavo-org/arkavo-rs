@@ -1088,7 +1088,7 @@ mod license_pipeline_tests {
             media_metrics: Arc::new(MediaMetrics::new(None, "media.metrics".to_string(), false)),
             fairplay_certificate_data: None,
             person_tokens: Arc::new(PersonTokenVerifier::new(
-                CoseKeyCache::with_static_keys(vec![]),
+                CoseKeyCache::with_static_keys::<p256::ecdsa::VerifyingKey>(vec![]),
                 "i".into(),
                 "a".into(),
             )),

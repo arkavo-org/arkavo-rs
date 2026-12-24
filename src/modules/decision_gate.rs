@@ -40,8 +40,9 @@ use crate::modules::authzen::cwt_verify::claims_for_routing_unverified;
 use crate::modules::license::person_token::{PASSKEY_AUD, is_person_sub};
 use crate::modules::platform_proxy::{PlatformProxyState, forward};
 
-/// Request body cap for a decision.
-pub const MAX_BODY: usize = 64 * 1024;
+/// Request body cap for a decision. A person token may be 64 KiB and travels
+/// with a device token and others in the entity chain.
+pub const MAX_BODY: usize = 256 * 1024;
 /// Value FQNs per resource.
 pub const MAX_FQNS: usize = 32;
 /// Resources per `GetDecisionMultiResource` (the node's catalog page).

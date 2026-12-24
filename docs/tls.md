@@ -23,11 +23,12 @@ arks logs a warning at startup while it is on. A 1.3-capable client still gets 1
 ### Request header size
 
 The TCP listener caps an HTTP/2 request's header list (every header together,
-so the `Authorization` CWT plus any `X-Entity-Token` device CWTs) at 64 KiB
+so the `Authorization` CWT plus any `X-Entity-Token` device CWTs) at 128 KiB
 (`MAX_HEADER_LIST_BYTES` in `src/bin/main.rs`; hyper's default is 16 KiB). An
 Arkavo CWT names every active Patreon membership with its campaign and tiers,
-about 581 base64 characters each, and identity caps the claim at 75
-memberships (about 44 KB), so 64 KiB leaves room for a device token (#161).
+about 581 base64 characters each. Identity mints person tokens of at most
+65,536 characters and DeviceCheck CWTs of at most 8,192 (ML-DSA-87 signatures
+included), so 128 KiB takes both with room for a DPoP proof (#161).
 A request over the cap is refused by hyper before any handler runs. HTTP/1.1
 already allows hyper's ~400 KiB read buffer; the HTTP/3 listener sets no cap.
 

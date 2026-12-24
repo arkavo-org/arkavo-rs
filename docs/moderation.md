@@ -74,8 +74,9 @@ unpadded base64url. The WebAuthn challenge is the SHA-256 of the record's bytes.
 (authnz-rs `docs/passkey-credential-attestation.md`). arks checks, in order:
 
 1. the document and the record, and that `reporter` is the session's account;
-2. the attestation: COSE_Sign1 (never tagged 61), ES256, its content type, no
-   `crit`, a key in identity's `cose-keys`, exactly its seven members, `iss` and
+2. the attestation: COSE_Sign1 (never tagged 61), signed by identity (ES256 or
+   ML-DSA-87, `docs/platform-proxy.md` "Identity's signing keys"), at most
+   16 KiB, its content type, no `crit`, a key in identity's `cose-keys`, exactly its seven members, `iss` and
    `rpId`, `iat` not over 60 s ahead;
 3. the assertion: the attested passkey, `webauthn.get`, the challenge, the
    origin `https://identity.arkavo.net`, not cross-origin, the RP ID hash, user

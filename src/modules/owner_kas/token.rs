@@ -1,7 +1,7 @@
 //! The receiver's credentials on the owner-KAS routes (arkavo-rs#163).
 //!
 //! - The **owner-KAS token** (authnz-rs#146, `docs/owner-kas-token.md`): CBOR
-//!   tag 61 around a COSE_Sign1 ES256 by identity, protected content type
+//!   tag 61 around a COSE_Sign1 by identity (ES256 or ML-DSA-87), protected content type
 //!   `application/owner-kas+cwt`, payload exactly `iss`, `sub`, `aud`
 //!   (`owner-kas:<route_id>`), `exp`, `iat`, `cti`, `cnf` and
 //!   `arkavo_handle`. A port of authnz-rs's reference `owner_kas_token::verify`.
@@ -33,7 +33,8 @@ pub const SKEW_SECS: i64 = 60;
 const CWT_TAG_PREFIX: [u8; 2] = [0xD8, 0x3D];
 const CROCKFORD: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// A bearer larger than this is not an owner-KAS token.
-const MAX_TOKEN_CHARS: usize = 2048;
+/// Identity guarantees 8,192 characters at most (ML-DSA-87 signature included).
+const MAX_TOKEN_CHARS: usize = 8192;
 
 /// A canonical ULID: 26 uppercase Crockford base-32 characters, the first
 /// `0`–`7`. Never normalized.
@@ -90,7 +91,7 @@ pub struct OwnerKasVerifier {
 }
 
 impl OwnerKasVerifier {
-    /// Steps 1–3 of `docs/owner-kas-token.md`: the tag, ES256, the content
+    /// Steps 1–3 of `docs/owner-kas-token.md`: the tag, the content
     /// type, no `crit`, a `kid` in identity's key set, the signature, exactly
     /// the contract's payload, `iss`, `exp - iat` ≤ 900, and the time.
     ///
@@ -114,8 +115,7 @@ impl OwnerKasVerifier {
             .ok_or(TokenError::Invalid)?;
         let sign1 = coset::CoseSign1::from_slice(inner).map_err(|_| TokenError::Invalid)?;
         let header = &sign1.protected.header;
-        if header.alg != Some(coset::Algorithm::Assigned(iana::Algorithm::ES256))
-            || header.content_type != Some(coset::ContentType::Text(CONTENT_TYPE.into()))
+        if header.content_type != Some(coset::ContentType::Text(CONTENT_TYPE.into()))
             || !header.crit.is_empty()
             || header.key_id.is_empty()
             || !sign1.unprotected.is_empty()
@@ -127,12 +127,7 @@ impl OwnerKasVerifier {
             Err(VerifyError::KeySet) => return Err(TokenError::KeySet),
             Err(_) => return Err(TokenError::Invalid),
         };
-        sign1
-            .verify_signature(b"", |sig, data| {
-                let sig = Signature::from_slice(sig).map_err(|_| ())?;
-                key.verify(data, &sig).map_err(|_| ())
-            })
-            .map_err(|_| TokenError::Invalid)?;
+        key.verify_sign1(&sign1).map_err(|_| TokenError::Invalid)?;
         let t = parse_payload(sign1.payload.as_deref().ok_or(TokenError::Invalid)?)
             .ok_or(TokenError::Invalid)?;
         if t.0 != self.issuer {
@@ -541,5 +536,39 @@ mod tests {
         ));
         assert!(!verify_signed_request(b"{}", &t, NOW));
         assert!(!verify_signed_request(b"not json", &t, NOW));
+    }
+
+    /// Identity's ML-DSA-87 token, over 2,048 characters, verifies; so does
+    /// none under another algorithm's key or past the cap.
+    #[tokio::test]
+    async fn an_ml_dsa_87_token_verifies() {
+        use crate::modules::authzen::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
+        let now = 1_800_000_000;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(Mint::new(ROUTE, now).token())
+            .unwrap();
+        let sign1 = resign(coset::CoseSign1::from_slice(&bytes[2..]).unwrap());
+        let mut out = CWT_TAG_PREFIX.to_vec();
+        out.extend(sign1.to_vec().unwrap());
+        let token = URL_SAFE_NO_PAD.encode(out);
+        assert!((2048..=MAX_TOKEN_CHARS).contains(&token.len()));
+
+        let with = |keys| OwnerKasVerifier {
+            issuer: ISS.into(),
+            keys,
+        };
+        let pq = with(CoseKeyCache::with_static_keys(vec![(
+            PQ_KID.to_vec(),
+            ml_dsa_keypair().1,
+        )]));
+        assert_eq!(pq.verify(&token, now, 0).await.unwrap().route_id, ROUTE);
+        // The same kid naming an ES256 key.
+        let es = with(CoseKeyCache::with_static_keys(vec![(
+            PQ_KID.to_vec(),
+            *identity_key().verifying_key(),
+        )]));
+        assert_eq!(es.verify(&token, now, 0).await, Err(TokenError::Invalid));
+        let long = format!("{token}{}", " ".repeat(MAX_TOKEN_CHARS));
+        assert_eq!(pq.verify(&long, now, 0).await, Err(TokenError::Invalid));
     }
 }
