@@ -66,7 +66,7 @@ policy evaluation stays in the platform, which also authenticates the caller
 | Caller | Method | Request shape |
 |---|---|---|
 | Person (passkey token: `aud` holds `arkavo`, person `sub`, no agent marker) | `GetDecision` only | `entityIdentifier` exactly `{"withRequestToken": true}` (the caller's own access), `action.name` `read` or `publish`, one `resource` with 1–32 `attributeValues.fqns` (each `https://`, ≤ 1024 bytes), optional `ephemeralId` |
-| Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–8 entities (person, up to six devices, environment), `action.name` `read` or `publish`, 1–8 `resources` as above |
+| Service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node) | `GetDecisionMultiResource` only | `entityIdentifier.entityChain` with 1–4 entities (person, up to two devices, environment), `action.name` `read` or `publish`, 1–8 `resources` as above |
 | Anyone else, any other method | — | 404 `unimplemented` |
 
 A person may ask about `publish` so that Creator can offer only the audiences
