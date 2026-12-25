@@ -284,12 +284,12 @@ const WS_SESSION_TOKEN_HEADER: &str = "x-auth-token";
 /// (`arkavo` and the platform), a person subject, no agent marker. A registration
 /// token (no platform audience), a device or purpose token (another audience or a
 /// content type) and a missing header are refused. No passkey session is
-/// required. Returns the token's `exp`, when the connection must end, or the
+/// required. Returns the person, whose `exp` ends the connection, or the
 /// refusal.
-async fn session_token_expiry(
+async fn session_person(
     headers: &HeaderMap,
     verifier: &modules::license::person_token::PersonTokenVerifier,
-) -> Result<i64, Box<axum::response::Response>> {
+) -> Result<modules::license::person_token::Person, Box<axum::response::Response>> {
     let Some(token) = headers.get(WS_SESSION_TOKEN_HEADER) else {
         warn!("/ws handshake refused: no session token");
         return Err((StatusCode::UNAUTHORIZED, "session token required")
@@ -308,7 +308,7 @@ async fn session_token_expiry(
         .verify_token(token, chrono::Utc::now().timestamp())
         .await
     {
-        Ok(person) => Ok(person.exp),
+        Ok(person) => Ok(person),
         Err(e) => {
             warn!("/ws session token refused: {}", e.reason());
             Err((e.status(), e.reason()).into_response().into())
@@ -401,10 +401,11 @@ async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    let deadline = match session_token_expiry(&headers, &state.session_tokens).await {
-        Ok(exp) => deadline_at(exp),
+    let person = match session_person(&headers, &state.session_tokens).await {
+        Ok(person) => person,
         Err(refusal) => return *refusal,
     };
+    let deadline = deadline_at(person.exp);
     // Check for NTDF token in Authorization header
     if let Some(auth_header) = headers.get(AUTHORIZATION)
         && let Ok(auth_str) = auth_header.to_str()
@@ -441,6 +442,10 @@ async fn ws_handler(
                     &kas_private_key,
                     &state.server_state.settings.ntdf_expected_audience,
                 ) {
+                    Ok(claims) if !person.is_account(&claims.sub_id) => {
+                        warn!("NTDF token refused: not the session's account");
+                        return (StatusCode::UNAUTHORIZED, "Invalid NTDF token").into_response();
+                    }
                     Ok(claims) => {
                         info!("NTDF token validated");
                         return ws
@@ -3091,7 +3096,7 @@ async fn handle_nats(
     connection_state: Arc<ConnectionState>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // it nanotdf, then do a message, otherwise it is a Flatbuffers event
-    let message_type = if msg.payload[0..3].iter().eq(&[0x4C, 0x31, 0x4C]) {
+    let message_type = if msg.payload.starts_with(b"L1L") {
         MessageType::Nats
     } else {
         MessageType::Event
@@ -3105,6 +3110,12 @@ async fn handle_nats(
     );
     connection_state.outgoing_tx.send(ws_message)?;
     Ok(())
+}
+
+/// Where a client's event `id` is kept: under a prefix of its own, so that no
+/// event reads or writes any other record in Redis.
+fn event_key(id: &[u8]) -> Vec<u8> {
+    [b"event:", id].concat()
 }
 
 async fn handle_event(
@@ -3158,9 +3169,15 @@ async fn handle_event(
                     println!("  Target Type: {:?}", user_event.target_type());
                     println!("  Source ID: {:?}", user_event.source_id());
                     println!("  Target ID: {:?}", user_event.target_id());
-                    let target_id = user_event.target_id().unwrap();
+                    let Some(target_id) = user_event.target_id() else {
+                        error!("User event without a target");
+                        return None;
+                    };
                     // Retrieve the event object from Redis
-                    event_data = match redis_conn.get::<_, Vec<u8>>(target_id.bytes()).await {
+                    event_data = match redis_conn
+                        .get::<_, Vec<u8>>(event_key(target_id.bytes()))
+                        .await
+                    {
                         Ok(data) => {
                             println!("redis target_id: {:?}", target_id);
                             println!("redis data size: {} bytes", data.len());
@@ -3198,14 +3215,10 @@ async fn handle_event(
                         if let (Some(target_id), Some(target_payload)) =
                             (cache_event.target_id(), cache_event.target_payload())
                         {
-                            let target_id_bytes = target_id.bytes();
+                            let key = event_key(target_id.bytes());
                             let target_payload_bytes = target_payload.bytes();
                             redis_conn
-                                .set_ex::<_, _, String>(
-                                    target_id_bytes,
-                                    target_payload_bytes,
-                                    ttl as u64,
-                                )
+                                .set_ex::<_, _, String>(key, target_payload_bytes, ttl as u64)
                                 .await
                                 .map_err(|e| {
                                     error!("Failed to cache data in Redis: {}", e);
@@ -3218,10 +3231,10 @@ async fn handle_event(
                     } else if let (Some(target_id), Some(target_payload)) =
                         (cache_event.target_id(), cache_event.target_payload())
                     {
-                        let target_id_bytes = target_id.bytes();
+                        let key = event_key(target_id.bytes());
                         let target_payload_bytes = target_payload.bytes();
                         redis_conn
-                            .set::<_, _, String>(target_id_bytes, target_payload_bytes)
+                            .set::<_, _, String>(key, target_payload_bytes)
                             .await
                             .map_err(|e| {
                                 error!("Failed to cache data in Redis: {}", e);
@@ -3638,7 +3651,7 @@ mod ws_session_token_tests {
     }
 
     async fn status(token: Option<&str>) -> Option<StatusCode> {
-        session_token_expiry(&headers(token), &verifier())
+        session_person(&headers(token), &verifier())
             .await
             .err()
             .map(|r| r.status())
@@ -3655,8 +3668,8 @@ mod ws_session_token_tests {
     async fn the_connection_ends_with_its_token() {
         let exp = chrono::Utc::now().timestamp() + 1800;
         let live = session(exp, &["arkavo", PLATFORM], KID);
-        let got = session_token_expiry(&headers(Some(&live)), &verifier()).await;
-        assert_eq!(got.unwrap(), exp);
+        let got = session_person(&headers(Some(&live)), &verifier()).await;
+        assert_eq!(got.unwrap().exp, exp);
         let left = deadline_at(exp) - tokio::time::Instant::now();
         assert!((1795..=1800).contains(&left.as_secs()), "{left:?}");
         // Past what the clock can hold: far off, not a panic.
@@ -3727,7 +3740,7 @@ mod ws_session_token_tests {
         let mut h = headers(None);
         h.insert(AUTHORIZATION, "NTDF abc".parse().unwrap());
         assert_eq!(
-            session_token_expiry(&h, &verifier())
+            session_person(&h, &verifier())
                 .await
                 .err()
                 .map(|r| r.status()),
@@ -3793,6 +3806,7 @@ mod ws_text_message_tests {
     use modules::authzen::cose_keys::CoseKeyCache;
     use modules::authzen::cwt_verify::test_support::{keypair, mint_map};
     use modules::license::person_token::PersonTokenVerifier;
+    use std::collections::HashMap;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     const ISS: &str = "https://identity.test";
@@ -3830,9 +3844,100 @@ mod ws_text_message_tests {
         (url, rx)
     }
 
+    const ACCOUNT: &str = "9b1d3c5e-0000-4000-8000-000000000001";
+
+    /// This process's KAS key, set up on first use.
+    fn kas_key() -> p256::PublicKey {
+        let keys = KAS_KEYS.get_or_init(|| {
+            let key = SecretKey::from_bytes(&[5u8; 32].into()).unwrap();
+            Arc::new(KasKeys {
+                public_key: key.public_key().to_sec1_point(true).as_bytes().to_vec(),
+                private_key: key.to_bytes().to_vec(),
+            })
+        });
+        PublicKey::from_sec1_bytes(&keys.public_key).unwrap()
+    }
+
+    /// An `Authorization` header whose NTDF token names `account`.
+    fn ntdf_header(account: &str) -> String {
+        let id = *uuid::Uuid::parse_str(account).unwrap().as_bytes();
+        let aud = load_config().unwrap().ntdf_expected_audience;
+        ntdf_token::test_support::mint(&kas_key(), id, &aud)
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Opens `/ws` with a session token and, when given, an `Authorization`;
+    /// the error is the refusal's status.
+    async fn open(
+        addr: std::net::SocketAddr,
+        session: &str,
+        authorization: Option<&str>,
+    ) -> Result<Client, u16> {
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        let h = request.headers_mut();
+        h.insert(WS_SESSION_TOKEN_HEADER, session.parse().unwrap());
+        if let Some(a) = authorization {
+            h.insert(AUTHORIZATION, a.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((client, _)) => Ok(client),
+            Err(Error::Http(r)) => Err(r.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Sends `texts`, waits until the server has handled them, and returns
+    /// the first `expected` subjects subscribed to; more than that fails.
+    async fn subjects_after(
+        mut client: Client,
+        texts: &[String],
+        subjects: &mut mpsc::UnboundedReceiver<String>,
+        expected: usize,
+    ) -> std::collections::BTreeSet<String> {
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        for t in texts {
+            client.send(Frame::text(t.clone())).await.unwrap();
+        }
+        // Messages are handled in order, so this answer follows the texts.
+        client.send(Frame::binary(vec![0x02])).await.unwrap();
+        let wait = Duration::from_secs(5);
+        let answer = tokio::time::timeout(wait, client.next()).await;
+        assert_eq!(answer.unwrap().unwrap().unwrap().into_data()[0], 0x02);
+        let mut got = std::collections::BTreeSet::new();
+        for _ in 0..expected {
+            let subject = tokio::time::timeout(wait, subjects.recv()).await;
+            got.insert(subject.unwrap().unwrap());
+        }
+        let more = tokio::time::timeout(Duration::from_millis(200), subjects.recv()).await;
+        assert!(more.is_err(), "also subscribed to {more:?}");
+        got
+    }
+
+    /// Text a client might send to name another subject: a JWT and plain JSON.
+    fn texts() -> Vec<String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let part = |json: &str| URL_SAFE_NO_PAD.encode(json);
+        let claims = r#"{"sub":"someone-else","age":"Verified 18+"}"#;
+        vec![
+            format!(
+                "{}.{}.{}",
+                part(r#"{"alg":"ES256","typ":"JWT"}"#),
+                part(claims),
+                part("no signature")
+            ),
+            claims.to_string(),
+        ]
+    }
+
     /// Serves the real `/ws` route; returns its address and a session token it takes.
     async fn serve(nats_url: &str) -> (std::net::SocketAddr, String) {
         use ciborium::value::Value as Cbor;
+        kas_key();
         let (sk, vk) = keypair();
         let exp = chrono::Utc::now().timestamp() + 1800;
         let text = |t: &str| Cbor::Text(t.into());
@@ -3842,7 +3947,7 @@ mod ws_text_message_tests {
             b"kid-1",
             vec![
                 (int(1), text(ISS)),
-                (int(2), text("arkavo:9b1d3c5e-0000-4000-8000-000000000001")),
+                (int(2), text(&format!("arkavo:{ACCOUNT}"))),
                 (int(3), Cbor::Array(vec![text("arkavo"), text(PLATFORM)])),
                 (int(4), int(exp)),
                 (int(6), int(exp - 3600)),
@@ -3876,61 +3981,257 @@ mod ws_text_message_tests {
 
     #[tokio::test]
     async fn a_text_message_subscribes_to_nothing() {
-        use base64::Engine;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        use tokio_tungstenite::tungstenite::{Message as Client, client::IntoClientRequest};
         let (nats_url, mut subjects) = nats().await;
         let (addr, session) = serve(&nats_url).await;
-        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert(WS_SESSION_TOKEN_HEADER, session.parse().unwrap());
-        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-
-        let part = |json: &str| URL_SAFE_NO_PAD.encode(json);
-        let jwt = format!(
-            "{}.{}.{}",
-            part(r#"{"alg":"ES256","typ":"JWT"}"#),
-            part(r#"{"sub":"someone-else","age":"Verified 18+"}"#),
-            part("no signature")
-        );
-        client.send(Client::text(jwt)).await.unwrap();
-        // Answered after the text was handled, so the text has had its effect.
-        client.send(Client::binary(vec![0x02])).await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), subjects.recv());
-        assert_eq!(
-            first.await.unwrap().unwrap(),
-            load_config().unwrap().nats_subject
-        );
-        let more = tokio::time::timeout(Duration::from_millis(500), subjects.recv()).await;
-        assert!(more.is_err(), "also subscribed to {more:?}");
+        let client = open(addr, &session, None).await.unwrap();
+        let got = subjects_after(client, &texts(), &mut subjects, 1).await;
+        assert_eq!(got, [load_config().unwrap().nats_subject].into());
     }
 
-    /// No connection carries the claim the attribute rule decides on, so
-    /// nothing under it is released.
+    /// With an NTDF token for the session's own account, the connection also
+    /// gets that account's subject, and text still adds nothing.
     #[tokio::test]
-    async fn the_attribute_rule_refuses() {
+    async fn an_ntdf_token_adds_its_accounts_subject() {
+        let (nats_url, mut subjects) = nats().await;
+        let (addr, session) = serve(&nats_url).await;
+        let token = ntdf_header(ACCOUNT);
+        let client = open(addr, &session, Some(&token)).await.unwrap();
+        let got = subjects_after(client, &texts(), &mut subjects, 2).await;
+        let own = format!("profile.{}", ACCOUNT.replace('-', ""));
+        assert_eq!(got, [load_config().unwrap().nats_subject, own].into());
+    }
+
+    #[tokio::test]
+    async fn an_ntdf_token_for_another_account_is_refused() {
+        let (nats_url, mut subjects) = nats().await;
+        let (addr, session) = serve(&nats_url).await;
+        let token = ntdf_header("9b1d3c5e-0000-4000-8000-000000000002");
+        let refused = open(addr, &session, Some(&token)).await.err();
+        assert_eq!(refused, Some(401));
+        assert!(subjects.try_recv().is_err());
+    }
+
+    /// A NATS message of any length reaches the client under its type.
+    #[tokio::test]
+    async fn a_nats_message_of_any_length_is_forwarded() {
+        for (payload, kind) in [("", 0x06), ("L1", 0x06), ("abc", 0x06), ("L1L", 0x05)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let message = NatsMessage {
+                subject: "s".into(),
+                reply: None,
+                payload: payload.into(),
+                headers: None,
+                status: None,
+                description: None,
+                length: payload.len(),
+            };
+            handle_nats(message, Arc::new(ConnectionState::new(tx)))
+                .await
+                .unwrap();
+            let mut expected = vec![kind];
+            expected.extend(payload.as_bytes());
+            assert_eq!(rx.recv().await.unwrap(), Message::Binary(expected));
+        }
+    }
+
+    /// What `/ws` answers to a rewrap of a NanoTDF with this policy (its type
+    /// byte and body).
+    async fn rewrap_under(policy: Vec<u8>) -> String {
         let (tx, _rx) = mpsc::unbounded_channel();
         let connection = Arc::new(ConnectionState::new(tx));
         *connection.shared_secret_lock.write().unwrap() = Some(vec![1u8; 32]);
-        let locator = |body: &str| {
-            let mut l = vec![0xFF, body.len() as u8];
-            l.extend(body.as_bytes());
-            l
-        };
         let mut nano = b"L1L".to_vec();
         nano.extend(locator("kas.arkavo.net"));
         nano.extend([0x80, 0x05]);
-        nano.push(0x00);
-        nano.extend(locator("5Cqk3ERPToSMuY8UoKJtcmo4fs1iVyQpq6ndzWzpzWezAF1W"));
+        nano.extend(policy);
         nano.extend([0u8; 64]);
         nano.extend([2u8; 33]);
         let answer = handle_rewrap(&connection, &nano, &load_config().unwrap()).await;
         let Some(Message::Binary(body)) = &answer else {
             panic!("not refused: {answer:?}");
         };
-        let body = String::from_utf8_lossy(body);
+        assert_eq!(body[0], MessageType::Error as u8);
+        String::from_utf8_lossy(body).into_owned()
+    }
+
+    fn locator(body: &str) -> Vec<u8> {
+        let mut l = vec![0xFF, body.len() as u8];
+        l.extend(body.as_bytes());
+        l
+    }
+
+    fn contract(id: &str) -> Vec<u8> {
+        [vec![0x00], locator(id)].concat()
+    }
+
+    /// No connection carries the claim the attribute rule decides on, so
+    /// nothing under it is released.
+    #[tokio::test]
+    async fn the_attribute_rule_refuses() {
+        let policy = contract("5Cqk3ERPToSMuY8UoKJtcmo4fs1iVyQpq6ndzWzpzWezAF1W");
+        let body = rewrap_under(policy).await;
         assert!(body.contains("attribute-based access control"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_geofence_rule_refuses() {
+        let policy = contract("5H6sLwXKBv3cdm5VVRxrvA8p5cux2Rrni5CQ4GRyYKo4b9B4");
+        let body = rewrap_under(policy).await;
+        assert!(body.contains("Geofence"), "{body}");
+    }
+
+    /// No connection carries a verified age, so mature content is refused.
+    #[tokio::test]
+    async fn the_rating_rule_refuses_mature_content() {
+        use schemas::metadata_generated::arkavo as meta;
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let level = meta::RatingLevel::severe;
+        let rating = meta::Rating::create(
+            &mut b,
+            &meta::RatingArgs {
+                violent: level,
+                sexual: level,
+                profane: level,
+                substance: level,
+                hate: level,
+                harm: level,
+                mature: level,
+                bully: level,
+            },
+        );
+        let args = meta::MetadataArgs {
+            rating: Some(rating),
+            ..Default::default()
+        };
+        let metadata = Metadata::create(&mut b, &args);
+        b.finish(metadata, None);
+        let body = b.finished_data();
+        let mut policy = vec![0x01];
+        policy.extend((body.len() as u16).to_be_bytes());
+        policy.extend(body);
+        let body = rewrap_under(policy).await;
+        assert!(body.contains("not suitable for age level"), "{body}");
+    }
+
+    /// A Redis stand-in holding `data`, for `GET`, `SET` and `SETEX`.
+    async fn redis(data: Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>>) -> RedisClient {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let data = data.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut read = BufReader::new(read);
+                    let mut line = String::new();
+                    while read.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                        let n: usize = line.trim()[1..].parse().unwrap();
+                        let mut args = Vec::new();
+                        for _ in 0..n {
+                            line.clear();
+                            read.read_line(&mut line).await.unwrap();
+                            let mut arg = vec![0; line.trim()[1..].parse::<usize>().unwrap() + 2];
+                            read.read_exact(&mut arg).await.unwrap();
+                            arg.truncate(arg.len() - 2);
+                            args.push(arg);
+                        }
+                        line.clear();
+                        let answer = match args[0].to_ascii_uppercase().as_slice() {
+                            b"GET" => match data.read().unwrap().get(&args[1]) {
+                                Some(v) => {
+                                    [format!("${}\r\n", v.len()).as_bytes(), v, b"\r\n"].concat()
+                                }
+                                None => b"$-1\r\n".to_vec(),
+                            },
+                            command => {
+                                if command == b"SET" || command == b"SETEX" {
+                                    let value = args.last().unwrap().clone();
+                                    data.write().unwrap().insert(args[1].clone(), value);
+                                }
+                                b"+OK\r\n".to_vec()
+                            }
+                        };
+                        write.write_all(&answer).await.unwrap();
+                    }
+                });
+            }
+        });
+        RedisClient::open(url).unwrap()
+    }
+
+    /// The answer to an event sent by a client.
+    async fn event(redis: &RedisClient, event: Vec<u8>) -> Option<Vec<u8>> {
+        let state = ServerState::new(load_config().unwrap(), redis.clone(), None);
+        let state = Arc::new(state.await.unwrap());
+        let nats = Arc::new(NatsConnection::new("nats://127.0.0.1:1".into()));
+        match handle_event(&state, &event, nats).await? {
+            Message::Binary(body) => Some(body),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn finish(
+        mut b: flatbuffers::FlatBufferBuilder,
+        data_type: EventData,
+        data: flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>,
+    ) -> Vec<u8> {
+        use schemas::event_generated::arkavo as ev;
+        let args = ev::EventArgs {
+            data_type,
+            data: Some(data),
+            ..Default::default()
+        };
+        let event = Event::create(&mut b, &args);
+        b.finish(event, None);
+        b.finished_data().to_vec()
+    }
+
+    fn cache(key: &[u8], value: &[u8], ttl: u32) -> Vec<u8> {
+        use schemas::event_generated::arkavo as ev;
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let args = ev::CacheEventArgs {
+            target_id: Some(b.create_vector(key)),
+            target_payload: Some(b.create_vector(value)),
+            ttl,
+            one_time_access: false,
+        };
+        let data = ev::CacheEvent::create(&mut b, &args).as_union_value();
+        finish(b, EventData::CacheEvent, data)
+    }
+
+    fn read(key: Option<&[u8]>) -> Vec<u8> {
+        use schemas::event_generated::arkavo as ev;
+        let mut b = flatbuffers::FlatBufferBuilder::new();
+        let args = ev::UserEventArgs {
+            target_id: key.map(|k| b.create_vector(k)),
+            ..Default::default()
+        };
+        let data = ev::UserEvent::create(&mut b, &args).as_union_value();
+        finish(b, EventData::UserEvent, data)
+    }
+
+    /// A client's events read and write event keys only, whatever they name.
+    #[tokio::test]
+    async fn events_reach_only_event_keys() {
+        let own = (b"media:session:1".to_vec(), b"arks".to_vec());
+        let data = Arc::new(RwLock::new(HashMap::from([own.clone()])));
+        let redis = redis(data.clone()).await;
+        assert_eq!(event(&redis, read(Some(&own.0))).await, None);
+        for ttl in [0, 60] {
+            let value = format!("ttl {ttl}").into_bytes();
+            let answer = [b"\x06".as_slice(), &value].concat();
+            let cached = event(&redis, cache(&own.0, &value, ttl)).await;
+            assert_eq!(cached, Some(answer.clone()));
+            assert_eq!(data.read().unwrap().get(&own.0), Some(&own.1));
+            assert_eq!(event(&redis, read(Some(&own.0))).await, Some(answer));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_user_event_without_a_target_is_dropped() {
+        let redis = redis(Arc::default()).await;
+        assert_eq!(event(&redis, read(None)).await, None);
     }
 }
 

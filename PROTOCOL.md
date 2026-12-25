@@ -195,7 +195,7 @@ Always refused: it decided on a claim no connection carries.
 
 **Subscriptions:**
 1. Global: `nanotdf.messages` (configurable via `NATS_SUBJECT`)
-2. User-specific: `profile.<sub_id>` (with an NTDF token in `Authorization`)
+2. User-specific: `profile.<sub_id>`, the account id as 32 lowercase hex digits (with an NTDF token in `Authorization`; it must name the session's own account, else 401)
 
 Messages received from NATS are forwarded to WebSocket clients with 0x05 prefix.
 
@@ -211,7 +211,7 @@ Server publishes payload to configured NATS subject. **Max size:** 16MB.
 
 ## Events (0x06)
 
-FlatBuffers-based event system for caching and routing.
+FlatBuffers-based event system for caching and routing. A `target_id` names an event only: the server keeps events apart from its other Redis records.
 
 ### Event Types
 
@@ -224,7 +224,7 @@ Event {
     source_type: "user",
     target_type: "content",
     source_id: <user_id>,
-    target_id: <content_id>  // Redis key
+    target_id: <content_id>  // required
   }
 }
 ```
@@ -237,7 +237,7 @@ Stores encrypted content in Redis:
 Event {
   action: "cache",
   data: CacheEvent {
-    target_id: <redis_key>,
+    target_id: <content_id>,
     target_payload: <encrypted_data>,
     ttl: <seconds>,          // 0 = no expiration
     one_time_access: bool

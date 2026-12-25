@@ -31,6 +31,16 @@ pub struct Person {
     pub token: String,
 }
 
+impl Person {
+    /// Whether `id` is this person's account: `arkavo_account_id`, or without
+    /// one the token's `sub`.
+    pub fn is_account(&self, id: &[u8; 16]) -> bool {
+        let account = self.arkavo_account_id.as_deref().unwrap_or(&self.sub);
+        let account = account.strip_prefix("arkavo:").unwrap_or(account);
+        uuid::Uuid::parse_str(account).is_ok_and(|account| account.as_bytes() == id)
+    }
+}
+
 pub struct PersonTokenVerifier {
     keys: CoseKeyCache,
     issuer: String,
@@ -177,6 +187,36 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {t}")).unwrap(),
         );
         h
+    }
+
+    #[test]
+    fn an_account_is_its_account_id_else_its_subject() {
+        let person = |sub: &str, account: Option<&str>| Person {
+            sub: sub.into(),
+            exp: NOW,
+            entitlements: vec![],
+            iss: ISS.into(),
+            arkavo_account_id: account.map(Into::into),
+            token: String::new(),
+        };
+        let id = *uuid::Uuid::parse_str(SUB).unwrap().as_bytes();
+        let other = "550e8400-e29b-41d4-a716-446655440001";
+        let prefixed = format!("arkavo:{SUB}");
+        for (sub, account, is) in [
+            (SUB, None, true),
+            (prefixed.as_str(), None, true),
+            ("apple:001", Some(SUB), true),
+            ("apple:001", None, false),
+            (other, None, false),
+            (SUB, Some(other), false),
+            (SUB, Some(""), false),
+        ] {
+            assert_eq!(
+                person(sub, account).is_account(&id),
+                is,
+                "{sub} {account:?}"
+            );
+        }
     }
 
     #[tokio::test]
