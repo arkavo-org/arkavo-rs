@@ -9,7 +9,7 @@
 //!   the catalog node decides again at publishing.
 //! - A service client in `AUTHZ_PROXY_SERVICE_CLIENT_IDS` (the catalog node):
 //!   `GetDecisionMultiResource` only, an `entityChain` of at most
-//!   [`MAX_CHAIN_ENTITIES`] entities (person, up to six devices, environment), action `read` or `publish`,
+//!   [`MAX_CHAIN_ENTITIES`] entities (person, up to two devices, environment), action `read` or `publish`,
 //!   1–[`MAX_RESOURCES`] resources of 1–[`MAX_FQNS`] FQNs each.
 //! - Every other method or caller: 404 `unimplemented`.
 //!
@@ -40,15 +40,16 @@ use crate::modules::authzen::cwt_verify::claims_for_routing_unverified;
 use crate::modules::license::person_token::{PASSKEY_AUD, is_person_sub};
 use crate::modules::platform_proxy::{PlatformProxyState, forward};
 
-/// Request body cap for a decision. A person token may be 64 KiB and travels
-/// with a device token and others in the entity chain.
+/// Request body cap for a decision. The entity chain carries up to three
+/// tokens (the person's and two devices'), each up to 65,536 characters.
 pub const MAX_BODY: usize = 256 * 1024;
 /// Value FQNs per resource.
 pub const MAX_FQNS: usize = 32;
 /// Resources per `GetDecisionMultiResource` (the node's catalog page).
 pub const MAX_RESOURCES: usize = 8;
-/// Entities in a service caller's entity chain.
-pub const MAX_CHAIN_ENTITIES: usize = 8;
+/// Entities in a service caller's entity chain: the person, up to two devices
+/// and the environment.
+pub const MAX_CHAIN_ENTITIES: usize = 4;
 /// Length of one value FQN.
 const MAX_FQN_LEN: usize = 1024;
 
@@ -230,7 +231,7 @@ fn service_request(req: &Map<String, Value>) -> Result<(), Refusal> {
         }
         _ => {
             return Err(Refusal::InvalidArgument(
-                "entityChain.entities must hold 1 to 8 entities",
+                "entityChain.entities must hold 1 to 4 entities",
             ));
         }
     }
@@ -591,12 +592,15 @@ mod tests {
         b["resources"] = json!(vec![r; MAX_RESOURCES + 1]);
         assert!(check(&node(), GET_DECISION_MULTI, b).is_err());
         let mut b = node_body();
-        b["entityIdentifier"]["entityChain"]["entities"] =
-            json!(vec![json!({}); MAX_CHAIN_ENTITIES]);
+        b["entityIdentifier"]["entityChain"]["entities"] = json!(vec![json!({}); 4]);
         assert_eq!(check(&node(), GET_DECISION_MULTI, b.clone()), Ok(()));
-        b["entityIdentifier"]["entityChain"]["entities"] =
-            json!(vec![json!({}); MAX_CHAIN_ENTITIES + 1]);
-        assert!(check(&node(), GET_DECISION_MULTI, b).is_err());
+        b["entityIdentifier"]["entityChain"]["entities"] = json!(vec![json!({}); 5]);
+        assert_eq!(
+            check(&node(), GET_DECISION_MULTI, b),
+            Err(Refusal::InvalidArgument(
+                "entityChain.entities must hold 1 to 4 entities"
+            ))
+        );
     }
 
     #[test]

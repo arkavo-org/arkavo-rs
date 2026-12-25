@@ -68,10 +68,9 @@ const MAX_NANOTDF_SIZE: usize = 16 * 1024 * 1024; // 16 MB
 /// The largest header list an HTTP/2 client may send, in bytes (hyper's
 /// default is 16 KiB). An Arkavo CWT names every active Patreon membership
 /// with its campaign and tiers, and travels with DeviceCheck CWTs, so a
-/// heavy patron's headers outgrow 16 KiB (#161). Identity mints person tokens
-/// of at most 64 KiB and DeviceCheck CWTs of at most 8 KiB (ML-DSA-87). HTTP/1.1 already allows
-/// hyper's ~400 KiB read buffer; HTTP/3 (h3 crate) sets no cap.
-const MAX_HEADER_LIST_BYTES: u32 = 128 * 1024;
+/// heavy patron's headers outgrow 16 KiB (#161). Identity mints either of at
+/// most 65,536 characters. HTTP/1.1 already allows hyper's ~400 KiB read buffer; HTTP/3 (h3 crate) sets no cap.
+const MAX_HEADER_LIST_BYTES: u32 = 256 * 1024;
 const NATS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 struct NatsConnection {
@@ -4412,7 +4411,7 @@ mod h2_header_limit_tests {
 
     /// An HTTP/2 request carries a bearer far past hyper's default 16 KiB
     /// header list: a patron's CWT naming many Patreon memberships, with a
-    /// DeviceCheck CWT beside it. Headers past `MAX_HEADER_LIST_BYTES` are
+    /// DeviceCheck CWT as large beside it. Headers past `MAX_HEADER_LIST_BYTES` are
     /// still refused.
     #[tokio::test]
     async fn tls_listener_takes_large_headers_over_h2() {
@@ -4430,7 +4429,7 @@ mod h2_header_limit_tests {
                     "authorization",
                     format!("Bearer {}", "a".repeat(bearer_bytes)),
                 )
-                .header("x-entity-token", "b".repeat(8192))
+                .header("x-entity-token", "b".repeat(64 * 1024))
                 .send()
         };
         let r = send(64 * 1024).await.expect("a 64 KiB bearer is accepted");
