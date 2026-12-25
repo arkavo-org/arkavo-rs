@@ -446,6 +446,49 @@ pub fn validate_ntdf_token(
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use super::*;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+
+    /// An `Authorization` value for a token naming `sub_id`, valid for an hour.
+    pub fn mint(kas: &PublicKey, sub_id: [u8; 16], aud: &str) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = sub_id.to_vec();
+        claims.extend(0x41u64.to_le_bytes()); // flags
+        claims.extend([0; 4]); // no scopes, no attributes
+        claims.push(0); // no dpop_jti
+        claims.extend(now.to_le_bytes());
+        claims.extend((now + 3600).to_le_bytes());
+        claims.extend((aud.len() as u16).to_le_bytes());
+        claims.extend(aud.as_bytes());
+        claims.extend([0; 3]); // no session, device or DID
+
+        let ephemeral = SecretKey::generate();
+        let secret = custom_ecdh(&ephemeral, kas).unwrap();
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&HKDF_SALT), &secret)
+            .expand(b"", &mut key)
+            .unwrap();
+        let sealed = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key))
+            .encrypt(GenericArray::from_slice(&[0u8; 12]), claims.as_slice())
+            .unwrap();
+
+        let locator = |body: &str| [&[0x01, body.len() as u8], body.as_bytes()].concat();
+        let mut nano = b"L1L".to_vec();
+        nano.extend(locator("kas.test"));
+        nano.extend([0x80, 0x05]); // ECDSA binding on P-256; AES-256-GCM, 128-bit tag
+        nano.push(0x00); // remote policy
+        nano.extend(locator("policy.test"));
+        nano.extend([0u8; 64]); // binding
+        nano.extend(ephemeral.public_key().to_sec1_point(true).as_bytes());
+        nano.extend(&(sealed.len() as u32).to_be_bytes()[1..]);
+        nano.extend(&sealed);
+        nano.resize(nano.len().next_multiple_of(4), 0); // Z85 takes whole words
+        format!("NTDF {}", z85::encode(&nano))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

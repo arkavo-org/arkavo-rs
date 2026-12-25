@@ -189,7 +189,7 @@ Contracts are identified by unique SharedResource identifiers and enforce policy
 ### Event System
 
 FlatBuffers-based event handling (schemas in `src/bin/schemas/`):
-- **UserEvent**: Source-to-target user interactions with Redis retrieval
+- **UserEvent**: Source-to-target user interactions with Redis retrieval. Events are stored under `event:<target_id>`.
 - **CacheEvent**: Store encrypted content in Redis with optional TTL and one-time access
 - **RouteEvent**: Route events to specific user profiles via NATS subject `profile.<publicID>`
 
@@ -343,6 +343,7 @@ export APNS_TEAM_ID=M8GS7ZT95Y
 
 **Note:** For the NanoTDF `/ws` token audience:
 - `NTDF_EXPECTED_AUDIENCE` is compared with an exact string match against the token's `aud`.
+- The token must name the same account as the session token in `X-Auth-Token`; otherwise 401.
 - Default is `https://platform.arkavo.net`. A client still presenting a token minted for a
   retired hostname gets `401 Invalid NTDF token` with no fallback — pin this variable to the
   old audience to bridge a rollout. See `docs/hostname-policy.md`.
