@@ -211,7 +211,7 @@ Server publishes payload to configured NATS subject. **Max size:** 16MB.
 
 ## Events (0x06)
 
-FlatBuffers-based event system for caching and routing. A `target_id` names an event only: the server keeps events apart from its other Redis records.
+FlatBuffers-based event system for caching and routing. A `target_id` is an id the sender chooses.
 
 ### Event Types
 

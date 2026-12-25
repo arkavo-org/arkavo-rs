@@ -4113,8 +4113,12 @@ mod ws_text_message_tests {
         assert!(body.contains("not suitable for age level"), "{body}");
     }
 
+    /// What a Redis stand-in holds: by key, the arguments it was set with; the
+    /// value is the last, after a `SETEX`'s seconds.
+    type Stored = HashMap<Vec<u8>, Vec<Vec<u8>>>;
+
     /// A Redis stand-in holding `data`, for `GET`, `SET` and `SETEX`.
-    async fn redis(data: Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>>) -> RedisClient {
+    async fn redis(data: Arc<RwLock<Stored>>) -> RedisClient {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("redis://{}", listener.local_addr().unwrap());
@@ -4138,16 +4142,17 @@ mod ws_text_message_tests {
                         }
                         line.clear();
                         let answer = match args[0].to_ascii_uppercase().as_slice() {
-                            b"GET" => match data.read().unwrap().get(&args[1]) {
-                                Some(v) => {
-                                    [format!("${}\r\n", v.len()).as_bytes(), v, b"\r\n"].concat()
+                            b"GET" => {
+                                match data.read().unwrap().get(&args[1]).and_then(|a| a.last()) {
+                                    Some(v) => [format!("${}\r\n", v.len()).as_bytes(), v, b"\r\n"]
+                                        .concat(),
+                                    None => b"$-1\r\n".to_vec(),
                                 }
-                                None => b"$-1\r\n".to_vec(),
-                            },
+                            }
                             command => {
                                 if command == b"SET" || command == b"SETEX" {
-                                    let value = args.last().unwrap().clone();
-                                    data.write().unwrap().insert(args[1].clone(), value);
+                                    let set = args[2..].to_vec();
+                                    data.write().unwrap().insert(args[1].clone(), set);
                                 }
                                 b"+OK\r\n".to_vec()
                             }
@@ -4211,20 +4216,22 @@ mod ws_text_message_tests {
         finish(b, EventData::UserEvent, data)
     }
 
-    /// A client's events read and write event keys only, whatever they name.
+    /// A client's event is stored under `event:<target_id>`, for its TTL.
     #[tokio::test]
-    async fn events_reach_only_event_keys() {
-        let own = (b"media:session:1".to_vec(), b"arks".to_vec());
-        let data = Arc::new(RwLock::new(HashMap::from([own.clone()])));
+    async fn events_are_stored_under_their_prefix() {
+        let other = (b"other:1".to_vec(), vec![b"arks".to_vec()]);
+        let data = Arc::new(RwLock::new(HashMap::from([other.clone()])));
         let redis = redis(data.clone()).await;
-        assert_eq!(event(&redis, read(Some(&own.0))).await, None);
-        for ttl in [0, 60] {
-            let value = format!("ttl {ttl}").into_bytes();
-            let answer = [b"\x06".as_slice(), &value].concat();
-            let cached = event(&redis, cache(&own.0, &value, ttl)).await;
+        assert_eq!(event(&redis, read(Some(&other.0))).await, None);
+        for (ttl, set) in [(0, vec!["a"]), (60, vec!["60", "b"])] {
+            let set: Vec<_> = set.iter().map(|a| a.as_bytes().to_vec()).collect();
+            let value = set.last().unwrap();
+            let answer = [b"\x06", value.as_slice()].concat();
+            let cached = event(&redis, cache(&other.0, value, ttl)).await;
             assert_eq!(cached, Some(answer.clone()));
-            assert_eq!(data.read().unwrap().get(&own.0), Some(&own.1));
-            assert_eq!(event(&redis, read(Some(&own.0))).await, Some(answer));
+            let stored = HashMap::from([other.clone(), (b"event:other:1".to_vec(), set)]);
+            assert_eq!(*data.read().unwrap(), stored);
+            assert_eq!(event(&redis, read(Some(&other.0))).await, Some(answer));
         }
     }
 

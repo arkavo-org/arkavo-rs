@@ -243,7 +243,7 @@ impl<'a> BinaryParser<'a> {
         match policy_type {
             PolicyType::Remote => {
                 let remote = self.read_kas_field()?;
-                let binding = self.read_policy_binding(binding_mode).unwrap();
+                let binding = self.read_policy_binding(binding_mode)?;
                 Ok(Policy {
                     policy_type,
                     body: None,
@@ -255,7 +255,7 @@ impl<'a> BinaryParser<'a> {
                 let body_length = self.read(2)?;
                 let length = u16::from_be_bytes([body_length[0], body_length[1]]) as usize;
                 let body = self.read(length)?;
-                let binding = self.read_policy_binding(binding_mode).unwrap();
+                let binding = self.read_policy_binding(binding_mode)?;
                 Ok(Policy {
                     policy_type,
                     body: Some(body),
@@ -425,6 +425,27 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    /// A header cut short anywhere is an error, whatever its policy type and
+    /// binding.
+    #[test]
+    fn a_header_cut_short_is_an_error() {
+        let locator = [0x01, 1, b'k'];
+        for policy in [[&[0x00], &locator[..]].concat(), vec![0x01, 0, 2, 7, 7]] {
+            for (mode, binding) in [(0x00, 8), (0x80, 64), (0x81, 96), (0x82, 132)] {
+                let mut header = b"L1L".to_vec();
+                header.extend(locator);
+                header.extend([mode, 0x05]);
+                header.extend(&policy);
+                header.extend(vec![0; binding + MIN_EPHEMERAL_KEY_SIZE]);
+                assert!(BinaryParser::new(&header).parse_header().is_ok());
+                for end in 0..header.len() {
+                    let cut = BinaryParser::new(&header[..end]).parse_header();
+                    assert!(cut.is_err(), "binding {mode:#x}, cut at {end}");
+                }
+            }
+        }
+    }
 
     struct NanoTDFTests;
 

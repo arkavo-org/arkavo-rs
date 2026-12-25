@@ -189,7 +189,7 @@ Contracts are identified by unique SharedResource identifiers and enforce policy
 ### Event System
 
 FlatBuffers-based event handling (schemas in `src/bin/schemas/`):
-- **UserEvent**: Source-to-target user interactions with Redis retrieval (events are kept under `event:`; clients reach no other key)
+- **UserEvent**: Source-to-target user interactions with Redis retrieval. Events are stored under `event:<target_id>`.
 - **CacheEvent**: Store encrypted content in Redis with optional TTL and one-time access
 - **RouteEvent**: Route events to specific user profiles via NATS subject `profile.<publicID>`
 
