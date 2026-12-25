@@ -180,7 +180,6 @@ Binary messages use a type-byte prefix:
 ### Policy Contracts
 
 Pluggable access control contracts in `src/bin/contracts/`:
-- **Simple ABAC** (`contract_simple_abac.rs`): Attribute-based access control
 - **Geofence** (`geo_fence_contract.rs`): 3D location-based access (lat/lon/altitude)
 - **Content Rating** (`content_rating.rs`): Age-gated content filtering with rating categories (violent, sexual, profane, substance, hate, harm, mature, bully)
 - **Media Policy** (`media_policy_contract.rs`): Streaming media DRM policy enforcement (subscriptions, rentals, geo-restrictions, concurrency, HDCP, device security)
@@ -579,7 +578,7 @@ export MEDIA_METRICS_SUBJECT=media.metrics
 - Private keys (KAS, TLS) must never be committed to version control
 - `OAUTH_PUBLIC_KEY_PATH` only controls signature validation on the local `POST /kas/v2/rewrap` (mounted when `KAS_PROXY_MODE` is off or connect); when unset, that route skips signature validation. Set it in production.
 - `/ws` requires an identity session CWT in `X-Auth-Token` on the upgrade (both audiences, person subject; no passkey session needed); a missing, invalid, expired or wrong-audience token (registration, device or purpose) is 401; a verified token that is not a person's (service or agent) is 403. The connection is closed (1008 `session expired`) when that token expires.
-- The legacy `/ws` JWT path is controlled by `JWT_VALIDATION_DISABLED` (default true, i.e. validation off) and `JWT_PUBLIC_KEY_PATH`; set `JWT_VALIDATION_DISABLED=false` and a key path in production.
+- `/ws` ignores text messages; the legacy JWT text message and its `JWT_VALIDATION_DISABLED` and `JWT_PUBLIC_KEY_PATH` settings were removed.
 - `/media/v1` is always verified: passkey CWTs are checked against the COSE keys at `{OIDC_ISSUER}/.well-known/cose-keys`.
 - Self-signed certificates are for development only
 - Session IDs should be treated as secrets (contain user_id + asset_id)
