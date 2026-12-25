@@ -19,8 +19,8 @@ use modules::{
 use opentdf_kas::{NanoTdfVersion, compute_nanotdf_salt, detect_nanotdf_version, rewrap_dek};
 
 use crate::contracts::content_rating::{AgeLevel, ContentRating, Rating, RatingLevel};
+use crate::contracts::geo_fence_contract;
 use crate::contracts::geo_fence_contract::Geofence3D;
-use crate::contracts::{contract_simple_abac, geo_fence_contract};
 use crate::schemas::event_generated::arkavo::{Event, EventData};
 use crate::schemas::metadata_generated::arkavo;
 use crate::schemas::metadata_generated::arkavo::{Metadata, root_as_metadata};
@@ -37,7 +37,6 @@ use crypto_profile_awslc4::rustls::ServerConfig;
 use crypto_profile_awslc4::rustls::pki_types::pem::PemObject;
 use flatbuffers::root;
 use futures_util::{SinkExt, StreamExt};
-use jsonwebtoken::{DecodingKey, Validation, decode};
 use nanotdf::{BinaryParser, PolicyType, ProtocolEnum, ResourceLocator};
 use nanotdf::{error, info, warn};
 use p256::ecdh::EphemeralSecret;
@@ -140,7 +139,6 @@ impl NATSMessage {
 struct ConnectionState {
     salt_lock: RwLock<Option<Vec<u8>>>,
     shared_secret_lock: RwLock<Option<Vec<u8>>>,
-    claims_lock: RwLock<Option<Claims>>,
     #[allow(dead_code)] // Used for future policy enforcement
     ntdf_claims_lock: RwLock<Option<ntdf_token::NtdfTokenPayload>>,
     outgoing_tx: mpsc::UnboundedSender<Message>,
@@ -151,7 +149,6 @@ impl ConnectionState {
         ConnectionState {
             salt_lock: RwLock::new(None),
             shared_secret_lock: RwLock::new(None),
-            claims_lock: RwLock::new(None),
             ntdf_claims_lock: RwLock::new(None),
             outgoing_tx,
         }
@@ -164,7 +161,6 @@ impl ConnectionState {
         ConnectionState {
             salt_lock: RwLock::new(None),
             shared_secret_lock: RwLock::new(None),
-            claims_lock: RwLock::new(None),
             ntdf_claims_lock: RwLock::new(Some(ntdf_claims)),
             outgoing_tx,
         }
@@ -497,8 +493,6 @@ async fn handle_websocket_axum(
         connection_state.clone(),
     ));
 
-    let mut public_id_nats_task: Option<tokio::task::JoinHandle<()>> = None;
-
     // Spawn task to forward outgoing messages
     let outgoing_task = tokio::spawn(forward_outgoing(ws_sender, outgoing_rx));
 
@@ -515,36 +509,6 @@ async fn handle_websocket_axum(
                     AxumMessage::Close(_) => {
                         println!("Received a close message.");
                         break false;
-                    }
-                    AxumMessage::Text(token) => {
-                        // Handle JWT token (never log the token itself)
-                        match verify_token(&token, &state.server_state.settings) {
-                            Ok(claims) => {
-                                println!("Valid JWT received");
-                                // Store the claims
-                                {
-                                    let mut claims_lock =
-                                        connection_state.claims_lock.write().unwrap();
-                                    *claims_lock = Some(claims.clone());
-                                }
-                                // Extract publicID from claims and subscribe to `profile.<publicID>`
-                                let public_id = claims.sub;
-                                let subject = format!("profile.{}", public_id);
-                                // Cancel any existing `publicID`-specific NATS task
-                                if let Some(task) = public_id_nats_task.take() {
-                                    task.abort();
-                                }
-                                // Set up new NATS subscription for `profile.<publicID>`
-                                public_id_nats_task = Some(tokio::spawn(handle_nats_subscription(
-                                    state.nats_connection.clone(),
-                                    subject,
-                                    connection_state.clone(),
-                                )));
-                            }
-                            Err(e) => {
-                                error!("Invalid JWT: {}", e);
-                            }
-                        }
                     }
                     AxumMessage::Binary(data) => {
                         // Handle binary message
@@ -572,9 +536,6 @@ async fn handle_websocket_axum(
 
     // Cancel the NATS subscription when the WebSocket connection closes
     nats_task.abort();
-    if let Some(task) = public_id_nats_task {
-        task.abort();
-    }
     finish_outgoing(expired, &connection_state.outgoing_tx, outgoing_task).await;
 }
 
@@ -630,10 +591,6 @@ async fn handle_websocket_axum_with_ntdf(
                     AxumMessage::Close(_) => {
                         info!("Received a close message.");
                         break false;
-                    }
-                    AxumMessage::Text(_text) => {
-                        // JWT tokens not needed - already authenticated via NTDF
-                        // Could be used for other text-based messages in the future
                     }
                     AxumMessage::Binary(data) => {
                         // Handle binary message
@@ -2028,74 +1985,6 @@ fn rustls_server_config(
 
 // Old handle_websocket and handle_connection functions removed - replaced by handle_websocket_axum
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct Claims {
-    sub: String,
-    age: String,
-}
-
-fn verify_token(
-    token: &str,
-    settings: &ServerSettings,
-) -> Result<Claims, jsonwebtoken::errors::Error> {
-    if settings.jwt_validation_disabled {
-        // Development mode - disable signature validation
-        nanotdf::warn!(
-            "⚠️  JWT signature validation is DISABLED - for development only! \
-             Set JWT_VALIDATION_DISABLED=false for production."
-        );
-        let token_data = jsonwebtoken::dangerous::insecure_decode::<Claims>(token)?;
-        Ok(token_data.claims)
-    } else {
-        // Production mode - proper JWT validation
-        let mut validation = Validation {
-            validate_exp: true,
-            validate_aud: false, // Can be enabled if audience is specified
-            ..Default::default()
-        };
-
-        // Load the public key for verification
-        let public_key_path = settings.jwt_public_key_path.as_ref().ok_or_else(|| {
-            jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)
-        })?;
-
-        let public_key_pem = std::fs::read_to_string(public_key_path).map_err(|e| {
-            error!(
-                "Failed to read JWT public key from {}: {}",
-                public_key_path, e
-            );
-            jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidKeyFormat)
-        })?;
-
-        // Support both RSA and ECDSA keys
-        let decoding_key = if public_key_pem.contains("BEGIN RSA PUBLIC KEY")
-            || public_key_pem.contains("BEGIN PUBLIC KEY")
-        {
-            validation.algorithms = vec![
-                jsonwebtoken::Algorithm::RS256,
-                jsonwebtoken::Algorithm::RS384,
-                jsonwebtoken::Algorithm::RS512,
-            ];
-            DecodingKey::from_rsa_pem(public_key_pem.as_bytes())?
-        } else if public_key_pem.contains("BEGIN EC PUBLIC KEY") {
-            validation.algorithms = vec![
-                jsonwebtoken::Algorithm::ES256,
-                jsonwebtoken::Algorithm::ES384,
-            ];
-            DecodingKey::from_ec_pem(public_key_pem.as_bytes())?
-        } else {
-            error!("Unsupported JWT public key format");
-            return Err(jsonwebtoken::errors::Error::from(
-                jsonwebtoken::errors::ErrorKind::InvalidKeyFormat,
-            ));
-        };
-
-        let token_data = decode::<Claims>(token, &decoding_key, &validation)?;
-        info!("JWT signature verified successfully");
-        Ok(token_data.claims)
-    }
-}
-
 async fn handle_binary_message(
     connection_state: &Arc<ConnectionState>,
     server_state: &Arc<ServerState>,
@@ -2436,23 +2325,6 @@ async fn handle_rewrap(
     {
         info!("Evaluating contract: {}", locator.body.clone());
         if !locator.body.is_empty() {
-            //  "Verified 18+"
-            let claims_result = match connection_state.claims_lock.read() {
-                Ok(read_lock) => match read_lock.clone() {
-                    Some(value) => Ok(value.sub),
-                    None => Err("Error: Clone cannot be performed"),
-                },
-                Err(_) => Err("Error: Read lock cannot be obtained"),
-            };
-            let verified_age_result = match connection_state
-                .claims_lock
-                .read()
-                .expect("Error: Read lock cannot be obtained")
-                .clone()
-            {
-                Some(claims) => Ok(claims.age == "Verified 18+"),
-                None => Err("Error: Claims data not available"),
-            };
             // geo_fence_contract
             if locator
                 .body
@@ -2501,50 +2373,12 @@ async fn handle_rewrap(
                     );
                 };
 
-                // Extract coordinates from JWT claims
-                // TODO: Add latitude/longitude/altitude fields to Claims struct
-                // For now, return error indicating feature not complete
-                error!("Geofence coordinate extraction from JWT claims not yet implemented");
+                // No connection carries a location.
+                error!("Geofence validation is not implemented: no location to check");
                 return Some(
-                        ErrorResponse::invalid_format(
-                            "Geofence validation requires location fields in JWT claims (feature incomplete)",
-                        )
+                    ErrorResponse::invalid_format("Geofence validation is not supported")
                         .to_message(),
-                    );
-
-                // Future implementation once Claims struct has location fields:
-                // let coordinate = match connection_state.claims_lock.read() {
-                //     Ok(read_lock) => match read_lock.clone() {
-                //         Some(claims) => geo_fence_contract::Coordinate3D {
-                //             latitude: claims.latitude,
-                //             longitude: claims.longitude,
-                //             altitude: claims.altitude,
-                //         },
-                //         None => {
-                //             return Some(ErrorResponse::policy_denied(
-                //                 "Geofence validation requires authentication"
-                //             ).to_message());
-                //         }
-                //     },
-                //     Err(_) => {
-                //         return Some(ErrorResponse::policy_denied(
-                //             "Failed to read authentication claims"
-                //         ).to_message());
-                //     }
-                // };
-                //
-                // if !contract.is_within_geofence(geofence, coordinate) {
-                //     error!("Geofence policy denied access - location outside allowed area");
-                //     let total_time = start_time.elapsed();
-                //     log_timing(settings, "Time to deny (geofence)", total_time);
-                //     return Some(
-                //         ErrorResponse::policy_denied(
-                //             "Access denied - location outside permitted geofence",
-                //         )
-                //         .to_message(),
-                //     );
-                // }
-                // info!("Geofence validation passed");
+                );
             }
             // content_rating
             else if locator
@@ -2555,11 +2389,8 @@ async fn handle_rewrap(
                 let contract = ContentRating::new();
                 // Parse the content rating data from the policy body
                 // get entitlements
-                let age_level = if verified_age_result.unwrap_or(false) {
-                    AgeLevel::Adults
-                } else {
-                    AgeLevel::Kids
-                };
+                // No connection carries a verified age.
+                let age_level = AgeLevel::Kids;
                 if metadata.is_none() {
                     println!("metadata is null");
                     return None;
@@ -2596,21 +2427,15 @@ async fn handle_rewrap(
                 .body
                 .contains("5Cqk3ERPToSMuY8UoKJtcmo4fs1iVyQpq6ndzWzpzWezAF1W")
             {
-                let contract = contract_simple_abac::simple_abac::SimpleAbac::new();
-                if claims_result.is_ok()
-                    && !contract.check_access(claims_result.unwrap(), locator.body.clone())
-                {
-                    error!("ABAC policy denied access for user claims");
-                    // timing
-                    let total_time = start_time.elapsed();
-                    log_timing(settings, "Time to deny (ABAC)", total_time);
-                    return Some(
-                        ErrorResponse::policy_denied(
-                            "Access denied by attribute-based access control policy",
-                        )
-                        .to_message(),
-                    );
-                }
+                // It decides on a claim no connection carries.
+                error!("ABAC policy denied access: no claim to check");
+                log_timing(settings, "Time to deny (ABAC)", start_time.elapsed());
+                return Some(
+                    ErrorResponse::policy_denied(
+                        "Access denied by attribute-based access control policy",
+                    )
+                    .to_message(),
+                );
             }
         }
     }
@@ -3576,8 +3401,6 @@ struct ServerSettings {
     nats_url: String,
     nats_subject: String,
     redis_url: String,
-    jwt_validation_disabled: bool,
-    jwt_public_key_path: Option<String>,
     /// Chain RPC URL for blockchain connectivity (optional - disables chain validation if not set)
     chain_rpc_url: Option<String>,
     /// Expected audience for NTDF token validation
@@ -3626,11 +3449,6 @@ fn load_config() -> Result<ServerSettings, Box<dyn std::error::Error>> {
         nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://localhost:4222".to_string()),
         nats_subject: env::var("NATS_SUBJECT").unwrap_or_else(|_| "nanotdf.messages".to_string()),
         redis_url: env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string()),
-        jwt_validation_disabled: env::var("JWT_VALIDATION_DISABLED")
-            .unwrap_or_else(|_| "true".to_string())
-            .parse()
-            .unwrap_or(true),
-        jwt_public_key_path: env::var("JWT_PUBLIC_KEY_PATH").ok(),
         chain_rpc_url: env::var("CHAIN_RPC_URL").ok(),
         ntdf_expected_audience: env::var("NTDF_EXPECTED_AUDIENCE")
             .unwrap_or_else(|_| "https://platform.arkavo.net".to_string()),
@@ -3693,16 +3511,6 @@ fn validate_config(settings: &ServerSettings) -> Result<(), Box<dyn std::error::
             settings.redis_url
         )
         .into());
-    }
-
-    // Validate JWT configuration
-    if !settings.jwt_validation_disabled && settings.jwt_public_key_path.is_none() {
-        return Err("JWT_PUBLIC_KEY_PATH must be set when JWT validation is enabled".into());
-    }
-    if let Some(ref jwt_key_path) = settings.jwt_public_key_path
-        && !std::path::Path::new(jwt_key_path).exists()
-    {
-        return Err(format!("JWT public key file not found: {}", jwt_key_path).into());
     }
 
     // Validate Chain RPC URL format (only if configured)
@@ -3973,6 +3781,155 @@ mod ws_session_token_tests {
             status(Some(&no_platform)).await,
             Some(StatusCode::UNAUTHORIZED)
         );
+    }
+}
+
+/// A text message on `/ws` says nothing about who is connected: that is the
+/// session token's to say, at the handshake.
+#[cfg(test)]
+mod ws_text_message_tests {
+    use super::*;
+    use modules::authzen::cose_keys::CoseKeyCache;
+    use modules::authzen::cwt_verify::test_support::{keypair, mint_map};
+    use modules::license::person_token::PersonTokenVerifier;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const ISS: &str = "https://identity.test";
+    const PLATFORM: &str = "https://platform.arkavo.net";
+
+    /// A NATS server that takes any client and reports each subject
+    /// subscribed to.
+    async fn nats() -> (String, mpsc::UnboundedReceiver<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let info = concat!(
+                        r#"INFO {"server_id":"t","server_name":"t","version":"2.10.0","#,
+                        r#""go":"","host":"127.0.0.1","port":4222,"headers":true,"#,
+                        r#""max_payload":1048576,"proto":1}"#,
+                        "\r\n"
+                    );
+                    write.write_all(info.as_bytes()).await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.starts_with("PING") {
+                            let _ = write.write_all(b"PONG\r\n").await;
+                        } else if let Some(sub) = line.strip_prefix("SUB ") {
+                            let _ = tx.send(sub.split(' ').next().unwrap().to_string());
+                        }
+                    }
+                });
+            }
+        });
+        (url, rx)
+    }
+
+    /// Serves the real `/ws` route; returns its address and a session token it takes.
+    async fn serve(nats_url: &str) -> (std::net::SocketAddr, String) {
+        use ciborium::value::Value as Cbor;
+        let (sk, vk) = keypair();
+        let exp = chrono::Utc::now().timestamp() + 1800;
+        let text = |t: &str| Cbor::Text(t.into());
+        let int = |n: i64| Cbor::Integer(n.into());
+        let session = mint_map(
+            &sk,
+            b"kid-1",
+            vec![
+                (int(1), text(ISS)),
+                (int(2), text("arkavo:9b1d3c5e-0000-4000-8000-000000000001")),
+                (int(3), Cbor::Array(vec![text("arkavo"), text(PLATFORM)])),
+                (int(4), int(exp)),
+                (int(6), int(exp - 3600)),
+                (int(7), Cbor::Bytes(vec![7u8; 16])),
+            ],
+        );
+        let nats_connection = Arc::new(NatsConnection::new(nats_url.into()));
+        nats_connection.connect().await.unwrap();
+        let settings = load_config().unwrap();
+        // Opened, never connected to: nothing here reads Redis.
+        let redis = RedisClient::open("redis://127.0.0.1:1").unwrap();
+        let server_state = ServerState::new(settings, redis, None).await.unwrap();
+        let state = Arc::new(WebSocketState {
+            server_state: Arc::new(server_state),
+            nats_connection,
+            apple_app_site_association: Arc::new(RwLock::new(String::new())),
+            session_tokens: Arc::new(PersonTokenVerifier::new(
+                CoseKeyCache::with_static_keys(vec![(b"kid-1".to_vec(), vk)]),
+                ISS.into(),
+                PLATFORM.into(),
+            )),
+        });
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, session)
+    }
+
+    #[tokio::test]
+    async fn a_text_message_subscribes_to_nothing() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use tokio_tungstenite::tungstenite::{Message as Client, client::IntoClientRequest};
+        let (nats_url, mut subjects) = nats().await;
+        let (addr, session) = serve(&nats_url).await;
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(WS_SESSION_TOKEN_HEADER, session.parse().unwrap());
+        let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+
+        let part = |json: &str| URL_SAFE_NO_PAD.encode(json);
+        let jwt = format!(
+            "{}.{}.{}",
+            part(r#"{"alg":"ES256","typ":"JWT"}"#),
+            part(r#"{"sub":"someone-else","age":"Verified 18+"}"#),
+            part("no signature")
+        );
+        client.send(Client::text(jwt)).await.unwrap();
+        // Answered after the text was handled, so the text has had its effect.
+        client.send(Client::binary(vec![0x02])).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), subjects.recv());
+        assert_eq!(
+            first.await.unwrap().unwrap(),
+            load_config().unwrap().nats_subject
+        );
+        let more = tokio::time::timeout(Duration::from_millis(500), subjects.recv()).await;
+        assert!(more.is_err(), "also subscribed to {more:?}");
+    }
+
+    /// No connection carries the claim the attribute rule decides on, so
+    /// nothing under it is released.
+    #[tokio::test]
+    async fn the_attribute_rule_refuses() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let connection = Arc::new(ConnectionState::new(tx));
+        *connection.shared_secret_lock.write().unwrap() = Some(vec![1u8; 32]);
+        let locator = |body: &str| {
+            let mut l = vec![0xFF, body.len() as u8];
+            l.extend(body.as_bytes());
+            l
+        };
+        let mut nano = b"L1L".to_vec();
+        nano.extend(locator("kas.arkavo.net"));
+        nano.extend([0x80, 0x05]);
+        nano.push(0x00);
+        nano.extend(locator("5Cqk3ERPToSMuY8UoKJtcmo4fs1iVyQpq6ndzWzpzWezAF1W"));
+        nano.extend([0u8; 64]);
+        nano.extend([2u8; 33]);
+        let answer = handle_rewrap(&connection, &nano, &load_config().unwrap()).await;
+        let Some(Message::Binary(body)) = &answer else {
+            panic!("not refused: {answer:?}");
+        };
+        let body = String::from_utf8_lossy(body);
+        assert!(body.contains("attribute-based access control"), "{body}");
     }
 }
 
