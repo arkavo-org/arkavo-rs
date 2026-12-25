@@ -17,9 +17,7 @@ This implementation uses a **custom binary protocol over WebSocket** rather than
 ```
 Client                                  Server
   |                                       |
-  |-------- WebSocket Connect ---------->|
-  |                                       |
-  |-------- JWT Token (Text) ----------->|  (Optional, for authentication)
+  |-------- WebSocket Connect ---------->|  (X-Auth-Token: session CWT)
   |                                       |
   |-------- PublicKey (0x01) ----------->|  (ECDH key agreement)
   |<------- PublicKey (0x01) -------------|  (with salt)
@@ -57,22 +55,7 @@ All binary messages use a single-byte type prefix:
 
 ## Authentication
 
-### JWT Token (Text Message)
-
-Before any binary operations, clients should send a text message containing a JWT token:
-
-```json
-{
-  "sub": "user_public_id",
-  "age": "Verified 18+"
-}
-```
-
-**Configuration:**
-- `JWT_VALIDATION_DISABLED=true` (default): Accepts any JWT without verification
-- `JWT_VALIDATION_DISABLED=false`: Validates signature using public key from `JWT_PUBLIC_KEY_PATH`
-
-**Supported Algorithms:** RS256, RS384, RS512, ES256, ES384
+The upgrade request carries an identity session CWT in `X-Auth-Token`; without a valid one it is refused. Text messages are ignored.
 
 ## ECDH Key Agreement (0x01)
 
@@ -198,7 +181,7 @@ Enforces age-based content restrictions using FlatBuffers rating metadata.
 
 #### 3. Simple ABAC (5Cqk3ERPToSMuY8UoKJtcmo4fs1iVyQpq6ndzWzpzWezAF1W)
 
-Attribute-based access using JWT claims subject.
+Always refused: it decided on a claim no connection carries.
 
 ## NATS Integration (0x05)
 
@@ -212,7 +195,7 @@ Attribute-based access using JWT claims subject.
 
 **Subscriptions:**
 1. Global: `nanotdf.messages` (configurable via `NATS_SUBJECT`)
-2. User-specific: `profile.<publicID>` (after JWT authentication)
+2. User-specific: `profile.<sub_id>` (with an NTDF token in `Authorization`)
 
 Messages received from NATS are forwarded to WebSocket clients with 0x05 prefix.
 
@@ -332,7 +315,7 @@ HKDF-SHA256(
 |---------|------------------|---------------------|
 | Transport | REST/HTTP | WebSocket |
 | Protocol | JSON | Custom Binary |
-| Authentication | Bearer Token (HTTP header) | JWT (WebSocket text message) |
+| Authentication | Bearer Token (HTTP header) | Session CWT (`X-Auth-Token` on the upgrade) |
 | Rewrap Endpoint | POST /kas/v2/rewrap | Binary message type 0x03 |
 | Key Agreement | Per-request or cached | Session-based ECDH |
 | Push Events | Not supported | NATS pub/sub + type 0x05/0x06 |
@@ -341,7 +324,7 @@ HKDF-SHA256(
 
 ## Testing Recommendations
 
-1. **JWT Configuration:** Set `JWT_VALIDATION_DISABLED=true` for initial testing
+1. **Session token:** Send an identity session CWT in `X-Auth-Token` on the upgrade
 2. **NATS Availability:** Ensure NATS server is running or expect NATS-related errors
 3. **Redis Caching:** Events require Redis for UserEvent/CacheEvent
 4. **Test Vectors:** Use OpenTDF NanoTDF test vectors for rewrap validation
@@ -383,8 +366,6 @@ S→C: [0xFF]{"error_type":"invalid_format","message":"Session not established -
 | TLS_CERT_PATH | ./fullchain.pem | TLS certificate (optional) |
 | TLS_KEY_PATH | ./privkey.pem | TLS private key (optional) |
 | KAS_KEY_PATH | ./recipient_private_key.pem | KAS EC private key (required) |
-| JWT_VALIDATION_DISABLED | true | Disable JWT signature verification |
-| JWT_PUBLIC_KEY_PATH | - | JWT verification public key (if validation enabled) |
 | NATS_URL | nats://localhost:4222 | NATS server URL |
 | NATS_SUBJECT | nanotdf.messages | Default NATS subscription subject |
 | REDIS_URL | redis://localhost:6379 | Redis connection string |
