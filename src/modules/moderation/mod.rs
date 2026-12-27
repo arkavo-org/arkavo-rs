@@ -206,7 +206,9 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
             ));
         }
     };
-    let accounts_table = get("MODERATION_ACCOUNTS_TABLE").map(|v| v.trim().to_string());
+    let accounts_table = get("MODERATION_ACCOUNTS_TABLE")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     if approvals.is_some() && accounts_table.is_none() {
         return Err(
             "MODERATION_PUBLISHING_APPROVALS=on requires MODERATION_ACCOUNTS_TABLE: \
@@ -304,6 +306,9 @@ mod tests {
                 .unwrap_err()
                 .contains("MODERATION_ACCOUNTS_TABLE")
         );
+        p.push(("MODERATION_ACCOUNTS_TABLE", " "));
+        assert!(settings(&p).is_err());
+        p.pop();
         p.push(("MODERATION_ACCOUNTS_TABLE", "credentials"));
         let s = settings(&p).unwrap().unwrap();
         assert_eq!(s.accounts_table.as_deref(), Some("credentials"));
