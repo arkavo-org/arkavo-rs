@@ -260,18 +260,21 @@ struct Running {
 type Turn = Arc<tokio::sync::Mutex<()>>;
 
 impl Turns {
+    /// The account's turn, to wait for; `None` when arks is stopping.
+    pub(super) fn register(&self, account: Uuid) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if running.closed {
+            return None;
+        }
+        // Whoever holds a turn or waits for one has a reference to it.
+        running.turns.retain(|_, t| Arc::strong_count(t) > 1);
+        Some(running.turns.entry(account).or_default().clone())
+    }
+
     /// Wait for the account's turn; it lasts until the guard is dropped. `None`
     /// when it didn't come within [`TURN_WAIT`], or arks is stopping.
     pub(super) async fn take(&self, account: Uuid) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let turn = {
-            let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if running.closed {
-                return None;
-            }
-            // Whoever holds a turn or waits for one has a reference to it.
-            running.turns.retain(|_, t| Arc::strong_count(t) > 1);
-            running.turns.entry(account).or_default().clone()
-        };
+        let turn = self.register(account)?;
         tokio::time::timeout(TURN_WAIT, turn.lock_owned())
             .await
             .ok()
@@ -293,7 +296,11 @@ impl Turns {
         };
         let all = async {
             for t in &turns {
-                drop(t.lock().await);
+                // The map and `turns` hold two; anyone else has or wants a turn.
+                while Arc::strong_count(t) > 2 {
+                    drop(t.lock().await);
+                    tokio::task::yield_now().await;
+                }
             }
         };
         tokio::time::timeout_at(until, all).await.is_ok()

@@ -1133,3 +1133,15 @@ async fn no_action_starts_after_the_shutdown_wait() {
     );
     assert_eq!((changes(&h), outcomes(&h).len()), (0, 0));
 }
+
+/// Also waited for: an action that has asked for its turn and isn't in the
+/// queue for it yet.
+#[tokio::test]
+async fn the_shutdown_wait_sees_an_action_before_it_queues() {
+    let turns = Turns::default();
+    let within = |ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let asked = turns.register(Uuid::new_v4());
+    assert!(!turns.settled(within(50)).await);
+    drop(asked);
+    assert!(turns.settled(within(1_000)).await);
+}
