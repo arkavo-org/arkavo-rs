@@ -294,7 +294,8 @@ export MODERATION_SUSPENSION_READER_IDS=opentdf-platform  # service clients that
 export MODERATION_RECORDING_TAKEDOWNS=off             # off (default) | on: a report's takedown may name one recording by policy binding; only once the platform's KAS reads the takedown table's scope
 export MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000  # development only: DynamoDB Local; production uses AWS DynamoDB via arks-prod (docs/moderation.md)
 export MODERATION_ALERTS=on                            # off (default) | on (arkavo-rs#191): APNs push to moderators' phones on a new report and after 12 and 20 h unanswered; phones read from identity GET /moderators/push (0.59.0); needs APNS_* (below) and OWNER_KAS_RELAY_CLIENT_SECRET, not OWNER_KAS=on
-export MODERATION_PUBLISHING_APPROVALS=on             # off (default) | on: moderators approve accounts to publish (docs/moderation.md); requires ARKS_MODERATION_CLIENT_SECRET (client ARKS_MODERATION_CLIENT_ID, default arkavo-moderation)
+export MODERATION_PUBLISHING_APPROVALS=on             # off (default) | on: moderators approve accounts to publish (docs/moderation.md); requires ARKS_MODERATION_CLIENT_SECRET (client ARKS_MODERATION_CLIENT_ID, default arkavo-moderation) and MODERATION_ACCOUNTS_TABLE
+export MODERATION_ACCOUNTS_TABLE=...                   # identity's credentials table; approval records about deleted accounts are removed at startup and daily
 export MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns  # with MODERATION_INTAKE=on: takedowns by TDF policy uuid, refused at FairPlay key release; unset -> off (no check). First load must succeed or arks does not start
 export MODERATION_TAKEDOWN_READER_IDS=catalog-node      # service clients that may GET the active takedown list (same token rules as suspension readers, aud must contain MEDIA_PLATFORM_AUDIENCE); empty -> none
 export TAKEDOWN_REFRESH_SECS=30                        # full-table scan interval (>= 1); a failure keeps the last list

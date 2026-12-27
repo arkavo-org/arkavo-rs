@@ -461,6 +461,41 @@ async fn nothing_changes_without_a_record() {
 }
 
 #[tokio::test]
+async fn a_copy_sent_while_the_first_is_running_is_not_applied() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    // The first copy's record, as it stands while identity is being asked.
+    submit_action(&h, &r).await;
+    h.audit.writes.lock().unwrap().truncate(1);
+    act(&h, "revoke").await;
+    let n = changes(&h);
+    let unknown = refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown");
+    assert_eq!(coded(submit_action(&h, &r).await), unknown);
+    assert_eq!(changes(&h), n);
+
+    // Both past the first check: only the one that creates the record goes on.
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    *h.audit.taken.lock().unwrap() = true;
+    assert_eq!(coded(submit_action(&h, &r).await), unknown);
+    assert_eq!(changes(&h), 0);
+}
+
+#[tokio::test]
+async fn an_account_with_another_handle_is_not_answered() {
+    let h = harness(10);
+    let r = action(&h, "revoke").await;
+    h.authority.view.lock().unwrap().handle = "Fan.example".into();
+    let got = send(&h, LOOKUP, MODERATOR, json!({"handle": "fan.example"})).await;
+    assert_eq!(coded(got), refusal(StatusCode::NOT_FOUND, "unknown_handle"));
+    assert_eq!(
+        coded(submit_action(&h, &r).await),
+        refusal(StatusCode::CONFLICT, "handle_moved")
+    );
+    assert_eq!(changes(&h), 0);
+}
+
+#[tokio::test]
 async fn identitys_failures_are_recorded_and_named() {
     let h = harness(10);
     let down = StatusCode::SERVICE_UNAVAILABLE;
@@ -499,9 +534,14 @@ async fn identitys_failures_are_recorded_and_named() {
                 "{kind}"
             );
             assert_eq!(outcomes(&h).last(), Some(&outcome));
-            // Nothing was applied, so the same signed action still can be.
-            assert!(submit_action(&h, &r).await.0.is_success());
-            act(&h, "revoke").await;
+            // The same signed action is never tried again.
+            let n = changes(&h);
+            let again = match outcome {
+                Outcome::Refused => refusal(StatusCode::CONFLICT, "changed"),
+                _ => refusal(down, "outcome_unknown"),
+            };
+            assert_eq!(coded(submit_action(&h, &r).await), again);
+            assert_eq!(changes(&h), n);
         }
     }
     let r = action(&h, "approve").await;
@@ -594,4 +634,18 @@ async fn switched_off_every_approval_route_is_503() {
             (StatusCode::SERVICE_UNAVAILABLE, &json!("approvals_off"))
         );
     }
+}
+
+/// Identity's tokens name an account `arkavo:<uuid>`; the record and the
+/// stored action name it by the bare uuid.
+#[tokio::test]
+async fn a_session_with_the_prefixed_subject_signs_with_the_bare_account_id() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    h.passkey_status
+        .set(Ok(PasskeyStatus::Held(MODERATOR.into())));
+    let sub = format!("arkavo:{MODERATOR}");
+    let (s, v) = send(&h, ACTIONS, &sub, signed_by(MODERATOR, &r)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(h.audit.latest()[0].moderator, MODERATOR);
 }

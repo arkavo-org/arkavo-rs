@@ -1435,6 +1435,16 @@ async fn run(
                 &s.issuer,
                 Box::new(moderation::passkey::IdentityStatus::new(&s.issuer)),
             )?;
+            let audit: Arc<dyn moderation::approvals::AuditStore> =
+                Arc::new(moderation::approvals::DynamoAuditStore::new(
+                    approvals_dynamodb.clone(),
+                    s.table.clone(),
+                    s.status_index.clone(),
+                ));
+            if let Some(table) = s.accounts_table.clone().filter(|_| !preflight) {
+                let accounts = moderation::erasure::AccountTable::new(approvals_dynamodb, table);
+                tokio::spawn(moderation::erasure::run(audit.clone(), Arc::new(accounts)));
+            }
             let approvals = match &s.approvals {
                 Some(client) => {
                     info!("Moderation publishing approvals enabled, at {}", s.issuer);
@@ -1443,11 +1453,7 @@ async fn run(
                             client.clone(),
                             &s.issuer,
                         )),
-                        audit: Arc::new(moderation::approvals::DynamoAuditStore::new(
-                            approvals_dynamodb,
-                            s.table.clone(),
-                            s.status_index.clone(),
-                        )),
+                        audit,
                     })
                 }
                 None => {

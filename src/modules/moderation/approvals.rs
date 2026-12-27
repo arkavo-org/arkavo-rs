@@ -38,7 +38,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Audit records are kept two years from the action.
+/// Audit records are kept two years from the action, or until the account is
+/// deleted ([`super::erasure`]).
 pub const AUDIT_RETENTION_SECS: i64 = 730 * 86_400;
 /// Approvals per moderator per hour. An approval is refused when the counter
 /// can't be read; a lookup or revocation is not.
@@ -131,8 +132,11 @@ impl AuditRecord {
 
 #[async_trait]
 pub trait AuditStore: Send + Sync {
-    /// Store the record, replacing the one with its id.
+    /// Store a new record. `false`, and nothing written, when its id is taken.
+    async fn create(&self, record: &AuditRecord) -> Result<bool, StoreError>;
+    /// Replace the record with its result.
     async fn put(&self, record: &AuditRecord) -> Result<(), StoreError>;
+    async fn delete(&self, id: &str) -> Result<(), StoreError>;
     async fn get(&self, id: &str) -> Result<Option<AuditRecord>, StoreError>;
     /// Newest first.
     async fn list(
@@ -435,6 +439,14 @@ fn handle_moved() -> Refusal {
     conflict("handle_moved", "the handle is no longer this account's")
 }
 
+fn outcome_unknown() -> Refusal {
+    refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "outcome_unknown",
+        "the action may or may not have been applied; look the account up again",
+    )
+}
+
 fn approvals_off() -> Refusal {
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -575,7 +587,13 @@ pub async fn lookup(
             .resolve(&handle)
             .await
             .map_err(read_failed)?;
-        read_state(&state, approvals, account).await
+        let found = read_state(&state, approvals, account).await?;
+        // The app signs the handle it asked for: never answer with another.
+        if found.view.handle != handle {
+            warn!("moderation approvals: identity gives the account another handle");
+            return Err(unknown_handle());
+        }
+        Ok(found)
     };
     match run.await {
         Ok(s) => Json(s.json()).into_response(),
@@ -681,8 +699,8 @@ async fn apply(
             "a moderator can't approve or revoke their own account",
         ));
     }
-    // An action that took effect is answered with the state as it is now, and
-    // is never applied twice: an old approval can't undo a later revocation.
+    // A recorded action is never applied again, whatever became of it: an old
+    // approval can't undo a later revocation.
     let stored = approvals
         .audit
         .get(&action.id)
@@ -695,7 +713,10 @@ async fn apply(
         Some(r) if r.outcome.is_applied() => {
             return Ok((StatusCode::OK, read_state(state, approvals, account).await?));
         }
-        _ => {}
+        Some(r) if r.outcome == Outcome::Refused => return Err(changed()),
+        // Still running, cut short, or without an answer from identity.
+        Some(_) => return Err(outcome_unknown()),
+        None => {}
     }
     let now = chrono::Utc::now().timestamp();
     if at < now - ACTION_LIFETIME_SECS || at > now + ACTION_SKEW_SECS {
@@ -741,6 +762,9 @@ async fn apply(
         return Err(handle_moved());
     }
     let before = read_state(state, approvals, account).await?;
+    if before.view.handle != action.handle {
+        return Err(handle_moved());
+    }
     if action.kind == Act::Approve && before.is_suspended() {
         return Err(conflict(
             "suspended",
@@ -751,7 +775,8 @@ async fn apply(
         return Err(changed());
     }
 
-    // The record first: identity never holds an approval arks has none of.
+    // The record first: identity never holds an approval arks has none of. Of
+    // two copies of an action only the one that creates the record goes on.
     let mut record = AuditRecord {
         id: action.id,
         action: action.kind,
@@ -764,11 +789,14 @@ async fn apply(
         outcome: Outcome::Pending,
         signed,
     };
-    approvals
+    if !approvals
         .audit
-        .put(&record)
+        .create(&record)
         .await
-        .map_err(store_unavailable)?;
+        .map_err(store_unavailable)?
+    {
+        return Err(outcome_unknown());
+    }
     let authority = &approvals.authority;
     let answer =
         match action.kind {
@@ -807,11 +835,7 @@ async fn apply(
         AuthorityError::Refused(400) => handle_moved(),
         AuthorityError::Refused(_) => changed(),
         AuthorityError::NotAllowed => approvals_off(),
-        AuthorityError::Unavailable => refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "outcome_unknown",
-            "identity gave no answer; look the account up again",
-        ),
+        AuthorityError::Unavailable => outcome_unknown(),
     })?;
     let status = match outcome {
         Outcome::Approved => StatusCode::CREATED,
@@ -896,6 +920,38 @@ impl DynamoAuditStore {
 
 #[async_trait]
 impl AuditStore for DynamoAuditStore {
+    async fn create(&self, record: &AuditRecord) -> Result<bool, StoreError> {
+        let put = self
+            .client
+            .put_item()
+            .table_name(&self.table)
+            .set_item(Some(item(record)?))
+            .condition_expression("attribute_not_exists(report_id)")
+            .send()
+            .await;
+        match put {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|s| s.is_conditional_check_failed_exception()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e))),
+        }
+    }
+
+    async fn delete(&self, id: &str) -> Result<(), StoreError> {
+        self.client
+            .delete_item()
+            .table_name(&self.table)
+            .key("report_id", AttributeValue::S(item_key(id)))
+            .send()
+            .await
+            .map(drop)
+            .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))
+    }
+
     async fn put(&self, record: &AuditRecord) -> Result<(), StoreError> {
         self.client
             .put_item()
@@ -984,6 +1040,8 @@ pub mod memory {
         pub writes: Mutex<Vec<AuditRecord>>,
         /// Fail every write from this one on.
         pub fail_from: Mutex<Option<usize>>,
+        /// Another copy creates each record first.
+        pub taken: Mutex<bool>,
     }
 
     impl MemoryAudit {
@@ -1001,6 +1059,18 @@ pub mod memory {
 
     #[async_trait]
     impl AuditStore for MemoryAudit {
+        async fn create(&self, record: &AuditRecord) -> Result<bool, StoreError> {
+            if *self.taken.lock().unwrap() || self.get(&record.id).await?.is_some() {
+                return Ok(false);
+            }
+            self.put(record).await.map(|()| true)
+        }
+
+        async fn delete(&self, id: &str) -> Result<(), StoreError> {
+            self.writes.lock().unwrap().retain(|r| r.id != id);
+            Ok(())
+        }
+
         async fn put(&self, record: &AuditRecord) -> Result<(), StoreError> {
             let mut w = self.writes.lock().unwrap();
             if self.fail_from.lock().unwrap().is_some_and(|n| w.len() >= n) {

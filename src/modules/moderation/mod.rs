@@ -7,6 +7,7 @@ pub mod api;
 pub mod approvals;
 pub mod auth;
 pub mod document;
+pub mod erasure;
 pub mod passkey;
 pub mod report;
 pub mod store;
@@ -59,6 +60,10 @@ pub struct Settings {
     /// The moderation client at identity, set only with
     /// `MODERATION_PUBLISHING_APPROVALS=on`: moderators approve publishing.
     pub approvals: Option<RelayClientConfig>,
+    /// Identity's credentials table, which says which accounts are deleted.
+    /// While set, approval records about those are removed, also with the
+    /// approvals off.
+    pub accounts_table: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +206,14 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
             ));
         }
     };
+    let accounts_table = get("MODERATION_ACCOUNTS_TABLE").map(|v| v.trim().to_string());
+    if approvals.is_some() && accounts_table.is_none() {
+        return Err(
+            "MODERATION_PUBLISHING_APPROVALS=on requires MODERATION_ACCOUNTS_TABLE: \
+             approval records are removed when the account is deleted"
+                .into(),
+        );
+    }
     let recording_takedowns = match get("MODERATION_RECORDING_TAKEDOWNS")
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
@@ -251,6 +264,7 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         takedowns,
         alerts,
         approvals,
+        accounts_table,
     }))
 }
 
@@ -285,12 +299,24 @@ mod tests {
                 .contains("ARKS_MODERATION_CLIENT_SECRET")
         );
         p.push(("ARKS_MODERATION_CLIENT_SECRET", "s3cret"));
-        let client = settings(&p).unwrap().unwrap().approvals.unwrap();
+        assert!(
+            settings(&p)
+                .unwrap_err()
+                .contains("MODERATION_ACCOUNTS_TABLE")
+        );
+        p.push(("MODERATION_ACCOUNTS_TABLE", "credentials"));
+        let s = settings(&p).unwrap().unwrap();
+        assert_eq!(s.accounts_table.as_deref(), Some("credentials"));
+        let client = s.approvals.unwrap();
         assert_eq!(client.client_id, "arkavo-moderation");
         assert_eq!(client.client_secret, "s3cret");
         assert_eq!(client.token_url, "https://identity.arkavo.net/oauth/token");
         p[2].1 = "yes";
         assert!(settings(&p).is_err());
+        // Switched off, the records already there are still removed.
+        p[2].1 = "off";
+        let s = settings(&p).unwrap().unwrap();
+        assert!(s.approvals.is_none() && s.accounts_table.is_some());
     }
 
     #[test]

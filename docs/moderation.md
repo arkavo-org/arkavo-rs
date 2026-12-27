@@ -731,9 +731,11 @@ approval, otherwise `200`. A revocation takes back only Arkavo's approval; an
 account with another granting source goes on publishing, and `sources` and
 `canPublish` say so.
 
-Sending an action that took effect again answers `200` with the state as it is
-now and changes nothing, so an old approval can't undo a later revocation. After
-a lost answer, look the account up.
+An action is applied at most once, so an old approval can't undo a later
+revocation. Sent again, the same record changes nothing. It answers `200` with
+the state as it is now if it took effect, `409 changed` if identity refused it,
+and `503 outcome_unknown` if it is still running, was cut short or got no
+answer. After either of those, look the account up and sign a new action.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -751,7 +753,7 @@ a lost answer, look the account up.
 | 422 | `signature_invalid` | |
 | 429 | `too_many_requests` | With `Retry-After`. 20 approvals and 120 lookups per moderator per hour; revocations aren't limited |
 | 503 | `identity_unavailable`, `store_unavailable` | Nothing changed; try again |
-| 503 | `outcome_unknown` | Identity gave no usable answer and may have applied it: look the account up |
+| 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |
 
 A body over 64 KiB is a `413` without a code.
@@ -771,8 +773,26 @@ moderators, newest first: `{"entries": [{id, action, moderator, subject, handle,
 ticket, adultConfirmed?, at, outcome}], "nextCursor"}`. The signature stays in
 the table.
 
-A record is kept for two years from the action, also after the account is
-deleted; identity then drops its own.
+#### Retention
+
+A record is removed two years after the action, or when the account it is about
+is deleted, whichever comes first.
+
+arks isn't told of a deletion. At startup and then once a day it looks up each
+account it has records about in identity's credentials table
+(`MODERATION_ACCOUNTS_TABLE`; authnz-rs `docs/account-deletion-lookup.md`) and
+deletes every record about a deleted one. So they are gone within about a day of
+the deletion while arks runs. Every account is looked up before anything is
+deleted: a run that can't read the records or an account deletes nothing. A
+failed run logs `records of deleted accounts not removed` at ERROR and is tried
+again after an hour. The table's point-in-time recovery can restore a removed
+item for up to 35 days.
+
+- A record stays when the **moderator's** account is deleted: it is about the
+  account they acted on. It names the moderator by account ID only.
+- The removal goes on while `MODERATION_PUBLISHING_APPROVALS` is off, as long as
+  the table is set.
+- Reports and suspensions aren't touched.
 
 ### When it takes effect
 
@@ -876,8 +896,11 @@ What DynamoDB Local does not give you:
 The arks host needs `dynamodb:PutItem`, `GetItem` and `Query` on the table and
 its index, and `PutItem`, `GetItem` and `Scan` on the takedowns table when
 `MODERATION_TAKEDOWNS_TABLE` is set. A suspend writes the report and the suspension with
-`TransactWriteItems`, which IAM authorises as the `PutItem` of each item. arks
-never deletes anything:
+`TransactWriteItems`, which IAM authorises as the `PutItem` of each item. With
+`MODERATION_ACCOUNTS_TABLE` it also needs the last two statements: `DeleteItem`
+on publishing-approval items only, the one thing arks deletes, and `GetItem` of
+two attributes of identity's credentials table, by the conditions that identity's
+contract sets:
 
 ```json
 {
@@ -893,6 +916,22 @@ never deletes anything:
     "Effect": "Allow",
     "Action": ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Scan"],
     "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-takedowns"
+  }, {
+    "Effect": "Allow",
+    "Action": "dynamodb:DeleteItem",
+    "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-reports",
+    "Condition": {
+      "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["publishing-approval#*"]},
+      "Null": {"dynamodb:LeadingKeys": "false"}
+    }
+  }, {
+    "Effect": "Allow",
+    "Action": "dynamodb:GetItem",
+    "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/<identity's credentials table>",
+    "Condition": {
+      "ForAllValues:StringEquals": {"dynamodb:Attributes": ["user_id", "deleted_at"]},
+      "StringEquals": {"dynamodb:Select": "SPECIFIC_ATTRIBUTES"}
+    }
   }]
 }
 ```
@@ -921,7 +960,8 @@ MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
 MODERATION_ALERTS=on                              # off (default) | on: pushes to moderators' phones; needs APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and OWNER_KAS_RELAY_CLIENT_SECRET (docs/owner-kas.md), not OWNER_KAS=on
-MODERATION_PUBLISHING_APPROVALS=on                # off (default) | on: moderators approve accounts to publish; needs ARKS_MODERATION_CLIENT_SECRET, and the client on identity's PUBLISHING_APPROVAL_CLIENT_IDS
+MODERATION_PUBLISHING_APPROVALS=on                # off (default) | on: moderators approve accounts to publish; needs ARKS_MODERATION_CLIENT_SECRET, MODERATION_ACCOUNTS_TABLE, and the client on identity's PUBLISHING_APPROVAL_CLIENT_IDS
+MODERATION_ACCOUNTS_TABLE=…                       # identity's credentials table; required with MODERATION_PUBLISHING_APPROVALS=on; while set, approval records about deleted accounts are removed daily
 ARKS_MODERATION_CLIENT_ID=arkavo-moderation       # default shown
 ARKS_MODERATION_CLIENT_SECRET=…                   # no default
 MODERATION_RECORDING_TAKEDOWNS=off                # off (default) | on: a takedown may name one recording; needs MODERATION_TAKEDOWNS_TABLE and a platform KAS that reads the scope
@@ -953,7 +993,9 @@ account's handle, the ticket reference, the 18+ confirmation, the times and the
 moderator's passkey signature.
 
 Neither holds an IP address, device identifier or token. Rate-limit counters hold
-the account ID in Redis for at most a day. Records are deleted 365 days after
-resolution, and an open report is kept until it is resolved. The App Privacy
+the account ID in Redis for at most a day. Reports are deleted 365 days after
+resolution, and an open report is kept until it is resolved. Approval actions go
+after two years, or within about a day of the account's deletion
+([Retention](#retention)). The App Privacy
 label (arkavo-ios ARK-388) and the privacy policy
 should describe this data.
