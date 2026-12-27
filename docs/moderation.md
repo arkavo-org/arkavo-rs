@@ -763,7 +763,7 @@ what holds.
 | 409 | `expired` | The action is over 5 minutes old, or in the future: sign it again |
 | 409 | `action_used` | The `id` was used for a different action |
 | 422 | `signature_invalid` | |
-| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, and 300 actions sent, counting revocations, repeats and refused ones |
+| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, and 300 approvals and repeats sent, refused ones included. A revocation sent for the first time is never refused for a limit; a repeat of a recorded one can be |
 | 503 | `identity_unavailable`, `store_unavailable` | This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
 | 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |

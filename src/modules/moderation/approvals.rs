@@ -48,7 +48,8 @@ pub const AUDIT_RETENTION_SECS: i64 = 730 * 86_400;
 pub const APPROVALS_PER_HOUR: u64 = 20;
 /// Lookups per moderator per hour.
 pub const LOOKUPS_PER_HOUR: u64 = 120;
-/// Actions sent per moderator per hour, repeats and refused ones included.
+/// Approvals and repeated actions sent per moderator per hour, refused ones
+/// included. A new revocation neither counts nor is ever refused for it.
 pub const SENDS_PER_HOUR: u64 = 300;
 pub const ACTION_SCHEMA: &str = "arkavo.publishing-approval/1";
 /// A signed action is accepted this long after its `timestamp`.
@@ -765,7 +766,10 @@ async fn apply(
             "a moderator can't approve or revoke their own account",
         ));
     }
-    limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
+    let stored = approvals.audit.get(&action.id).await;
+    if action.kind == Act::Approve || matches!(stored, Ok(Some(_))) {
+        limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
+    }
     let now = chrono::Utc::now().timestamp();
     // A repeat is checked like the first. When identity can't be asked, all a
     // repeat is told is that its outcome isn't known.
@@ -799,7 +803,7 @@ async fn apply(
     };
     // A recorded action is never applied again, whatever became of it: a
     // repeated approval can't undo a later revocation.
-    let stored = approvals.audit.get(&action.id).await.map_err(|e| {
+    let stored = stored.map_err(|e| {
         // An earlier copy may have been applied.
         error!("moderation approvals: store: {e:?}");
         outcome_unknown()

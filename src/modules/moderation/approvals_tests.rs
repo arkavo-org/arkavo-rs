@@ -567,7 +567,7 @@ async fn approvals_are_limited_per_moderator_and_need_the_counter() {
     let (_, headers, _) = call(&h.app, "POST", ACTIONS, Some(&token(MODERATOR)), Some(body)).await;
     assert!(headers.contains_key("retry-after"));
     assert_eq!(h.audit.latest().len(), 20);
-    // Taking an approval back has only the limit every send counts for.
+    // Taking an approval back is never limited.
     for _ in 0..25 {
         assert_eq!(act(&h, "revoke").await.0, StatusCode::OK);
     }
@@ -842,7 +842,7 @@ async fn a_repeat_while_something_is_down_does_not_say_nothing_changed() {
 }
 
 #[tokio::test]
-async fn every_send_counts_but_only_a_recorded_approval_uses_the_quota() {
+async fn approvals_and_repeats_are_limited_and_a_new_revocation_never_is() {
     let h = harness(10);
     // Refused before it is recorded, over and over.
     let r = action(&h, "approve").await;
@@ -859,9 +859,40 @@ async fn every_send_counts_but_only_a_recorded_approval_uses_the_quota() {
         assert!(sent <= 300);
     }
     assert_eq!(sent, 300);
-    let revoke = action(&h, "revoke").await;
     let too_many = refusal(StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
-    assert_eq!(coded(submit_action(&h, &revoke).await), too_many);
+    // Over the limit an approval is refused, a new revocation never is.
+    let n = changes(&h);
+    assert_eq!(coded(act(&h, "approve").await), too_many);
+    assert_eq!(changes(&h), n);
+    let revoke = action(&h, "revoke").await;
+    let (s, v) = submit_action(&h, &revoke).await;
+    assert_eq!((s, &v["approval"]["approved"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(outcomes(&h).last(), Some(&Outcome::Revoked));
+    // Its repeat is, before identity is asked about the passkey.
+    h.passkey_status.set(Err("asked".into()));
+    let body = signed_by(MODERATOR, &revoke);
+    let (s, headers, v) =
+        call(&h.app, "POST", ACTIONS, Some(&token(MODERATOR)), Some(body)).await;
+    assert_eq!((s, v["code"].clone()), too_many);
+    let wait: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=3_600).contains(&wait));
+    // Without the counter, revocations go through and approvals don't.
+    *h.limiter.1.lock().unwrap() = true;
+    assert_eq!(act(&h, "revoke").await.0, StatusCode::OK);
+    assert_eq!(act(&h, "approve").await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Revocations don't use up what approvals and repeats have.
+#[tokio::test]
+async fn a_new_revocation_is_not_counted() {
+    let h = harness(10);
+    for _ in 0..5 {
+        assert_eq!(act(&h, "revoke").await.0, StatusCode::OK);
+    }
+    assert!(!h.limiter.0.lock().unwrap().keys().any(|k| k.contains(":send:")));
+    act(&h, "approve").await;
+    let sends = h.limiter.0.lock().unwrap().iter().find(|(k, _)| k.contains(":send:")).map(|(_, n)| *n);
+    assert_eq!(sends, Some(1));
 }
 
 #[tokio::test]
