@@ -1011,14 +1011,16 @@ async fn an_action_on_another_account_does_not_wait() {
     assert!(other.is_ok(), "another account");
     assert!(tokio::time::timeout(soon, turns.take(a)).await.is_err());
     let within = || tokio::time::Instant::now() + soon;
-    assert!(!turns.settled(within()).await);
     drop((held, other));
-    assert!(turns.settled(within()).await);
     // A finished turn is forgotten, also one given up while waiting.
     for _ in 0..100 {
         turns.take(Uuid::new_v4()).await;
     }
     assert!(turns.len() <= 1);
+    let held = turns.take(a).await;
+    assert!(!turns.settled(within()).await);
+    drop(held);
+    assert!(turns.settled(within()).await);
 }
 
 /// One signature is good for ten sends, also when none of them is recorded.
@@ -1117,4 +1119,17 @@ async fn an_unchecked_signature_is_answered_alike_for_every_action() {
         let got = coded(send(&h, ACTIONS, MODERATOR, body).await);
         assert_eq!(got, refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown"));
     }
+}
+
+/// Once a shutdown waits for the running actions, no other one starts.
+#[tokio::test]
+async fn no_action_starts_after_the_shutdown_wait() {
+    let h = harness(10);
+    let r = action(&h, "revoke").await;
+    assert!(h.turns.settled(tokio::time::Instant::now()).await);
+    assert_eq!(
+        coded(submit_action(&h, &r).await),
+        refusal(StatusCode::SERVICE_UNAVAILABLE, "identity_unavailable")
+    );
+    assert_eq!((changes(&h), outcomes(&h).len()), (0, 0));
 }

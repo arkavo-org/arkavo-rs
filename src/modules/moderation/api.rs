@@ -737,7 +737,7 @@ pub async fn update_report(
         );
     }
     // The takedown is recorded before the report is stored as actioned: if it fails the report is unchanged
-    // and the moderator retries. A retry for the same report leaves an active
+    // and the moderator retries. A write that ran out of time may still have been stored. A retry for the same report leaves an active
     // takedown as it is (no second history entry).
     let mut recorded: Option<String> = None;
     if let Some(TakedownTarget { policy, recording }) = target {
@@ -775,12 +775,12 @@ pub async fn update_report(
                     }
                     Err(e) => {
                         error!(
-                            "moderation report {}: takedown policy={policy} not recorded: {e:?}; report left unchanged",
+                            "moderation report {}: takedown policy={policy} may not have been recorded: {e:?}; report left unchanged",
                             next.id
                         );
                         return err_json(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "takedown not recorded; the report is unchanged, try again",
+                            "the takedown may not have been recorded; the report is unchanged, try again",
                         );
                     }
                 }

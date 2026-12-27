@@ -248,19 +248,29 @@ pub struct Approvals {
 /// One action at a time on an account, so an action's last check sees every
 /// earlier one. Actions on different accounts don't wait for each other.
 #[derive(Clone, Default)]
-pub struct Turns(Arc<std::sync::Mutex<HashMap<Uuid, Turn>>>);
+pub struct Turns(Arc<std::sync::Mutex<Running>>);
+
+#[derive(Default)]
+struct Running {
+    turns: HashMap<Uuid, Turn>,
+    /// Set at shutdown: nothing starts any more.
+    closed: bool,
+}
 
 type Turn = Arc<tokio::sync::Mutex<()>>;
 
 impl Turns {
     /// Wait for the account's turn; it lasts until the guard is dropped. `None`
-    /// when it didn't come within [`TURN_WAIT`].
+    /// when it didn't come within [`TURN_WAIT`], or arks is stopping.
     pub(super) async fn take(&self, account: Uuid) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let turn = {
-            let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if running.closed {
+                return None;
+            }
             // Whoever holds a turn or waits for one has a reference to it.
-            turns.retain(|_, t| Arc::strong_count(t) > 1);
-            turns.entry(account).or_default().clone()
+            running.turns.retain(|_, t| Arc::strong_count(t) > 1);
+            running.turns.entry(account).or_default().clone()
         };
         tokio::time::timeout(TURN_WAIT, turn.lock_owned())
             .await
@@ -269,15 +279,17 @@ impl Turns {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.0.lock().unwrap().turns.len()
     }
 
     /// At shutdown: wait for the actions being carried out, also those whose
-    /// client has left. `false` when `until` came first.
+    /// client has left. No other one starts from here on, over HTTP/3 either,
+    /// which isn't stopped. `false` when `until` came first.
     pub async fn settled(&self, until: tokio::time::Instant) -> bool {
         let turns: Vec<Turn> = {
-            let turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            turns.values().cloned().collect()
+            let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            running.closed = true;
+            running.turns.values().cloned().collect()
         };
         let all = async {
             for t in &turns {
@@ -916,7 +928,8 @@ async fn apply(
         return Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "identity_unavailable",
-            "another action on this account is still running; this request changed nothing",
+            "another action on this account is still running, or arks is stopping; \
+             this request changed nothing",
         ));
     };
     // The wait may have outlasted it.

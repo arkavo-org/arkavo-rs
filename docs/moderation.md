@@ -413,7 +413,9 @@ characters.
   note, cut to 1,024 characters, or `report <id>` when there is no note. It is written after the action events
   are delivered and before the report is stored as actioned. If the takedown
   write fails, the PATCH returns 503 and the report is unchanged, so the
-  moderator can retry. If the takedown is written but the report write then
+  moderator can retry. The takedown may not have been recorded; if the write only
+  ran out of time it may have been, and then it is in force after the next list
+  refresh. A retry is safe either way. If the takedown is written but the report write then
   fails (503, or 409 when another moderator changed the report), the takedown
   stays active and names a report that is still open. The moderator decided
   it, and it can be lifted. The PATCH keeps its 503 or 409 and adds
@@ -741,7 +743,8 @@ short, got no answer, or its result can't be read now. After any of those, look
 the account up and sign a new action. A recorded action goes on, and its result
 is recorded, when the client disconnects. A shutdown waits for it within the 10
 seconds that open connections get; one that takes longer, or that a crash cuts
-short, stays `pending`.
+short, stays `pending`. Once open connections are drained no new action starts: it
+answers `503 identity_unavailable`, with nothing changed.
 
 arks carries out one action at a time on an account and compares `stateVersion`
 again right before it asks identity, so of two moderators acting at once the
@@ -777,7 +780,7 @@ Two things aren't covered:
 | 409 | `action_used` | The `id` was used for a different action |
 | 422 | `signature_invalid` | |
 | 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, 300 approvals and repeats sent, refused ones included, and, counted apart, 300 actions whose signature didn't verify. An approval counts as recorded only once its turn has come. One signed action can be sent 10 times an hour, whatever came of it; after that sign a new one. A new, verified revocation is never refused for a limit |
-| 503 | `identity_unavailable`, `store_unavailable` | Also when another action on the account is still running. This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
+| 503 | `identity_unavailable`, `store_unavailable` | Also when another action on the account is still running, or arks is stopping. This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
 | 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up. Also the answer to every action while identity's keys can't be fetched to check its signature |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |
 
