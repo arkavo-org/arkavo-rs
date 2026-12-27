@@ -1393,6 +1393,7 @@ async fn run(
                 s.table.clone(),
                 s.status_index.clone(),
             );
+            let approvals_dynamodb = dynamodb.clone();
             let suspensions =
                 moderation::store::DynamoSuspensionStore::new(dynamodb, s.table.clone());
             if s.suspension_readers.is_empty() {
@@ -1434,7 +1435,28 @@ async fn run(
                 &s.issuer,
                 Box::new(moderation::passkey::IdentityStatus::new(&s.issuer)),
             )?;
+            let approvals = match &s.approvals {
+                Some(client) => {
+                    info!("Moderation publishing approvals enabled, at {}", s.issuer);
+                    Some(moderation::approvals::Approvals {
+                        authority: Arc::new(moderation::approvals::IdentityAuthority::new(
+                            client.clone(),
+                            &s.issuer,
+                        )),
+                        audit: Arc::new(moderation::approvals::DynamoAuditStore::new(
+                            approvals_dynamodb,
+                            s.table.clone(),
+                            s.status_index.clone(),
+                        )),
+                    })
+                }
+                None => {
+                    info!("Moderation publishing approvals off (MODERATION_PUBLISHING_APPROVALS)");
+                    None
+                }
+            };
             moderation::api::router(Arc::new(moderation::api::ModerationState {
+                approvals,
                 passkeys,
                 recording_takedowns: s.recording_takedowns,
                 kas_urls: s.kas_urls,

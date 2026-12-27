@@ -4,6 +4,7 @@
 
 pub mod alerts;
 pub mod api;
+pub mod approvals;
 pub mod auth;
 pub mod document;
 pub mod passkey;
@@ -55,6 +56,9 @@ pub struct Settings {
     /// Report alerts to moderators' phones (arkavo-rs#191); set only with
     /// `MODERATION_ALERTS=on`.
     pub alerts: Option<AlertSettings>,
+    /// The moderation client at identity, set only with
+    /// `MODERATION_PUBLISHING_APPROVALS=on`: moderators approve publishing.
+    pub approvals: Option<RelayClientConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +179,28 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         }),
         Some(other) => return Err(format!("MODERATION_ALERTS must be off or on, got {other}")),
     };
+    let approvals = match get("MODERATION_PUBLISHING_APPROVALS")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("off") => None,
+        Some("on") => Some(RelayClientConfig {
+            token_url: format!("{}/oauth/token", issuer.trim_end_matches('/')),
+            client_id: get("ARKS_MODERATION_CLIENT_ID")
+                .map_or_else(|| "arkavo-moderation".into(), |v| v.trim().into()),
+            client_secret: get("ARKS_MODERATION_CLIENT_SECRET")
+                .map(|v| v.trim().into())
+                .ok_or(
+                    "MODERATION_PUBLISHING_APPROVALS=on requires ARKS_MODERATION_CLIENT_SECRET",
+                )?,
+            audience: None,
+        }),
+        Some(other) => {
+            return Err(format!(
+                "MODERATION_PUBLISHING_APPROVALS must be off or on, got {other}"
+            ));
+        }
+    };
     let recording_takedowns = match get("MODERATION_RECORDING_TAKEDOWNS")
         .map(|v| v.trim().to_ascii_lowercase())
         .as_deref()
@@ -224,6 +250,7 @@ pub fn settings_from(get: impl Fn(&str) -> Option<String>) -> Result<Option<Sett
         dynamodb_endpoint: get("MODERATION_DYNAMODB_ENDPOINT"),
         takedowns,
         alerts,
+        approvals,
     }))
 }
 
@@ -242,6 +269,28 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         settings_from(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn publishing_approvals_need_the_moderation_client() {
+        let mut p = vec![
+            ("MODERATION_INTAKE", "on"),
+            ("MODERATION_REPORTS_TABLE", "t"),
+        ];
+        assert_eq!(settings(&p).unwrap().unwrap().approvals, None);
+        p.push(("MODERATION_PUBLISHING_APPROVALS", "on"));
+        assert!(
+            settings(&p)
+                .unwrap_err()
+                .contains("ARKS_MODERATION_CLIENT_SECRET")
+        );
+        p.push(("ARKS_MODERATION_CLIENT_SECRET", "s3cret"));
+        let client = settings(&p).unwrap().unwrap().approvals.unwrap();
+        assert_eq!(client.client_id, "arkavo-moderation");
+        assert_eq!(client.client_secret, "s3cret");
+        assert_eq!(client.token_url, "https://identity.arkavo.net/oauth/token");
+        p[2].1 = "yes";
+        assert!(settings(&p).is_err());
     }
 
     #[test]

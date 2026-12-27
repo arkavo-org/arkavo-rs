@@ -165,14 +165,19 @@ impl RelayClient {
             Ok(r) => r,
             Err(e) => {
                 warn!(
-                    "owner-kas: service token request failed: {}",
+                    "service token for {} failed: {}",
+                    self.config.client_id,
                     e.without_url()
                 );
                 return None;
             }
         };
         if !resp.status().is_success() {
-            warn!("owner-kas: service token refused: HTTP {}", resp.status());
+            warn!(
+                "service token for {} refused: HTTP {}",
+                self.config.client_id,
+                resp.status()
+            );
             return None;
         }
         let body: serde_json::Value = resp.json().await.ok()?;

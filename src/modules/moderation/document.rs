@@ -64,7 +64,9 @@ struct Sealed {
     policy_hash: String,
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -175,7 +177,7 @@ pub fn parse(body: &[u8], kas_urls: &[String]) -> Result<Document, InvalidReport
 
 /// One JSON object with no repeated key, as `T`. A derived struct would also
 /// read an array of its fields.
-fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+pub(super) fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let v: Value = serde_json::from_slice(bytes).ok()?;
     if !v.is_object() || !has_unique_keys(bytes) {
         return None;

@@ -487,7 +487,7 @@ impl DynamoReportStore {
     }
 }
 
-fn unavailable<E: std::fmt::Display>(e: E) -> StoreError {
+pub(super) fn unavailable<E: std::fmt::Display>(e: E) -> StoreError {
     StoreError::Unavailable(e.to_string())
 }
 
