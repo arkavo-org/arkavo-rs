@@ -949,7 +949,10 @@ impl AuditStore for DynamoAuditStore {
             .send()
             .await
             .map(drop)
-            .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))
+            .map_err(|e| {
+                let e = aws_sdk_dynamodb::error::DisplayErrorContext(e);
+                unavailable(format!("dynamodb:DeleteItem on the reports table: {e}"))
+            })
     }
 
     async fn put(&self, record: &AuditRecord) -> Result<(), StoreError> {
@@ -1042,6 +1045,8 @@ pub mod memory {
         pub fail_from: Mutex<Option<usize>>,
         /// Another copy creates each record first.
         pub taken: Mutex<bool>,
+        /// Refuse every delete, as a missing grant does.
+        pub no_delete: Mutex<bool>,
     }
 
     impl MemoryAudit {
@@ -1067,6 +1072,9 @@ pub mod memory {
         }
 
         async fn delete(&self, id: &str) -> Result<(), StoreError> {
+            if *self.no_delete.lock().unwrap() {
+                return Err(StoreError::Unavailable("refused".into()));
+            }
             self.writes.lock().unwrap().retain(|r| r.id != id);
             Ok(())
         }

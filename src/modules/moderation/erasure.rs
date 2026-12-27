@@ -23,6 +23,9 @@ const PAGE: usize = 100;
 /// No account has it. Each run asks for it first, so a missing table or grant
 /// shows in the log before there is anything to delete.
 const PROBE: &str = "00000000-0000-0000-0000-000000000000";
+/// Likewise for the delete grant: no record has it (theirs are UUIDs), so
+/// deleting it removes nothing.
+const DELETE_PROBE: &str = "grant-check";
 
 /// What identity's table says of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +43,7 @@ pub trait Accounts: Send + Sync {
 }
 
 /// Identity's credentials table. arks may read these two attributes only, so
-/// the projection is required.
+/// the projection is required. (GetItem has no `Select` parameter to send.)
 pub struct AccountTable {
     client: aws_sdk_dynamodb::Client,
     table: String,
@@ -63,7 +66,10 @@ impl Accounts for AccountTable {
             .projection_expression("user_id, deleted_at")
             .send()
             .await
-            .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
+            .map_err(|e| {
+                let e = aws_sdk_dynamodb::error::DisplayErrorContext(e);
+                unavailable(format!("dynamodb:GetItem on the accounts table: {e}"))
+            })?;
         let Some(row) = out.item() else {
             return Ok(Account::NoRecord);
         };
@@ -84,6 +90,7 @@ pub async fn run_once(
     accounts: &dyn Accounts,
 ) -> Result<usize, StoreError> {
     accounts.account(PROBE).await?;
+    audit.delete(DELETE_PROBE).await?;
     let mut by_account: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut after = None;
     loop {
@@ -237,6 +244,64 @@ mod tests {
         assert!(run_once(&empty, &accounts(&[(PROBE, None)])).await.is_err());
     }
 
+    fn client_at(server: &wiremock::MockServer) -> aws_sdk_dynamodb::Client {
+        let conf = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                "local", "local", None, None, "test",
+            ))
+            .endpoint_url(server.uri())
+            .build();
+        aws_sdk_dynamodb::Client::from_conf(conf)
+    }
+
+    /// With nothing due, a missing delete grant still fails the run.
+    #[tokio::test]
+    async fn a_refused_delete_shows_before_a_record_is_due() {
+        let audit = stored(&[("1", "live", "mod")]).await;
+        let rows = accounts(&[("live", Some(Account::Live))]);
+        assert_eq!(run_once(&audit, &rows).await.unwrap(), 0);
+        assert_eq!(left(&audit), ["1"]);
+        *audit.no_delete.lock().unwrap() = true;
+        assert!(run_once(&audit, &rows).await.is_err());
+        assert_eq!(left(&audit), ["1"]);
+    }
+
+    /// What the operator reads in the log: the refused action, not the account
+    /// or the record.
+    #[tokio::test]
+    async fn a_refusal_names_the_action_and_no_id() {
+        use super::super::approvals::DynamoAuditStore;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(
+                r#"{"__type":"com.amazon.coral.service#AccessDeniedException","Message":"no"}"#,
+            ))
+            .mount(&server)
+            .await;
+        let client = client_at(&server);
+        let read = AccountTable::new(client.clone(), "credentials".into())
+            .account("the-account")
+            .await
+            .unwrap_err();
+        let delete = DynamoAuditStore::new(client, "reports".into(), "index".into())
+            .delete("the-record")
+            .await
+            .unwrap_err();
+        for (e, action, id) in [
+            (read, "dynamodb:GetItem", "the-account"),
+            (delete, "dynamodb:DeleteItem", "the-record"),
+        ] {
+            let line = format!("{e:?}");
+            assert!(line.contains(action), "{line}");
+            assert!(line.contains("AccessDeniedException"), "{line}");
+            assert!(!line.contains(id), "{line}");
+        }
+    }
+
     /// The table's answers, read from DynamoDB's wire form.
     #[tokio::test]
     async fn the_table_is_read_by_two_attributes_and_never_guessed() {
@@ -270,15 +335,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let conf = aws_sdk_dynamodb::Config::builder()
-                .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-                .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
-                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
-                    "local", "local", None, None, "test",
-                ))
-                .endpoint_url(server.uri())
-                .build();
-            let client = aws_sdk_dynamodb::Client::from_conf(conf);
+            let client = client_at(&server);
             let got = AccountTable::new(client, "credentials".into())
                 .account("a")
                 .await;

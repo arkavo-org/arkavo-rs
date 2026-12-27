@@ -776,7 +776,8 @@ the table.
 #### Retention
 
 A record is removed two years after the action, or when the account it is about
-is deleted, whichever comes first.
+is deleted, whichever comes first. The two years are the table's TTL, which isn't
+immediate: DynamoDB typically removes an expired item within a few days.
 
 arks isn't told of a deletion. At startup and then once a day it looks up each
 account it has records about in identity's credentials table
@@ -784,9 +785,15 @@ account it has records about in identity's credentials table
 deletes every record about a deleted one. So they are gone within about a day of
 the deletion while arks runs. Every account is looked up before anything is
 deleted: a run that can't read the records or an account deletes nothing. A
-failed run logs `records of deleted accounts not removed` at ERROR and is tried
-again after an hour. The table's point-in-time recovery can restore a removed
-item for up to 35 days.
+failed run logs `records of deleted accounts not removed` at ERROR, with the AWS
+action that failed and no account or record ID, and is tried again every hour
+until it succeeds. Each run first tries both permissions on keys nothing has, so a
+missing one shows at startup and not when the first account is deleted.
+
+The table's point-in-time recovery can restore an item for 35 days after its
+removal. A deleted account's records are therefore beyond recovery about 36 days
+after the deletion while arks runs, and later if arks is down or its runs fail. A
+record that reached its two years has the same 35 days after the TTL removes it.
 
 - A record stays when the **moderator's** account is deleted: it is about the
   account they acted on. It names the moderator by account ID only.
@@ -936,6 +943,24 @@ contract sets:
 }
 ```
 
+To turn publishing approvals on for a host that already runs the intake, add only
+the last two statements and leave its existing policies as they are. Then check
+the read as the arks user, on the account ID that no account has:
+
+```sh
+T=<identity's credentials table>
+K='{"user_id":{"S":"00000000-0000-0000-0000-000000000000"}}'
+# Must succeed, with no item:
+aws dynamodb get-item --region us-east-1 --table-name "$T" --key "$K" \
+    --projection-expression 'user_id, deleted_at'
+# Must be refused with AccessDeniedException:
+aws dynamodb get-item --region us-east-1 --table-name "$T" --key "$K"
+```
+
+If the first is refused too, arks deletes nothing and logs the error. Don't relax
+`StringEquals` on `dynamodb:Select` to `StringEqualsIfExists`: a read that names no
+attributes could then return the whole row.
+
 Production attaches this as the inline policy `arks-moderation-dynamodb` on the
 `arks-prod` IAM user. arks uses the default AWS credential chain, as the C2PA KMS
 signer does: `production/start.sh` exports `AWS_PROFILE=arks-prod`,
@@ -995,7 +1020,8 @@ moderator's passkey signature.
 Neither holds an IP address, device identifier or token. Rate-limit counters hold
 the account ID in Redis for at most a day. Reports are deleted 365 days after
 resolution, and an open report is kept until it is resolved. Approval actions go
-after two years, or within about a day of the account's deletion
+after two years, or within about a day of the account's deletion, and can be
+restored from the table's recovery window for 35 days more
 ([Retention](#retention)). The App Privacy
 label (arkavo-ios ARK-388) and the privacy policy
 should describe this data.
