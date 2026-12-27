@@ -22,6 +22,7 @@ pub mod h3;
 pub mod h3_probe;
 pub mod http_client;
 pub mod http_rewrap;
+pub mod identity_url;
 pub mod license;
 pub mod listen_fds;
 pub mod media_api;

@@ -78,6 +78,16 @@ impl CoseKeyCache {
         }
     }
 
+    /// These keys, from an identity that can't be reached any more: a key that
+    /// isn't among them can't be looked up.
+    #[cfg(test)]
+    pub fn offline_with<K: Into<IdentityKey>>(keys: Vec<(Vec<u8>, K)>) -> Self {
+        let mut cache = Self::with_static_keys(keys);
+        cache.cose_keys_url = Some("http://127.0.0.1:1/".into());
+        cache.cache.get_mut().last_fetch = Instant::now().checked_sub(KEY_MAX_AGE / 2);
+        cache
+    }
+
     pub async fn resolve(&self, kid: &[u8]) -> Result<IdentityKey, VerifyError> {
         if let Some(k) = self.fresh_lookup(kid).await {
             return Ok(k);

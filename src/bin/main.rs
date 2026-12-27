@@ -650,7 +650,14 @@ async fn apple_app_site_association_handler(
 /// development only). DynamoDB Local ignores credentials but the SDK signs
 /// every request, so it gets fixed placeholders here rather than in the
 /// process environment, where the KMS signer would pick them up.
+///
+/// Every call ends within `DYNAMODB_CALL_TIMEOUT`, retries included: the SDK
+/// itself limits only the time to connect.
 async fn dynamodb_client(endpoint: Option<&str>, what: &str) -> aws_sdk_dynamodb::Client {
+    const DYNAMODB_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let timeouts = aws_config::timeout::TimeoutConfig::builder()
+        .operation_timeout(DYNAMODB_CALL_TIMEOUT)
+        .build();
     match endpoint {
         Some(endpoint) => {
             info!("{what} store: DynamoDB at {endpoint}");
@@ -665,10 +672,15 @@ async fn dynamodb_client(endpoint: Option<&str>, what: &str) -> aws_sdk_dynamodb
                     None,
                     "dynamodb-local",
                 ))
+                .timeout_config(timeouts)
                 .build();
             aws_sdk_dynamodb::Client::from_conf(conf)
         }
-        None => aws_sdk_dynamodb::Client::new(modules::aws::shared_config().await),
+        None => {
+            let shared = modules::aws::shared_config().await;
+            let conf = aws_sdk_dynamodb::config::Builder::from(shared).timeout_config(timeouts);
+            aws_sdk_dynamodb::Client::from_conf(conf.build())
+        }
     }
 }
 
@@ -788,6 +800,8 @@ async fn run(
         modules::preflight::check_paths(std::env::vars())?;
         info!("preflight: loading the configuration as startup does");
     }
+    modules::identity_url::check(|k| env::var(k).ok())?;
+    let approval_turns = modules::moderation::approvals::Turns::default();
 
     // FairPlay credentials the operator named load now, as the first licence
     // request would load them, so a missing or unreadable file stops startup
@@ -1393,6 +1407,7 @@ async fn run(
                 s.table.clone(),
                 s.status_index.clone(),
             );
+            let approvals_dynamodb = dynamodb.clone();
             let suspensions =
                 moderation::store::DynamoSuspensionStore::new(dynamodb, s.table.clone());
             if s.suspension_readers.is_empty() {
@@ -1434,7 +1449,35 @@ async fn run(
                 &s.issuer,
                 Box::new(moderation::passkey::IdentityStatus::new(&s.issuer)),
             )?;
+            let audit: Arc<dyn moderation::approvals::AuditStore> =
+                Arc::new(moderation::approvals::DynamoAuditStore::new(
+                    approvals_dynamodb.clone(),
+                    s.table.clone(),
+                    s.status_index.clone(),
+                ));
+            if let Some(table) = s.accounts_table.clone().filter(|_| !preflight) {
+                let accounts = moderation::erasure::AccountTable::new(approvals_dynamodb, table);
+                tokio::spawn(moderation::erasure::run(audit.clone(), Arc::new(accounts)));
+            }
+            let approvals = match &s.approvals {
+                Some(client) => {
+                    info!("Moderation publishing approvals enabled, at {}", s.issuer);
+                    Some(moderation::approvals::Approvals {
+                        authority: Arc::new(moderation::approvals::IdentityAuthority::new(
+                            client.clone(),
+                            &s.issuer,
+                        )),
+                        audit,
+                        turns: approval_turns.clone(),
+                    })
+                }
+                None => {
+                    info!("Moderation publishing approvals off (MODERATION_PUBLISHING_APPROVALS)");
+                    None
+                }
+            };
             moderation::api::router(Arc::new(moderation::api::ModerationState {
+                approvals,
                 passkeys,
                 recording_takedowns: s.recording_takedowns,
                 kas_urls: s.kas_urls,
@@ -1714,6 +1757,11 @@ async fn run(
     let addr = format!("0.0.0.0:{}", settings.port);
     info!("Starting unified server (HTTP + WebSocket) on {}", addr);
 
+    let stop_by = tokio::spawn(async {
+        shutdown_signal().await;
+        tokio::time::Instant::now() + DRAIN
+    });
+
     // Serve with or without TLS
     if let Some(tls_acceptor) = tls_acceptor {
         // TLS enabled - manual accept loop with per-connection TLS handshake
@@ -1766,6 +1814,11 @@ async fn run(
                 serving.abort();
             }
         }
+    }
+    // An approval action goes on after its client has left: it has the same
+    // time as the connections.
+    if !approval_turns.settled(stop_by.await?).await {
+        warn!("Shutdown: an approval action was cut short; its record stays pending");
     }
 
     Ok(())
@@ -4517,6 +4570,17 @@ mod tests {
     use std::error::Error;
 
     use super::*;
+
+    /// A store that accepts the connection and never answers.
+    #[tokio::test]
+    async fn a_dynamodb_call_ends() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let db = dynamodb_client(Some(&url), "Test").await;
+        let call = db.describe_table().table_name("t").send();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(8), call).await;
+        assert!(ended.expect("an answer").is_err());
+    }
 
     #[tokio::test]
     async fn test_ephemeral_key_pair_and_custom_ecdh() {

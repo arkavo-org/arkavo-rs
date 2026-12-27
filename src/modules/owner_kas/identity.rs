@@ -12,6 +12,7 @@
 
 use super::store::Push;
 use super::token::is_bare_subject;
+use crate::modules::{http_client, identity_url};
 use async_trait::async_trait;
 use nanotdf::warn;
 use serde::Deserialize;
@@ -26,6 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// Refresh a service token this long before it expires.
 const REFRESH_MARGIN: Duration = Duration::from_secs(30);
 const MAX_CACHED_ROUTES: usize = 10_000;
+const MAX_TOKEN_ANSWER: usize = 64 * 1024;
 /// Identity's service gate reads the access token here, not `Authorization`.
 const SERVICE_TOKEN_HEADER: &str = "x-auth-token";
 
@@ -133,12 +135,16 @@ fn info_from(view: RelayView) -> Option<RouteInfo> {
 impl RelayClient {
     pub fn new(config: RelayClientConfig) -> Self {
         Self {
-            config,
-            http: crate::modules::http_client::builder()
+            // The requests carry a credential: https, and no redirect takes
+            // it elsewhere.
+            http: http_client::builder()
+                .https_only(identity_url::https_only(&config.token_url))
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(TIMEOUT)
                 .build()
                 .expect("reqwest client"),
             token: tokio::sync::Mutex::new(None),
+            config,
         }
     }
 
@@ -165,17 +171,23 @@ impl RelayClient {
             Ok(r) => r,
             Err(e) => {
                 warn!(
-                    "owner-kas: service token request failed: {}",
+                    "service token for {} failed: {}",
+                    self.config.client_id,
                     e.without_url()
                 );
                 return None;
             }
         };
         if !resp.status().is_success() {
-            warn!("owner-kas: service token refused: HTTP {}", resp.status());
+            warn!(
+                "service token for {} refused: HTTP {}",
+                self.config.client_id,
+                resp.status()
+            );
             return None;
         }
-        let body: serde_json::Value = resp.json().await.ok()?;
+        let body = http_client::body_up_to(resp, MAX_TOKEN_ANSWER).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
         let token = body.get("access_token")?.as_str()?.to_string();
         let ttl = body
             .get("expires_in")
@@ -468,14 +480,48 @@ mod tests {
     }
 
     fn directory(base: &str) -> IdentityDirectory {
-        let mut d = IdentityDirectory::new(IdentityDirectoryConfig {
+        IdentityDirectory::new(IdentityDirectoryConfig {
             relay_url: format!("{base}/owner-kas/routes/{{route_id}}/relay"),
             push_url: format!("{base}/owner-kas/routes/{{route_id}}/relay/push"),
             client: client_config(base),
-        });
-        // Loopback test server is plain HTTP.
-        d.client.http = reqwest::Client::new();
-        d
+        })
+    }
+
+    /// Neither the client secret nor the service token follows a redirect.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (identity, elsewhere) = (MockServer::start().await, MockServer::start().await);
+        let away = || {
+            ResponseTemplate::new(307).insert_header("location", format!("{}/x", elsewhere.uri()))
+        };
+        let token = |answer| Mock::given(method("POST")).respond_with(answer);
+        let ok = ResponseTemplate::new(200).set_body_string(test_server::TOKEN_OK);
+        token(ok).expect(1).mount(&identity).await;
+        Mock::given(path("/read"))
+            .respond_with(away())
+            .mount(&identity)
+            .await;
+        let client = RelayClient::new(client_config(&identity.uri()));
+        let url = format!("{}/read", identity.uri());
+        let res = client.send("test", |http| http.get(&url)).await.unwrap();
+        assert_eq!(res.status().as_u16(), 307);
+
+        identity.reset().await;
+        token(away()).expect(1).mount(&identity).await;
+        let client = RelayClient::new(client_config(&identity.uri()));
+        assert!(client.send("test", |http| http.get(&url)).await.is_none());
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_client_of_an_https_identity_sends_nothing_over_http() {
+        let server = wiremock::MockServer::start().await;
+        let client = RelayClient::new(client_config("https://identity.example"));
+        let err = client.http.get(server.uri()).send().await.unwrap_err();
+        assert!(err.is_builder(), "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     const ROUTE: &str = "01JC5Z8Q4M7N2P3R6S9T0V1W2X";

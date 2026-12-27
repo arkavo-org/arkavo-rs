@@ -413,7 +413,9 @@ characters.
   note, cut to 1,024 characters, or `report <id>` when there is no note. It is written after the action events
   are delivered and before the report is stored as actioned. If the takedown
   write fails, the PATCH returns 503 and the report is unchanged, so the
-  moderator can retry. If the takedown is written but the report write then
+  moderator can retry. The takedown may not have been recorded; if the write only
+  ran out of time it may have been, and then it is in force after the next list
+  refresh. A retry is safe either way. If the takedown is written but the report write then
   fails (503, or 409 when another moderator changed the report), the takedown
   stays active and names a report that is still open. The moderator decided
   it, and it can be lifted. The PATCH keeps its 503 or 409 and adds
@@ -650,6 +652,200 @@ flushed to the NATS server within 2 seconds.
   [moderation-runbook.md](moderation-runbook.md). The platform's publishing
   refusal comes from the suspension record (see [Suspensions](#suspensions)).
 
+## Publishing approvals
+
+A creator without a paid membership publishes once a moderator approves their
+account. Identity holds the approval and derives the publish entitlement from it
+at every token mint (authnz-rs `docs/creator-publishing-entitlement.md`,
+"Publishing approval"). Identity sees only arks's `arkavo-moderation` client, so
+arks checks the moderator and keeps the record of who acted. On with
+`MODERATION_PUBLISHING_APPROVALS=on` (default off: a moderator gets
+`503 approvals_off` on every route, anyone else the usual `401` or `403`). With
+`MODERATION_INTAKE` off the routes don't exist. Added in arks 0.40.0.
+
+All three routes need a moderator's session CWT. An approval or a revocation
+also needs that moderator's passkey signature over the exact action; the role
+alone isn't enough.
+
+### Look an account up
+
+`POST /moderation/v1/publishing-approvals/lookup` with `{"handle": "name.example"}`.
+The handle is the full permanent one (any case) and matches exactly one account
+or none. It is in the body so that no log of URLs holds it. `200`:
+
+```json
+{
+  "handle": "name.example",
+  "subject": "33333333-3333-3333-3333-333333333333",
+  "stateVersion": "9f2c…32 lowercase hex…",
+  "approval": {
+    "approved": false,
+    "ticket": "SUP-1234", "approvedAt": "2027-01-15T08:00:00Z",
+    "revokedAt": "2027-02-01T09:00:00Z", "revocationTicket": "SUP-1300"
+  },
+  "sources": [
+    {"source": "app_store", "state": "notGranting", "since": null},
+    {"source": "approval", "state": "notGranting", "since": null},
+    {"source": "market", "state": "unknown", "since": null},
+    {"source": "patreon", "state": "granting", "since": null}
+  ],
+  "suspension": {"suspended": true, "since": "2027-02-03T10:00:00Z", "heldBy": ["moderation", "identity"]},
+  "canPublish": false
+}
+```
+
+- `approval`: only `approved` when the account was never approved; the two
+  revocation members only after a revocation.
+- `sources`: what identity reports, by its names. An app must accept a name it
+  doesn't know. `state` is `granting`, `notGranting` or `unknown` (the source
+  couldn't be asked). Identity dates only its approval, so `since` is `null` for
+  the others. The publisher campaign's owner (the official account) is reported
+  as `patreon`.
+- `suspension`: `since` (the earliest known, or `null`) and `heldBy` only while
+  suspended. `moderation` is arks's record, which the platform enforces;
+  `identity` is the one that withholds the entitlement from tokens. They are set
+  and lifted separately.
+- `canPublish`: whether a token minted now would carry the entitlement and not be
+  refused for a suspension; `null` when no source grants and one is unknown.
+- `stateVersion` changes when the approval or a suspension does, not when a
+  membership does. Treat it as opaque.
+
+### Approve or revoke
+
+`POST /moderation/v1/publishing-approvals/actions` with
+`{"record": "<the action's JSON text>", "signature": "…"}`. `signature` has the
+form of a [signed report](#report-format)'s, over the bytes of `record`. The
+record is strict JSON: no repeated or unknown key, and an absent value is left
+out.
+
+| Key | Rule |
+|---|---|
+| `schema` | `arkavo.publishing-approval/1` |
+| `id` | Lowercase UUID, new for each action |
+| `kind` | `approve` or `revoke` |
+| `moderator` | The session token's account ID, without an `arkavo:` prefix |
+| `subject`, `handle`, `stateVersion` | From the lookup, unchanged |
+| `ticket` | The support ticket: 1 to 64 ASCII letters, digits or `. _ : # / -`. No address or sentence passes |
+| `adultConfirmed` | `true` on an approval: the moderator confirms the person is 18 or older. Absent on a revocation |
+| `timestamp` | RFC 3339, whole seconds; accepted for 5 minutes, and at most 60 s ahead |
+
+The answer is the account's new state, as a lookup gives it: `201` for a new
+approval, otherwise `200`. A revocation takes back only Arkavo's approval; an
+account with another granting source goes on publishing, and `sources` and
+`canPublish` say so.
+
+An action is applied at most once: sent again, the same record is checked like
+the first time and changes nothing, so a repeated approval can't undo a later
+revocation. It answers `200` with the state as it is now if it took effect,
+`409 changed` if it was refused, `409 expired` if an outage stopped it before
+identity was asked, and `503 outcome_unknown` if it is still running, was cut
+short, got no answer, or its result can't be read now. After any of those, look
+the account up and sign a new action. A recorded action goes on, and its result
+is recorded, when the client disconnects. A shutdown waits for it within the 10
+seconds that open connections get; one that takes longer, or that a crash cuts
+short, stays `pending`. Once open connections are drained no new action starts: it
+answers `503 identity_unavailable`, with nothing changed.
+
+arks carries out one action at a time on an account and compares `stateVersion`
+again right before it asks identity, so of two moderators acting at once the
+second gets `409 changed`. Actions on different accounts don't wait for each
+other. An action, a revocation too, waits at most 15 seconds for an earlier one
+on the same account. Then it answers `503 identity_unavailable`; nothing was
+changed or recorded, and the same signed action can be sent again within its 5
+minutes. An action that gets older than that while it waits is `409 expired`.
+Each call to the moderation store ends after 5 seconds, retries included.
+
+Two things aren't covered:
+
+- Identity's routes take no expected state. A change made there by another
+  client, or a request that arks gave up on and identity applies late, isn't
+  noticed if it lands after that comparison. The recorded outcome and the
+  returned state come from identity's state after the write, so the answer shows
+  what holds.
+- The order holds within one arks process. Two that run at the same time, as
+  during a replacement, don't wait for each other.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | A malformed body, record, handle, ticket, limit or cursor, or no 18+ confirmation |
+| 401 | `sign_in_required` | No valid person's session |
+| 403 | `not_moderator` | |
+| 403 | `own_account` | A moderator can't act on their own account |
+| 403 | `passkey_refused` | Signed by another account, or the passkey was revoked |
+| 404 | `unknown_handle` | No live account has the handle |
+| 409 | `changed` | The approval or a suspension changed since the lookup |
+| 409 | `handle_moved` | The handle is no longer the subject's |
+| 409 | `suspended` | Approvals only. Lift the suspension first |
+| 409 | `expired` | The action is over 5 minutes old, in the future, or was stopped by an outage before identity was asked: sign it again |
+| 409 | `action_used` | The `id` was used for a different action |
+| 422 | `signature_invalid` | |
+| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, 300 approvals and repeats sent, refused ones included, and, counted apart, 300 actions whose signature didn't verify. An approval counts as recorded only once its turn has come. One signed action can be sent 10 times an hour, whatever came of it; after that sign a new one. A new, verified revocation is never refused for a limit |
+| 503 | `identity_unavailable`, `store_unavailable` | Also when another action on the account is still running, or arks is stopping. This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
+| 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up. Also the answer to every action while identity's keys can't be fetched to check its signature |
+| 503 | `approvals_off` | Off here, or identity doesn't list this client |
+
+A body over 64 KiB is a `413` without a code.
+
+### Record
+
+Each action is one item in the reports table: the moderator, the account, the
+handle, the ticket, the confirmation, the time, the outcome, and the signed text
+with its signature. It is written as `pending` before identity is asked, and
+nothing is asked if that write fails. `outcome` then becomes `approved`,
+`alreadyApproved`, `revoked`, `notApproved`, `refused`, `notSent` (an outage came
+first; identity wasn't asked) or `unknown`. A record
+that stays `pending` was cut short: look the account up. That includes a record
+whose write succeeded but whose reply was lost: the action answers
+`503 outcome_unknown`, though identity was never asked. Requests refused before
+that point aren't recorded.
+
+`GET /moderation/v1/publishing-approvals?limit=&cursor=` lists them for
+moderators, newest first: `{"entries": [{id, action, moderator, subject, handle,
+ticket, adultConfirmed?, at, outcome}], "nextCursor"}`. The signature stays in
+the table. `limit` is 50 unless given, and at most 100. A record that can't be
+read is left out and logged at ERROR with its key, so a page can be shorter than
+`limit`; only `nextCursor` says whether there is more.
+
+#### Retention
+
+A record is removed two years after the action, or when the account it is about
+is deleted, whichever comes first. The two years are the table's TTL, which isn't
+immediate: DynamoDB typically removes an expired item within a few days.
+
+arks isn't told of a deletion. At startup and then once a day it looks up each
+account it has records about in identity's credentials table
+(`MODERATION_ACCOUNTS_TABLE`; authnz-rs `docs/account-deletion-lookup.md`) and
+deletes every record about a deleted one. So they are gone within about a day of
+the deletion while arks runs. Every account is looked up before anything is
+deleted: a run that can't read the records or an account deletes nothing. A
+failed run logs `records of deleted accounts not removed` at ERROR, with the AWS
+action that failed and no account or record ID, and is tried again every hour
+until it succeeds. Each run first tries both permissions on keys nothing has, so a
+missing one shows at startup and not when the first account is deleted.
+
+The table's point-in-time recovery can restore an item for 35 days after its
+removal. A deleted account's records are therefore beyond recovery about 36 days
+after the deletion while arks runs, and later if arks is down or its runs fail. A
+record that reached its two years has the same 35 days after the TTL removes it.
+
+- A record that can't be read is never deleted here, as its account isn't known.
+  Each run logs its key at ERROR and goes on with the others; its two years still
+  apply.
+- A record stays when the **moderator's** account is deleted: it is about the
+  account they acted on. It names the moderator by account ID only.
+- The removal goes on while `MODERATION_PUBLISHING_APPROVALS` is off, as long as
+  the table is set.
+- Reports and suspensions aren't touched.
+
+### When it takes effect
+
+The entitlement is in the token, so an approval reaches the next token minted. A
+revocation does not reach tokens already issued: for up to an hour plus 60
+seconds such a token still opens a publish session and saves a catalog, and an
+open session at the node lasts up to 15 minutes more. Recordings already
+published stay listed and playable. To stop an account at once, suspend it; to
+remove a recording, take it down.
+
 ## Storage
 
 One DynamoDB table in `us-east-1`, `prod-moderation-reports`, holds the reports
@@ -657,9 +853,9 @@ and the suspensions.
 
 | Attribute | Use |
 |---|---|
-| `report_id` (S, hash key) | Report ID; for a suspension, `suspension#<subject>`, which no report ID (a UUID) can take |
-| `status` (S), `received_at` (N) | GSI `status-received_at-index` (projection ALL), the moderator queue. Suspension items have neither, so they stay out of it |
-| `expires_at` (N) | TTL (retention); written only when a report is resolved. Suspension items never expire |
+| `report_id` (S, hash key) | Report ID; for a suspension, `suspension#<subject>`; for a publishing approval action, `publishing-approval#<id>`. No report ID (a UUID) can take either |
+| `status` (S), `received_at` (N) | GSI `status-received_at-index` (projection ALL), the moderator queue. Suspension items have neither, so they stay out of it. Approval actions have the status `publishing-approval`, which no report has |
+| `expires_at` (N) | TTL (retention); written when a report is resolved, and on an approval action (two years after it). Suspension items never expire |
 | `record` (S) | The full record as JSON: a report, or an account's current suspension and its history |
 | `version` (N) | Suspension items only: guards the read-modify-write of a suspend or lift |
 | `from_creator` (BOOL) | Reports since 0.19.0: the `fromCreator` filter. Older reports lack it and count as false |
@@ -743,8 +939,11 @@ What DynamoDB Local does not give you:
 The arks host needs `dynamodb:PutItem`, `GetItem` and `Query` on the table and
 its index, and `PutItem`, `GetItem` and `Scan` on the takedowns table when
 `MODERATION_TAKEDOWNS_TABLE` is set. A suspend writes the report and the suspension with
-`TransactWriteItems`, which IAM authorises as the `PutItem` of each item. arks
-never deletes anything:
+`TransactWriteItems`, which IAM authorises as the `PutItem` of each item. With
+`MODERATION_ACCOUNTS_TABLE` it also needs the last two statements: `DeleteItem`
+on publishing-approval items only, the one thing arks deletes, and `GetItem` of
+two attributes of identity's credentials table, by the conditions that identity's
+contract sets:
 
 ```json
 {
@@ -760,9 +959,43 @@ never deletes anything:
     "Effect": "Allow",
     "Action": ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Scan"],
     "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-takedowns"
+  }, {
+    "Effect": "Allow",
+    "Action": "dynamodb:DeleteItem",
+    "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/prod-moderation-reports",
+    "Condition": {
+      "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["publishing-approval#*"]},
+      "Null": {"dynamodb:LeadingKeys": "false"}
+    }
+  }, {
+    "Effect": "Allow",
+    "Action": "dynamodb:GetItem",
+    "Resource": "arn:aws:dynamodb:us-east-1:<account-id>:table/<identity's credentials table>",
+    "Condition": {
+      "ForAllValues:StringEquals": {"dynamodb:Attributes": ["user_id", "deleted_at"]},
+      "StringEquals": {"dynamodb:Select": "SPECIFIC_ATTRIBUTES"}
+    }
   }]
 }
 ```
+
+To turn publishing approvals on for a host that already runs the intake, add only
+the last two statements and leave its existing policies as they are. Then check
+the read as the arks user, on the account ID that no account has:
+
+```sh
+T=<identity's credentials table>
+K='{"user_id":{"S":"00000000-0000-0000-0000-000000000000"}}'
+# Must succeed, with no item:
+aws dynamodb get-item --region us-east-1 --table-name "$T" --key "$K" \
+    --projection-expression 'user_id, deleted_at'
+# Must be refused with AccessDeniedException:
+aws dynamodb get-item --region us-east-1 --table-name "$T" --key "$K"
+```
+
+If the first is refused too, arks deletes nothing and logs the error. Don't relax
+`StringEquals` on `dynamodb:Select` to `StringEqualsIfExists`: a read that names no
+attributes could then return the whole row.
 
 Production attaches this as the inline policy `arks-moderation-dynamodb` on the
 `arks-prod` IAM user. arks uses the default AWS credential chain, as the C2PA KMS
@@ -781,13 +1014,17 @@ MEDIA_PLATFORM_AUDIENCE=https://platform.arkavo.net  # default shown; also requi
 MODERATION_STATUS_INDEX=status-received_at-index  # default shown
 MODERATION_EXPECTED_AUD=arkavo                    # default shown
 MODERATION_COSE_KEYS_URL=…                        # default ${OIDC_ISSUER}/.well-known/cose-keys
-OIDC_ISSUER=https://identity.arkavo.net           # default shown; shared with the AuthZEN facade
+OIDC_ISSUER=https://identity.arkavo.net           # default shown; shared with the AuthZEN facade; not https -> arks does not start (a debug build takes http on loopback)
 MODERATION_RETENTION_DAYS=365
 MODERATION_RATE_LIMIT_HOURLY=10                   # 0 disables
 MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
 MODERATION_ALERTS=on                              # off (default) | on: pushes to moderators' phones; needs APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and OWNER_KAS_RELAY_CLIENT_SECRET (docs/owner-kas.md), not OWNER_KAS=on
+MODERATION_PUBLISHING_APPROVALS=on                # off (default) | on: moderators approve accounts to publish; needs ARKS_MODERATION_CLIENT_SECRET, MODERATION_ACCOUNTS_TABLE, and the client on identity's PUBLISHING_APPROVAL_CLIENT_IDS and MODERATION_CLIENT_IDS (without the second, a lookup of an account identity suspended logs ERROR and lacks that suspension's date)
+MODERATION_ACCOUNTS_TABLE=…                       # identity's credentials table; required with MODERATION_PUBLISHING_APPROVALS=on; while set, approval records about deleted accounts are removed daily
+ARKS_MODERATION_CLIENT_ID=arkavo-moderation       # default shown
+ARKS_MODERATION_CLIENT_SECRET=…                   # no default
 MODERATION_RECORDING_TAKEDOWNS=off                # off (default) | on: a takedown may name one recording; needs MODERATION_TAKEDOWNS_TABLE and a platform KAS that reads the scope
 MODERATION_DYNAMODB_ENDPOINT=http://127.0.0.1:8000 # development only: DynamoDB Local instead of AWS; unset in production
 MODERATION_TAKEDOWNS_TABLE=prod-moderation-takedowns # set: takedowns on (key release checks); unset: off
@@ -812,8 +1049,15 @@ Each stored report holds:
 - the app version and the two timestamps;
 - the last alert sent to moderators about it (`alertedHours`).
 
-It holds no IP address, device identifier or token. Rate-limit counters hold
-the account ID in Redis for at most a day. Records are deleted 365 days after
-resolution, and an open report is kept until it is resolved. The App Privacy
+Each publishing approval action holds the moderator's and the account's IDs, the
+account's handle, the ticket reference, the 18+ confirmation, the times and the
+moderator's passkey signature.
+
+Neither holds an IP address, device identifier or token. Rate-limit counters hold
+the account ID in Redis for at most a day. Reports are deleted 365 days after
+resolution, and an open report is kept until it is resolved. Approval actions go
+after two years, or within about a day of the account's deletion, and can be
+restored from the table's recovery window for 35 days more
+([Retention](#retention)). The App Privacy
 label (arkavo-ios ARK-388) and the privacy policy
 should describe this data.

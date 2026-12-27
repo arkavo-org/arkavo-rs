@@ -15,8 +15,11 @@
 //! - `DELETE /moderation/v1/takedowns/:policy_uuid`  moderators lift it
 //! - `GET    /moderation/v1/takedowns?state=active|lifted`  moderators list them;
 //!   listed service clients (the catalog node) read the complete active list
+//! - `/moderation/v1/publishing-approvals…`  moderators approve an account to
+//!   publish: see [`super::approvals`]
 
 use super::alerts::Alerts;
+use super::approvals::{self, Approvals};
 use super::auth::{AuthError, SessionVerifier};
 use super::document;
 use super::passkey::{PasskeyError, PasskeyVerifier};
@@ -53,7 +56,7 @@ const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// longer `reason`, and #93's identity call sends the stored reason unchanged.
 const MAX_SUSPENSION_REASON_LEN: usize = 1_024;
 /// A limiter slower than this is treated as unavailable, so the report goes through.
-const LIMITER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const LIMITER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Where moderator notifications and action events go (NATS in production).
 #[async_trait]
@@ -155,6 +158,8 @@ pub struct ModerationState {
     pub takedowns: Option<Takedowns>,
     /// `None` unless `MODERATION_ALERTS=on`: no pushes.
     pub alerts: Option<Arc<Alerts>>,
+    /// `None` unless `MODERATION_PUBLISHING_APPROVALS=on`: the routes are 503.
+    pub approvals: Option<Approvals>,
 }
 
 /// The takedown table and this instance's in-memory list of active ones,
@@ -207,6 +212,15 @@ pub fn router(state: Arc<ModerationState>) -> Router {
         get(get_report).patch(update_report),
     )
     .route("/moderation/v1/review-access", get(review_access))
+    .route("/moderation/v1/publishing-approvals", get(approvals::list))
+    .route(
+        "/moderation/v1/publishing-approvals/lookup",
+        post(approvals::lookup),
+    )
+    .route(
+        "/moderation/v1/publishing-approvals/actions",
+        post(approvals::act),
+    )
     .route(
         "/moderation/v1/suspensions/:subject",
         get(get_suspension).delete(lift_suspension),
@@ -279,7 +293,7 @@ fn store_status<'a>(
     }
 }
 
-fn rfc3339(ts: i64) -> String {
+pub(super) fn rfc3339(ts: i64) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default()
@@ -388,7 +402,7 @@ impl ModerationState {
         Ok(())
     }
 
-    async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
+    pub(super) async fn moderator(&self, headers: &HeaderMap) -> Result<String, AuthError> {
         self.verifier.moderator(headers).await
     }
 
@@ -540,14 +554,14 @@ pub struct ListParams {
     from_creator: Option<bool>,
 }
 
-fn encode_cursor(c: &Cursor) -> String {
+pub(super) fn encode_cursor(c: &Cursor) -> String {
     URL_SAFE_NO_PAD.encode(serde_json::to_vec(c).unwrap_or_default())
 }
 
 /// A cursor is only ever one this server issued: a stored report ID (the
 /// canonical UUID) and a receive time. Anything else is the client's error,
 /// not the store's.
-fn decode_cursor(s: &str) -> Option<Cursor> {
+pub(super) fn decode_cursor(s: &str) -> Option<Cursor> {
     let bytes = URL_SAFE_NO_PAD.decode(s).ok()?;
     let c: Cursor = serde_json::from_slice(&bytes).ok()?;
     let canonical = report_key(&c.id)?;
@@ -723,7 +737,7 @@ pub async fn update_report(
         );
     }
     // The takedown is recorded before the report is stored as actioned: if it fails the report is unchanged
-    // and the moderator retries. A retry for the same report leaves an active
+    // and the moderator retries. A write that ran out of time may still have been stored. A retry for the same report leaves an active
     // takedown as it is (no second history entry).
     let mut recorded: Option<String> = None;
     if let Some(TakedownTarget { policy, recording }) = target {
@@ -761,12 +775,12 @@ pub async fn update_report(
                     }
                     Err(e) => {
                         error!(
-                            "moderation report {}: takedown policy={policy} not recorded: {e:?}; report left unchanged",
+                            "moderation report {}: takedown policy={policy} may not have been recorded: {e:?}; report left unchanged",
                             next.id
                         );
                         return err_json(
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "takedown not recorded; the report is unchanged, try again",
+                            "the takedown may not have been recorded; the report is unchanged, try again",
                         );
                     }
                 }
@@ -963,7 +977,7 @@ pub async fn review_access(
 /// the same account. `None` when the subject fails the report identifier rules
 /// (empty, over 256 bytes, whitespace or control characters) or is only the
 /// prefix.
-fn account_id(subject: &str) -> Option<String> {
+pub(super) fn account_id(subject: &str) -> Option<String> {
     let subject = identifier(Some(subject.to_string()), "invalid subject")
         .ok()
         .flatten()?;
@@ -1334,6 +1348,8 @@ mod tests {
     use crate::modules::authzen::cose_keys::CoseKeyCache;
     use crate::modules::authzen::cwt_verify::test_support::{keypair, mint, mint_map};
     use crate::modules::moderation::alerts::memory::{MemoryPhones, RecordingPusher};
+    use crate::modules::moderation::approvals::Turns;
+    use crate::modules::moderation::approvals::memory::{FakeAuthority, MemoryAudit};
     use crate::modules::moderation::document::test_support::{KAS, policy, record, seal};
     use crate::modules::moderation::passkey::Status as PasskeyStatus;
     use crate::modules::moderation::passkey::test_support::{FakeStatus, encode, sign};
@@ -1400,6 +1416,9 @@ mod tests {
         pusher: Arc<RecordingPusher>,
         alerts: Arc<Alerts>,
         passkey_status: FakeStatus,
+        authority: Arc<FakeAuthority>,
+        audit: Arc<MemoryAudit>,
+        turns: Turns,
     }
 
     const READER: &str = "opentdf-platform";
@@ -1416,6 +1435,9 @@ mod tests {
 
     fn harness_limited(hourly: u64, with_takedowns: bool, reader_limits: ReaderLimits) -> Harness {
         let passkey_status = FakeStatus::held(VIEWER);
+        let authority = Arc::new(FakeAuthority::new(CREATOR));
+        let audit = Arc::new(MemoryAudit::default());
+        let turns = Turns::default();
         let (_, vk) = keypair();
         let takedown_store = Arc::new(MemoryTakedownStore::default());
         let takedown_list = Arc::new(TakedownList::default());
@@ -1439,7 +1461,7 @@ mod tests {
                 issuer: ISS.into(),
                 audience: "arkavo".into(),
                 platform_audience: PLATFORM_AUD.into(),
-                keys: CoseKeyCache::with_static_keys(vec![(KID.to_vec(), vk)]),
+                keys: CoseKeyCache::offline_with(vec![(KID.to_vec(), vk)]),
             },
             limiter: limiter.clone(),
             notifier: notes.clone(),
@@ -1453,6 +1475,11 @@ mod tests {
                 reader_limits,
             }),
             alerts: Some(alerts.clone()),
+            approvals: Some(Approvals {
+                authority: authority.clone(),
+                audit: audit.clone(),
+                turns: turns.clone(),
+            }),
         });
         Harness {
             app: router(state),
@@ -1466,6 +1493,9 @@ mod tests {
             pusher,
             alerts,
             passkey_status,
+            authority,
+            audit,
+            turns,
         }
     }
 
@@ -1511,6 +1541,7 @@ mod tests {
                     reader_limits: ReaderLimits::default(),
                 }),
                 alerts: None,
+                approvals: None,
             }
         }
     }
@@ -4012,5 +4043,10 @@ mod tests {
         sorted.sort();
         assert_eq!(listed, sorted);
         assert_eq!(listed.len(), 3);
+    }
+
+    mod publishing_approvals {
+        use super::*;
+        include!("approvals_tests.rs");
     }
 }
