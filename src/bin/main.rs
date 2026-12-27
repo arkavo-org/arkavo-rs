@@ -789,6 +789,7 @@ async fn run(
         info!("preflight: loading the configuration as startup does");
     }
     modules::identity_url::check(|k| env::var(k).ok())?;
+    let approval_turn = modules::moderation::approvals::Turn::default();
 
     // FairPlay credentials the operator named load now, as the first licence
     // request would load them, so a missing or unreadable file stops startup
@@ -1455,6 +1456,7 @@ async fn run(
                             &s.issuer,
                         )),
                         audit,
+                        turn: approval_turn.clone(),
                     })
                 }
                 None => {
@@ -1743,6 +1745,11 @@ async fn run(
     let addr = format!("0.0.0.0:{}", settings.port);
     info!("Starting unified server (HTTP + WebSocket) on {}", addr);
 
+    let stop_by = tokio::spawn(async {
+        shutdown_signal().await;
+        tokio::time::Instant::now() + DRAIN
+    });
+
     // Serve with or without TLS
     if let Some(tls_acceptor) = tls_acceptor {
         // TLS enabled - manual accept loop with per-connection TLS handshake
@@ -1795,6 +1802,11 @@ async fn run(
                 serving.abort();
             }
         }
+    }
+    // An approval action goes on after its client has left: it has the same
+    // time as the connections.
+    if !modules::moderation::approvals::settled(&approval_turn, stop_by.await?).await {
+        warn!("Shutdown: an approval action was cut short; its record stays pending");
     }
 
     Ok(())

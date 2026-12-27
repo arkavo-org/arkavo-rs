@@ -12,9 +12,7 @@
 //! record is written before identity is asked, so no approval exists that
 //! arks has no record of.
 
-use super::api::{
-    LIMITER_TIMEOUT, ModerationState, account_id, decode_cursor, encode_cursor, rfc3339,
-};
+use super::api::{LIMITER_TIMEOUT, ModerationState, account_id, encode_cursor, rfc3339};
 use super::auth::AuthError;
 use super::document;
 use super::passkey::{PasskeyError, PasskeySignature};
@@ -51,6 +49,9 @@ pub const LOOKUPS_PER_HOUR: u64 = 120;
 /// Approvals and repeated actions sent per moderator per hour, refused ones
 /// included. A new revocation neither counts nor is ever refused for it.
 pub const SENDS_PER_HOUR: u64 = 300;
+/// Actions sent per moderator per hour whose signature didn't verify. Counted
+/// apart, so they take nothing from those that do.
+pub const UNVERIFIED_PER_HOUR: u64 = 300;
 pub const ACTION_SCHEMA: &str = "arkavo.publishing-approval/1";
 /// A signed action is accepted this long after its `timestamp`.
 const ACTION_LIFETIME_SECS: i64 = 300;
@@ -81,6 +82,8 @@ pub enum Outcome {
     NotApproved,
     /// Refused by identity, or by the last check before it; nothing changed.
     Refused,
+    /// The last check couldn't be made, so identity wasn't asked.
+    NotSent,
     /// Identity gave no usable answer; it may have applied the change.
     Unknown,
 }
@@ -235,6 +238,17 @@ pub trait Authority: Send + Sync {
 pub struct Approvals {
     pub authority: Arc<dyn Authority>,
     pub audit: Arc<dyn AuditStore>,
+    pub turn: Turn,
+}
+
+/// Held by the action being carried out. One at a time, so an action's last
+/// check sees every earlier one.
+pub type Turn = Arc<tokio::sync::Mutex<()>>;
+
+/// At shutdown: wait for the action being carried out, also one whose client
+/// has left. `false` when `until` came first.
+pub async fn settled(turn: &Turn, until: tokio::time::Instant) -> bool {
+    tokio::time::timeout_at(until, turn.lock()).await.is_ok()
 }
 
 pub struct IdentityAuthority {
@@ -767,9 +781,6 @@ async fn apply(
         ));
     }
     let stored = approvals.audit.get(&action.id).await;
-    if action.kind == Act::Approve || matches!(stored, Ok(Some(_))) {
-        limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
-    }
     let now = chrono::Utc::now().timestamp();
     // A repeat is checked like the first. When identity can't be asked, all a
     // repeat is told is that its outcome isn't known.
@@ -783,6 +794,11 @@ async fn apply(
             now,
         )
         .await;
+    if checked.is_err() {
+        limit(state, "unverified", &moderator, UNVERIFIED_PER_HOUR, false).await?;
+    } else if action.kind == Act::Approve || matches!(stored, Ok(Some(_))) {
+        limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
+    }
     let unchecked = match checked {
         Ok(()) => false,
         Err(PasskeyError::Invalid(why)) => {
@@ -827,6 +843,12 @@ async fn apply(
             });
         }
         Some(r) if r.outcome == Outcome::Refused => return Err(changed()),
+        Some(r) if r.outcome == Outcome::NotSent => {
+            return Err(conflict(
+                "expired",
+                "the action was not sent on; sign it again",
+            ));
+        }
         // Still running, cut short, or without an answer from identity.
         Some(_) => return Err(outcome_unknown()),
         None if unchecked => return Err(identity_unavailable()),
@@ -850,9 +872,14 @@ async fn apply(
     if action.kind == Act::Approve {
         limit(state, "approve", &moderator, APPROVALS_PER_HOUR, true).await?;
     }
+    let turn = approvals.turn.clone().lock_owned().await;
     // On its own task: it ends with a recorded result when the client goes away.
     let (state, approvals) = (state.clone(), approvals.clone());
-    let run = async move { carry_out(&state, &approvals, account, action, signed, now).await };
+    let run = async move {
+        let done = carry_out(&state, &approvals, account, action, signed, now).await;
+        drop(turn);
+        done
+    };
     tokio::spawn(run).await.unwrap_or_else(|e| {
         error!("moderation approval action cut short: {e}");
         Err(outcome_unknown())
@@ -913,8 +940,9 @@ async fn carry_out(
     {
         return Err(outcome_unknown());
     }
-    // Once more, right before the change: identity's routes take no expected
-    // state, so another moderator's change can still land after this read.
+    // Once more, right before the change. Actions here take turns, but identity's
+    // routes take no expected state, so a change made there by someone else can
+    // still land after this read.
     let answer = match current(state, approvals, account, &action).await {
         Ok(before) => {
             change(approvals, account, &action, &before.view)
@@ -924,7 +952,10 @@ async fn carry_out(
                     (outcome, AccountState { view, suspended })
                 })
         }
-        Err(refusal) => Err((Outcome::Refused, refusal)),
+        Err(refusal) => Err(match refusal.status() {
+            StatusCode::SERVICE_UNAVAILABLE => (Outcome::NotSent, refusal),
+            _ => (Outcome::Refused, refusal),
+        }),
     };
     record.outcome = match &answer {
         Ok((outcome, _)) | Err((outcome, _)) => *outcome,
@@ -1001,7 +1032,7 @@ pub async fn list(
         let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
         let after = match params.cursor.as_deref() {
             None => None,
-            Some(c) => Some(decode_cursor(c).ok_or_else(|| invalid("invalid cursor"))?),
+            Some(c) => Some(parse_cursor(c).ok_or_else(|| invalid("invalid cursor"))?),
         };
         approvals
             .audit
@@ -1023,6 +1054,13 @@ pub async fn list(
 pub struct ListParams {
     limit: Option<usize>,
     cursor: Option<String>,
+}
+
+/// A cursor as [`encode_cursor`] wrote it. Its id is whatever key the store
+/// gave, which for an item arks didn't write may be no UUID.
+fn parse_cursor(s: &str) -> Option<Cursor> {
+    let c: Cursor = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(s).ok()?).ok()?;
+    (!c.id.is_empty() && c.received_at >= 0).then_some(c)
 }
 
 /// The stored item's key for a record, which no report ID (a UUID) can take.
@@ -1302,6 +1340,8 @@ pub mod memory {
         /// Make the next change, but answer 409: identity's store lost the
         /// first reply and its retry found the change made.
         pub lost_reply: Mutex<bool>,
+        /// Fail the n-th next `show`.
+        pub fail_at_show: Mutex<Option<usize>>,
         /// The account's view from the n-th next `show` on.
         pub change_at_show: Mutex<Option<(usize, AccountView)>>,
         /// The account's view when the next change arrives.
@@ -1335,6 +1375,7 @@ pub mod memory {
                 fail: Mutex::default(),
                 fail_show: Mutex::default(),
                 lost_reply: Mutex::default(),
+                fail_at_show: Mutex::default(),
                 change_at_show: Mutex::default(),
                 change_at_write: Mutex::default(),
                 together: Mutex::default(),
@@ -1380,6 +1421,11 @@ pub mod memory {
             if *self.fail_show.lock().unwrap() {
                 return Err(AuthorityError::Unavailable);
             }
+            let fail = self.fail_at_show.lock().unwrap().take();
+            if fail == Some(1) {
+                return Err(AuthorityError::Unavailable);
+            }
+            *self.fail_at_show.lock().unwrap() = fail.map(|n| n - 1);
             let change = self.change_at_show.lock().unwrap().take();
             if let Some((n, v)) = change {
                 match n {

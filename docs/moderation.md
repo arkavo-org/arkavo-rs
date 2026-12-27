@@ -735,19 +735,21 @@ account with another granting source goes on publishing, and `sources` and
 An action is applied at most once: sent again, the same record is checked like
 the first time and changes nothing, so a repeated approval can't undo a later
 revocation. It answers `200` with the state as it is now if it took effect,
-`409 changed` if it was refused, and `503 outcome_unknown` if it is still
-running, was cut short, got no answer, or its result can't be read now. After
-either of those, look the account up and sign a new action. An action that has
-reached identity runs to its end, and its result is recorded, even when the
-client disconnects.
+`409 changed` if it was refused, `409 expired` if an outage stopped it before
+identity was asked, and `503 outcome_unknown` if it is still running, was cut
+short, got no answer, or its result can't be read now. After any of those, look
+the account up and sign a new action. A recorded action goes on, and its result
+is recorded, when the client disconnects. A shutdown waits for it within the 10
+seconds that open connections get; one that takes longer, or that a crash cuts
+short, stays `pending`.
 
-Two moderators acting on one account within the same moments aren't ordered.
-arks compares `stateVersion` twice, the second time right before it asks
-identity, but identity's routes take no expected state: a change that lands
-between that read and identity's write isn't noticed, and an approval can then
-follow a revocation its moderator never saw. The recorded outcome and the
-returned state come from identity's state after the write, so the answer shows
-what holds.
+arks carries out one action at a time and compares `stateVersion` again right
+before it asks identity, so of two moderators acting at once the second gets
+`409 changed`. Identity's routes take no expected state, though: a change made
+there by another client, or a request that arks gave up on and identity applies
+late, isn't noticed if it lands after that comparison. The recorded outcome and
+the returned state come from identity's state after the write, so the answer
+shows what holds.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -760,10 +762,10 @@ what holds.
 | 409 | `changed` | The approval or a suspension changed since the lookup |
 | 409 | `handle_moved` | The handle is no longer the subject's |
 | 409 | `suspended` | Approvals only. Lift the suspension first |
-| 409 | `expired` | The action is over 5 minutes old, or in the future: sign it again |
+| 409 | `expired` | The action is over 5 minutes old, in the future, or was stopped by an outage before identity was asked: sign it again |
 | 409 | `action_used` | The `id` was used for a different action |
 | 422 | `signature_invalid` | |
-| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, and 300 approvals and repeats sent, refused ones included. A revocation sent for the first time is never refused for a limit; a repeat of a recorded one can be |
+| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, 300 approvals and repeats sent, refused ones included, and, counted apart, 300 actions whose signature didn't verify. A verified revocation sent for the first time is never refused for a limit; a repeat of a recorded one can be |
 | 503 | `identity_unavailable`, `store_unavailable` | This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
 | 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |
@@ -776,7 +778,8 @@ Each action is one item in the reports table: the moderator, the account, the
 handle, the ticket, the confirmation, the time, the outcome, and the signed text
 with its signature. It is written as `pending` before identity is asked, and
 nothing is asked if that write fails. `outcome` then becomes `approved`,
-`alreadyApproved`, `revoked`, `notApproved`, `refused` or `unknown`. A record
+`alreadyApproved`, `revoked`, `notApproved`, `refused`, `notSent` (an outage came
+first; identity wasn't asked) or `unknown`. A record
 that stays `pending` was cut short: look the account up. That includes a record
 whose write succeeded but whose reply was lost: the action answers
 `503 outcome_unknown`, though identity was never asked. Requests refused before

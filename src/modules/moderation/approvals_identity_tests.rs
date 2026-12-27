@@ -181,7 +181,7 @@ async fn the_audit_store_speaks_dynamodb() {
     // One record that can't be read is not "no such record".
     assert!(store.get("bad").await.is_err());
     let (records, next) = store.list(2, None).await.unwrap();
-    assert_eq!(records, [r.clone()]);
+    assert_eq!(records, std::slice::from_ref(&r));
     let next = next.unwrap();
     assert_eq!((next.id.as_str(), next.received_at), ("bad", 1_799_999_999));
     let (records, end) = store.list(2, Some(next)).await.unwrap();
