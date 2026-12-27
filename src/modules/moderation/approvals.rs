@@ -238,17 +238,47 @@ pub trait Authority: Send + Sync {
 pub struct Approvals {
     pub authority: Arc<dyn Authority>,
     pub audit: Arc<dyn AuditStore>,
-    pub turn: Turn,
+    pub turns: Turns,
 }
 
-/// Held by the action being carried out. One at a time, so an action's last
-/// check sees every earlier one.
-pub type Turn = Arc<tokio::sync::Mutex<()>>;
+/// One action at a time on an account, so an action's last check sees every
+/// earlier one. Actions on different accounts don't wait for each other.
+#[derive(Clone, Default)]
+pub struct Turns(Arc<std::sync::Mutex<HashMap<Uuid, Turn>>>);
 
-/// At shutdown: wait for the action being carried out, also one whose client
-/// has left. `false` when `until` came first.
-pub async fn settled(turn: &Turn, until: tokio::time::Instant) -> bool {
-    tokio::time::timeout_at(until, turn.lock()).await.is_ok()
+type Turn = Arc<tokio::sync::Mutex<()>>;
+
+impl Turns {
+    /// Wait for the account's turn; it lasts until the guard is dropped.
+    pub(super) async fn take(&self, account: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Whoever holds a turn or waits for one has a reference to it.
+            turns.retain(|_, t| Arc::strong_count(t) > 1);
+            turns.entry(account).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// At shutdown: wait for the actions being carried out, also those whose
+    /// client has left. `false` when `until` came first.
+    pub async fn settled(&self, until: tokio::time::Instant) -> bool {
+        let turns: Vec<Turn> = {
+            let turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            turns.values().cloned().collect()
+        };
+        let all = async {
+            for t in &turns {
+                drop(t.lock().await);
+            }
+        };
+        tokio::time::timeout_at(until, all).await.is_ok()
+    }
 }
 
 pub struct IdentityAuthority {
@@ -872,7 +902,7 @@ async fn apply(
     if action.kind == Act::Approve {
         limit(state, "approve", &moderator, APPROVALS_PER_HOUR, true).await?;
     }
-    let turn = approvals.turn.clone().lock_owned().await;
+    let turn = approvals.turns.take(account).await;
     // On its own task: it ends with a recorded result when the client goes away.
     let (state, approvals) = (state.clone(), approvals.clone());
     let run = async move {
@@ -940,7 +970,7 @@ async fn carry_out(
     {
         return Err(outcome_unknown());
     }
-    // Once more, right before the change. Actions here take turns, but identity's
+    // Once more, right before the change. Actions here on one account take turns, but identity's
     // routes take no expected state, so a change made there by someone else can
     // still land after this read.
     let answer = match current(state, approvals, account, &action).await {

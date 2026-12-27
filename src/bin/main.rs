@@ -789,7 +789,7 @@ async fn run(
         info!("preflight: loading the configuration as startup does");
     }
     modules::identity_url::check(|k| env::var(k).ok())?;
-    let approval_turn = modules::moderation::approvals::Turn::default();
+    let approval_turns = modules::moderation::approvals::Turns::default();
 
     // FairPlay credentials the operator named load now, as the first licence
     // request would load them, so a missing or unreadable file stops startup
@@ -1456,7 +1456,7 @@ async fn run(
                             &s.issuer,
                         )),
                         audit,
-                        turn: approval_turn.clone(),
+                        turns: approval_turns.clone(),
                     })
                 }
                 None => {
@@ -1805,7 +1805,7 @@ async fn run(
     }
     // An approval action goes on after its client has left: it has the same
     // time as the connections.
-    if !modules::moderation::approvals::settled(&approval_turn, stop_by.await?).await {
+    if !approval_turns.settled(stop_by.await?).await {
         warn!("Shutdown: an approval action was cut short; its record stays pending");
     }
 

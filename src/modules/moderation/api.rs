@@ -1348,7 +1348,7 @@ mod tests {
     use crate::modules::authzen::cose_keys::CoseKeyCache;
     use crate::modules::authzen::cwt_verify::test_support::{keypair, mint, mint_map};
     use crate::modules::moderation::alerts::memory::{MemoryPhones, RecordingPusher};
-    use crate::modules::moderation::approvals::Turn;
+    use crate::modules::moderation::approvals::Turns;
     use crate::modules::moderation::approvals::memory::{FakeAuthority, MemoryAudit};
     use crate::modules::moderation::document::test_support::{KAS, policy, record, seal};
     use crate::modules::moderation::passkey::Status as PasskeyStatus;
@@ -1418,7 +1418,7 @@ mod tests {
         passkey_status: FakeStatus,
         authority: Arc<FakeAuthority>,
         audit: Arc<MemoryAudit>,
-        turn: Turn,
+        turns: Turns,
     }
 
     const READER: &str = "opentdf-platform";
@@ -1437,7 +1437,7 @@ mod tests {
         let passkey_status = FakeStatus::held(VIEWER);
         let authority = Arc::new(FakeAuthority::new(CREATOR));
         let audit = Arc::new(MemoryAudit::default());
-        let turn = Turn::default();
+        let turns = Turns::default();
         let (_, vk) = keypair();
         let takedown_store = Arc::new(MemoryTakedownStore::default());
         let takedown_list = Arc::new(TakedownList::default());
@@ -1478,7 +1478,7 @@ mod tests {
             approvals: Some(Approvals {
                 authority: authority.clone(),
                 audit: audit.clone(),
-                turn: turn.clone(),
+                turns: turns.clone(),
             }),
         });
         Harness {
@@ -1495,7 +1495,7 @@ mod tests {
             passkey_status,
             authority,
             audit,
-            turn,
+            turns,
         }
     }
 

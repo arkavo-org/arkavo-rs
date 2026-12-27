@@ -743,9 +743,10 @@ is recorded, when the client disconnects. A shutdown waits for it within the 10
 seconds that open connections get; one that takes longer, or that a crash cuts
 short, stays `pending`.
 
-arks carries out one action at a time and compares `stateVersion` again right
-before it asks identity, so of two moderators acting at once the second gets
-`409 changed`. Identity's routes take no expected state, though: a change made
+arks carries out one action at a time on an account and compares `stateVersion`
+again right before it asks identity, so of two moderators acting at once the
+second gets `409 changed`. Actions on different accounts don't wait for each
+other. Identity's routes take no expected state, though: a change made
 there by another client, or a request that arks gave up on and identity applies
 late, isn't noticed if it lands after that comparison. The recorded outcome and
 the returned state come from identity's state after the write, so the answer

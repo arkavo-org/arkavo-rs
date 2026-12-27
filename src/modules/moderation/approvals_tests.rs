@@ -1,6 +1,6 @@
 // Included in `api::tests`, whose harness it uses.
 
-use crate::modules::moderation::approvals::{Approval, AuthorityError, Outcome, settled};
+use crate::modules::moderation::approvals::{Approval, AuthorityError, Outcome};
 
 const LOOKUP: &str = "/moderation/v1/publishing-approvals/lookup";
 const ACTIONS: &str = "/moderation/v1/publishing-approvals/actions";
@@ -704,9 +704,9 @@ async fn an_action_outlives_the_client_that_sent_it() {
     assert_eq!(outcomes(&h), [Outcome::Pending]);
     // A shutdown waits for it, but not past its time.
     let within = |ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
-    assert!(!settled(&h.turn, within(50)).await);
+    assert!(!h.turns.settled(within(50)).await);
     hold.add_permits(1);
-    assert!(settled(&h.turn, within(5_000)).await);
+    assert!(h.turns.settled(within(5_000)).await);
     assert_eq!(outcomes(&h), [Outcome::Approved]);
 }
 
@@ -979,7 +979,7 @@ async fn an_outage_before_the_write_is_recorded_as_not_sent() {
 
 /// Two moderators, one account and one ticket: the second sees the first's.
 #[tokio::test]
-async fn actions_take_turns() {
+async fn actions_on_one_account_take_turns() {
     let h = harness(10);
     let (a, b) = (action(&h, "approve").await, action(&h, "approve").await);
     // Both are checked against the state before either is applied.
@@ -1002,4 +1002,25 @@ async fn actions_take_turns() {
     let mut kept = outcomes(&h);
     kept.sort_by_key(|o| *o != Outcome::Approved);
     assert_eq!(kept, [Outcome::Approved, Outcome::Refused]);
+}
+
+#[tokio::test]
+async fn an_action_on_another_account_does_not_wait() {
+    use std::time::Duration;
+    let turns = Turns::default();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let soon = Duration::from_millis(50);
+    let held = turns.take(a).await;
+    let other = tokio::time::timeout(soon, turns.take(b)).await;
+    assert!(other.is_ok(), "another account");
+    assert!(tokio::time::timeout(soon, turns.take(a)).await.is_err());
+    let within = || tokio::time::Instant::now() + soon;
+    assert!(!turns.settled(within()).await);
+    drop((held, other));
+    assert!(turns.settled(within()).await);
+    // A finished turn is forgotten, also one given up while waiting.
+    for _ in 0..100 {
+        turns.take(Uuid::new_v4()).await;
+    }
+    assert!(turns.len() <= 1);
 }
