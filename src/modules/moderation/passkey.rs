@@ -191,6 +191,20 @@ impl PasskeyVerifier {
         keys: &CoseKeyCache,
         now: i64,
     ) -> Result<(), PasskeyError> {
+        let credential_id = self.signed(signed, signature, account, keys, now).await?;
+        self.held(&credential_id, account).await
+    }
+
+    /// The part of [`Self::verify`] that needs only identity's key set. Answers
+    /// with the passkey's credential ID, for [`Self::held`].
+    pub async fn signed(
+        &self,
+        signed: &[u8],
+        signature: &PasskeySignature,
+        account: &str,
+        keys: &CoseKeyCache,
+        now: i64,
+    ) -> Result<Vec<u8>, PasskeyError> {
         let attestation = b64("credential", &signature.credential, MAX_ATTESTATION_BYTES)?;
         let credential = self.credential(&attestation, keys, now).await?;
         let credential_id = b64(
@@ -207,10 +221,15 @@ impl PasskeyVerifier {
         if credential.sub != account {
             return Err(PasskeyError::Refused("the passkey is another account's"));
         }
+        Ok(credential_id)
+    }
+
+    /// Whether `account` still holds the passkey, by identity.
+    pub async fn held(&self, credential_id: &[u8], account: &str) -> Result<(), PasskeyError> {
         // Encoded again rather than passed on: only base64url reaches the URL.
         match self
             .status
-            .status(&URL_SAFE_NO_PAD.encode(&credential_id))
+            .status(&URL_SAFE_NO_PAD.encode(credential_id))
             .await
         {
             Ok(Status::Held(sub)) if sub == account => Ok(()),
@@ -419,11 +438,18 @@ pub(crate) mod test_support {
 
     /// Answers with whatever the test last set.
     #[derive(Clone)]
-    pub struct FakeStatus(pub Arc<Mutex<Result<Status, String>>>);
+    pub struct FakeStatus(
+        pub Arc<Mutex<Result<Status, String>>>,
+        /// How often it was asked.
+        pub Arc<std::sync::atomic::AtomicUsize>,
+    );
 
     impl FakeStatus {
         pub fn held(sub: &str) -> Self {
-            Self(Arc::new(Mutex::new(Ok(Status::Held(sub.into())))))
+            Self(
+                Arc::new(Mutex::new(Ok(Status::Held(sub.into())))),
+                Arc::default(),
+            )
         }
 
         pub fn set(&self, answer: Result<Status, String>) {
@@ -434,6 +460,7 @@ pub(crate) mod test_support {
     #[async_trait]
     impl CredentialStatus for FakeStatus {
         async fn status(&self, _: &str) -> Result<Status, String> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.0.lock().unwrap().clone()
         }
     }

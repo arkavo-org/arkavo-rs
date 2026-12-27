@@ -746,11 +746,21 @@ short, stays `pending`.
 arks carries out one action at a time on an account and compares `stateVersion`
 again right before it asks identity, so of two moderators acting at once the
 second gets `409 changed`. Actions on different accounts don't wait for each
-other. Identity's routes take no expected state, though: a change made
-there by another client, or a request that arks gave up on and identity applies
-late, isn't noticed if it lands after that comparison. The recorded outcome and
-the returned state come from identity's state after the write, so the answer
-shows what holds.
+other. An action, a revocation too, waits at most 15 seconds for an earlier one
+on the same account. Then it answers `503 identity_unavailable`; nothing was
+changed or recorded, and the same signed action can be sent again within its 5
+minutes. An action that gets older than that while it waits is `409 expired`.
+Each call to the moderation store ends after 5 seconds, retries included.
+
+Two things aren't covered:
+
+- Identity's routes take no expected state. A change made there by another
+  client, or a request that arks gave up on and identity applies late, isn't
+  noticed if it lands after that comparison. The recorded outcome and the
+  returned state come from identity's state after the write, so the answer shows
+  what holds.
+- The order holds within one arks process. Two that run at the same time, as
+  during a replacement, don't wait for each other.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -766,9 +776,9 @@ shows what holds.
 | 409 | `expired` | The action is over 5 minutes old, in the future, or was stopped by an outage before identity was asked: sign it again |
 | 409 | `action_used` | The `id` was used for a different action |
 | 422 | `signature_invalid` | |
-| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, 300 approvals and repeats sent, refused ones included, and, counted apart, 300 actions whose signature didn't verify. A verified revocation sent for the first time is never refused for a limit; a repeat of a recorded one can be |
-| 503 | `identity_unavailable`, `store_unavailable` | This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
-| 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up |
+| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, 300 approvals and repeats sent, refused ones included, and, counted apart, 300 actions whose signature didn't verify. An approval counts as recorded only once its turn has come. One signed action can be sent 10 times an hour, whatever came of it; after that sign a new one. A new, verified revocation is never refused for a limit |
+| 503 | `identity_unavailable`, `store_unavailable` | Also when another action on the account is still running. This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
+| 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up. Also the answer to every action while identity's keys can't be fetched to check its signature |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |
 
 A body over 64 KiB is a `413` without a code.

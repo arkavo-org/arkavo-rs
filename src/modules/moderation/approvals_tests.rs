@@ -855,20 +855,16 @@ async fn a_repeat_while_something_is_down_does_not_say_nothing_changed() {
 async fn approvals_and_repeats_are_limited_and_a_new_revocation_never_is() {
     let h = harness(10);
     // Refused before it is recorded, over and over.
-    let r = action(&h, "approve").await;
+    let mut r = action(&h, "approve").await;
     h.authority.view.lock().unwrap().suspended = true;
-    for _ in 0..30 {
+    for _ in 0..298 {
+        r["id"] = json!(Uuid::new_v4().to_string());
         let got = submit_action(&h, &r).await;
         assert_eq!(coded(got), refusal(StatusCode::CONFLICT, "suspended"));
     }
     h.authority.view.lock().unwrap().suspended = false;
     assert_eq!(submit_action(&h, &r).await.0, StatusCode::CREATED);
-    let mut sent = 31;
-    while submit_action(&h, &r).await.0 == StatusCode::OK {
-        sent += 1;
-        assert!(sent <= 300);
-    }
-    assert_eq!(sent, 300);
+    assert_eq!(submit_action(&h, &r).await.0, StatusCode::OK);
     let too_many = refusal(StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
     // Over the limit an approval is refused, a new revocation never is.
     let n = changes(&h);
@@ -1023,4 +1019,102 @@ async fn an_action_on_another_account_does_not_wait() {
         turns.take(Uuid::new_v4()).await;
     }
     assert!(turns.len() <= 1);
+}
+
+/// One signature is good for ten sends, also when none of them is recorded.
+#[tokio::test]
+async fn one_action_is_sent_ten_times_at_most() {
+    let h = harness(10);
+    let mut r = action(&h, "revoke").await;
+    r["stateVersion"] = json!("0".repeat(64));
+    let asked = || h.passkey_status.1.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..10 {
+        let got = coded(submit_action(&h, &r).await);
+        assert_eq!(got, refusal(StatusCode::CONFLICT, "changed"));
+    }
+    let before = (asked(), h.authority.calls.lock().unwrap().len());
+    let got = coded(submit_action(&h, &r).await);
+    assert_eq!(got, refusal(StatusCode::TOO_MANY_REQUESTS, "too_many_requests"));
+    assert_eq!((asked(), h.authority.calls.lock().unwrap().len()), before);
+    // Another one isn't affected.
+    assert_eq!(act(&h, "revoke").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_expired_action_is_refused_without_asking_identity() {
+    let h = harness(10);
+    let mut r = action(&h, "revoke").await;
+    r["timestamp"] = json!(rfc3339(chrono::Utc::now().timestamp() - 310));
+    let calls = h.authority.calls.lock().unwrap().len();
+    let got = coded(submit_action(&h, &r).await);
+    assert_eq!(got, refusal(StatusCode::CONFLICT, "expired"));
+    assert_eq!(h.passkey_status.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(h.authority.calls.lock().unwrap().len(), calls);
+}
+
+/// The wait for the account's turn ends, and leaves nothing behind.
+#[tokio::test]
+async fn an_action_waits_only_so_long_for_its_turn() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    tokio::time::pause();
+    let held = h.turns.take(h.authority.account).await;
+    let start = tokio::time::Instant::now();
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        submit_action(&h, &r),
+    );
+    let got = coded(sent.await.expect("an answer"));
+    assert_eq!(got, refusal(StatusCode::SERVICE_UNAVAILABLE, "identity_unavailable"));
+    assert!(start.elapsed() <= std::time::Duration::from_secs(16));
+    assert_eq!((changes(&h), outcomes(&h).len()), (0, 0));
+    assert!(!h.limiter.0.lock().unwrap().keys().any(|k| k.contains(":approve:")));
+    drop(held);
+    assert_eq!(submit_action(&h, &r).await.0, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn an_action_that_expires_while_it_waits_is_not_applied() {
+    let h = harness(10);
+    let mut r = action(&h, "approve").await;
+    r["timestamp"] = json!(rfc3339(chrono::Utc::now().timestamp() - 298));
+    let held = h.turns.take(h.authority.account).await;
+    let free = async {
+        tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+        drop(held);
+    };
+    let (got, ()) = tokio::join!(submit_action(&h, &r), free);
+    assert_eq!(coded(got), refusal(StatusCode::CONFLICT, "expired"));
+    assert_eq!((changes(&h), outcomes(&h).len()), (0, 0));
+    assert!(!h.limiter.0.lock().unwrap().keys().any(|k| k.contains(":approve:")));
+}
+
+/// A signature whose attestation names a key identity's cached set lacks.
+fn signed_with_unknown_key() -> String {
+    use crate::modules::moderation::passkey::{CREDENTIAL_CONTENT_TYPE, test_support::*};
+    let mut s = sign(MODERATOR, b"any");
+    let credential = sign_credential(
+        vec![],
+        &passkey(9),
+        b"another",
+        Some(CREDENTIAL_CONTENT_TYPE),
+    );
+    s.credential = URL_SAFE_NO_PAD.encode(credential);
+    encode(&s)
+}
+
+/// Without identity's keys nothing about the signature is known, so the answer
+/// doesn't depend on whether the action is recorded.
+#[tokio::test]
+async fn an_unchecked_signature_is_answered_alike_for_every_action() {
+    let h = harness(10);
+    let known = action(&h, "approve").await;
+    submit_action(&h, &known).await;
+    let new = action(&h, "approve").await;
+    for r in [known, new] {
+        let mut body = signed_by(MODERATOR, &r);
+        body["signature"] = json!(signed_with_unknown_key());
+        let got = coded(send(&h, ACTIONS, MODERATOR, body).await);
+        assert_eq!(got, refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown"));
+    }
 }

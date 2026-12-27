@@ -1461,7 +1461,7 @@ mod tests {
                 issuer: ISS.into(),
                 audience: "arkavo".into(),
                 platform_audience: PLATFORM_AUD.into(),
-                keys: CoseKeyCache::with_static_keys(vec![(KID.to_vec(), vk)]),
+                keys: CoseKeyCache::offline_with(vec![(KID.to_vec(), vk)]),
             },
             limiter: limiter.clone(),
             notifier: notes.clone(),

@@ -56,6 +56,10 @@ pub const ACTION_SCHEMA: &str = "arkavo.publishing-approval/1";
 /// A signed action is accepted this long after its `timestamp`.
 const ACTION_LIFETIME_SECS: i64 = 300;
 const ACTION_SKEW_SECS: i64 = 60;
+/// How often one signed action can be sent in an hour, whatever comes of it.
+pub const SENDS_PER_ACTION: u64 = 10;
+/// How long an action waits for another one on the same account.
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_TICKET_LEN: usize = 64;
 const MAX_HANDLE_LEN: usize = 253;
 const DEFAULT_PAGE: usize = 50;
@@ -249,15 +253,18 @@ pub struct Turns(Arc<std::sync::Mutex<HashMap<Uuid, Turn>>>);
 type Turn = Arc<tokio::sync::Mutex<()>>;
 
 impl Turns {
-    /// Wait for the account's turn; it lasts until the guard is dropped.
-    pub(super) async fn take(&self, account: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Wait for the account's turn; it lasts until the guard is dropped. `None`
+    /// when it didn't come within [`TURN_WAIT`].
+    pub(super) async fn take(&self, account: Uuid) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let turn = {
             let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
             // Whoever holds a turn or waits for one has a reference to it.
             turns.retain(|_, t| Arc::strong_count(t) > 1);
             turns.entry(account).or_default().clone()
         };
-        turn.lock_owned().await
+        tokio::time::timeout(TURN_WAIT, turn.lock_owned())
+            .await
+            .ok()
     }
 
     #[cfg(test)]
@@ -810,42 +817,54 @@ async fn apply(
             "a moderator can't approve or revoke their own account",
         ));
     }
-    let stored = approvals.audit.get(&action.id).await;
-    let now = chrono::Utc::now().timestamp();
-    // A repeat is checked like the first. When identity can't be asked, all a
-    // repeat is told is that its outcome isn't known.
-    let checked = state
+    // First what costs nothing but this check: a send that fails it reaches
+    // neither the store nor identity.
+    let signed_with = state
         .passkeys
-        .verify(
+        .signed(
             signed.record.as_bytes(),
             &signature,
             &moderator,
             &state.verifier.keys,
-            now,
+            chrono::Utc::now().timestamp(),
         )
         .await;
-    if checked.is_err() {
+    let credential = match signed_with {
+        Ok(credential) => credential,
+        Err(e) => {
+            limit(state, "unverified", &moderator, UNVERIFIED_PER_HOUR, false).await?;
+            // Without identity's keys nobody is shown to have signed this, so
+            // the answer is the same whether or not the action is recorded.
+            return Err(match e {
+                PasskeyError::Unavailable(why) => {
+                    error!("moderation approval action not checked: {why}");
+                    outcome_unknown()
+                }
+                e => not_signed(e),
+            });
+        }
+    };
+    let this_action = format!("action:{}", action.id);
+    limit(state, &this_action, &moderator, SENDS_PER_ACTION, false).await?;
+    let stored = approvals.audit.get(&action.id).await;
+    if matches!(stored, Ok(None)) && !is_current(at) {
+        return Err(expired());
+    }
+    // A repeat is checked like the first. When identity can't be asked, all a
+    // repeat is told is that its outcome isn't known.
+    let held = state.passkeys.held(&credential, &moderator).await;
+    if held.is_err() {
         limit(state, "unverified", &moderator, UNVERIFIED_PER_HOUR, false).await?;
     } else if action.kind == Act::Approve || matches!(stored, Ok(Some(_))) {
         limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
     }
-    let unchecked = match checked {
+    let unchecked = match held {
         Ok(()) => false,
-        Err(PasskeyError::Invalid(why)) => {
-            info!("moderation approval action refused: {why}");
-            return Err(refuse(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "signature_invalid",
-                "the passkey signature does not verify",
-            ));
-        }
-        Err(PasskeyError::Refused(why)) => {
-            return Err(refuse(StatusCode::FORBIDDEN, "passkey_refused", why));
-        }
         Err(PasskeyError::Unavailable(why)) => {
             error!("moderation approval action not checked: {why}");
             true
         }
+        Err(e) => return Err(not_signed(e)),
     };
     // A recorded action is never applied again, whatever became of it: a
     // repeated approval can't undo a later revocation.
@@ -884,12 +903,6 @@ async fn apply(
         None if unchecked => return Err(identity_unavailable()),
         None => {}
     }
-    if at < now - ACTION_LIFETIME_SECS || at > now + ACTION_SKEW_SECS {
-        return Err(conflict(
-            "expired",
-            "the signed action is too old; sign it again",
-        ));
-    }
     let owner = approvals
         .authority
         .resolve(&action.handle)
@@ -899,10 +912,22 @@ async fn apply(
         return Err(handle_moved());
     }
     current(state, approvals, account, &action).await?;
+    let Some(turn) = approvals.turns.take(account).await else {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_unavailable",
+            "another action on this account is still running; this request changed nothing",
+        ));
+    };
+    // The wait may have outlasted it.
+    if !is_current(at) {
+        return Err(expired());
+    }
+    // Only an approval that goes on to be recorded counts.
     if action.kind == Act::Approve {
         limit(state, "approve", &moderator, APPROVALS_PER_HOUR, true).await?;
     }
-    let turn = approvals.turns.take(account).await;
+    let now = chrono::Utc::now().timestamp();
     // On its own task: it ends with a recorded result when the client goes away.
     let (state, approvals) = (state.clone(), approvals.clone());
     let run = async move {
@@ -914,6 +939,32 @@ async fn apply(
         error!("moderation approval action cut short: {e}");
         Err(outcome_unknown())
     })
+}
+
+/// Whether an action signed at `at` is still accepted.
+fn is_current(at: i64) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    (now - ACTION_LIFETIME_SECS..=now + ACTION_SKEW_SECS).contains(&at)
+}
+
+fn expired() -> Refusal {
+    conflict("expired", "the signed action is too old; sign it again")
+}
+
+/// The refusal for a signature that isn't the moderator's.
+fn not_signed(e: PasskeyError) -> Refusal {
+    match e {
+        PasskeyError::Invalid(why) => {
+            info!("moderation approval action refused: {why}");
+            refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "signature_invalid",
+                "the passkey signature does not verify",
+            )
+        }
+        PasskeyError::Refused(why) => refuse(StatusCode::FORBIDDEN, "passkey_refused", why),
+        PasskeyError::Unavailable(_) => identity_unavailable(),
+    }
 }
 
 /// The account's state, if it is still the one the action was signed for.
@@ -970,9 +1021,9 @@ async fn carry_out(
     {
         return Err(outcome_unknown());
     }
-    // Once more, right before the change. Actions here on one account take turns, but identity's
-    // routes take no expected state, so a change made there by someone else can
-    // still land after this read.
+    // Once more, right before the change. Actions here on one account take
+    // turns, but identity's routes take no expected state, so a change made
+    // there by someone else can still land after this read.
     let answer = match current(state, approvals, account, &action).await {
         Ok(before) => {
             change(approvals, account, &action, &before.view)
