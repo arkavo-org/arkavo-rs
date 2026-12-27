@@ -150,7 +150,7 @@ means receivers retry, which the design allows.
 | `OWNER_KAS_RELAY_CLIENT_AUDIENCE` | — | sent as `audience` on the token request; identity 0.31.0 needs none |
 | `OWNER_KAS_RELAY_URL` | `{OIDC_ISSUER}/owner-kas/routes/{route_id}/relay` | |
 | `OWNER_KAS_PUSH_URL` | `{OIDC_ISSUER}/owner-kas/routes/{route_id}/relay/push` | the service `DELETE` |
-| `OIDC_ISSUER` | `https://identity.arkavo.net` | token issuer, COSE keys, token endpoint |
+| `OIDC_ISSUER` | `https://identity.arkavo.net` | token issuer, COSE keys, token endpoint; arks does not start when this, `OWNER_KAS_RELAY_URL` or `OWNER_KAS_PUSH_URL` is not https (a debug build also takes http on loopback, for a local identity) |
 | `MEDIA_PLATFORM_AUDIENCE` | `https://platform.arkavo.net` | required in the owner's session `aud` |
 | `APNS_KEY_PATH`, `APNS_KEY_ID`, `APNS_TEAM_ID` | — | all three or none; none queues without alerts |
 | `APNS_TOPIC` | `com.arkavo.Arkavo` | |

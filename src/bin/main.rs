@@ -788,6 +788,7 @@ async fn run(
         modules::preflight::check_paths(std::env::vars())?;
         info!("preflight: loading the configuration as startup does");
     }
+    modules::identity_url::check(|k| env::var(k).ok())?;
 
     // FairPlay credentials the operator named load now, as the first licence
     // request would load them, so a missing or unreadable file stops startup
