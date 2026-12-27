@@ -1,6 +1,6 @@
 // Included in `api::tests`, whose harness it uses.
 
-use crate::modules::moderation::approvals::{AuthorityError, Outcome};
+use crate::modules::moderation::approvals::{Approval, AuthorityError, Outcome};
 
 const LOOKUP: &str = "/moderation/v1/publishing-approvals/lookup";
 const ACTIONS: &str = "/moderation/v1/publishing-approvals/actions";
@@ -264,6 +264,7 @@ async fn a_malformed_action_is_refused() {
         with("schema", json!("arkavo.moderation-report/1")),
         with("id", json!(REPORT_ID)),
         with("kind", json!("suspend")),
+        with("kind", json!({"approve": null})),
         with("subject", json!(format!("arkavo:{CREATOR}"))),
         with("handle", json!("FAN.example")),
         with("ticket", json!("")),
@@ -566,7 +567,7 @@ async fn approvals_are_limited_per_moderator_and_need_the_counter() {
     let (_, headers, _) = call(&h.app, "POST", ACTIONS, Some(&token(MODERATOR)), Some(body)).await;
     assert!(headers.contains_key("retry-after"));
     assert_eq!(h.audit.latest().len(), 20);
-    // Taking an approval back is never limited.
+    // Taking an approval back has only the limit every send counts for.
     for _ in 0..25 {
         assert_eq!(act(&h, "revoke").await.0, StatusCode::OK);
     }
@@ -648,4 +649,249 @@ async fn a_session_with_the_prefixed_subject_signs_with_the_bare_account_id() {
     let (s, v) = send(&h, ACTIONS, &sub, signed_by(MODERATOR, &r)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(h.audit.latest()[0].moderator, MODERATOR);
+}
+
+fn another_moderators(ticket: &str, granted_at: i64) -> Approval {
+    Approval {
+        reason: ticket.into(),
+        granted_at,
+        removed_at: None,
+        removal_reason: None,
+    }
+}
+
+/// The client goes away while identity is being asked: the action still ends
+/// with its result recorded.
+#[tokio::test]
+async fn an_action_outlives_the_client_that_sent_it() {
+    use tokio::io::AsyncWriteExt;
+    let h = harness(10);
+    let body = signed_by(MODERATOR, &action(&h, "approve").await).to_string();
+    h.passkey_status
+        .set(Ok(PasskeyStatus::Held(MODERATOR.into())));
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *h.authority.hold.lock().unwrap() = Some(hold.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {ACTIONS} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\ncontent-length: {}\r\n\r\n",
+        token(MODERATOR),
+        body.len()
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(body.as_bytes()).await.unwrap();
+    let wait = async |done: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    };
+    assert!(wait(&|| changes(&h) == 1).await);
+    drop(client);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(outcomes(&h), [Outcome::Pending]);
+    hold.add_permits(1);
+    assert!(wait(&|| outcomes(&h) == [Outcome::Approved]).await);
+}
+
+#[tokio::test]
+async fn two_copies_at_once_are_applied_once() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    // Both are past the look for an earlier copy before either goes on.
+    *h.authority.together.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let (a, b) = tokio::join!(submit_action(&h, &r), submit_action(&h, &r));
+    let mut got = [coded(a), coded(b)];
+    got.sort_by_key(|(s, _)| *s);
+    assert_eq!(got[0].0, StatusCode::CREATED);
+    assert_eq!(
+        got[1],
+        refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown")
+    );
+    assert_eq!(changes(&h), 1);
+    assert_eq!(outcomes(&h), [Outcome::Approved]);
+}
+
+/// Identity made the change, but answers 409 to its own store's retry.
+#[tokio::test]
+async fn a_change_identity_made_is_recorded_as_made_whatever_it_answers() {
+    let h = harness(10);
+    for (kind, status, outcome) in [
+        ("approve", StatusCode::CREATED, Outcome::Approved),
+        ("revoke", StatusCode::OK, Outcome::Revoked),
+    ] {
+        let r = action(&h, kind).await;
+        *h.authority.lost_reply.lock().unwrap() = true;
+        let (s, v) = submit_action(&h, &r).await;
+        assert_eq!((s, &v["approval"]["approved"]), (status, &json!(kind == "approve")));
+        assert_eq!(outcomes(&h).last(), Some(&outcome));
+        assert_eq!(submit_action(&h, &r).await.0, StatusCode::OK);
+    }
+    // A 409 that can't be looked into is not "nothing changed".
+    let r = action(&h, "approve").await;
+    *h.authority.lost_reply.lock().unwrap() = true;
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    *h.authority.hold.lock().unwrap() = Some(hold.clone());
+    let unknown = refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown");
+    let (got, ()) = tokio::join!(submit_action(&h, &r), async {
+        while changes(&h) < 3 {
+            tokio::task::yield_now().await;
+        }
+        *h.authority.fail_show.lock().unwrap() = true;
+        hold.add_permits(1);
+    });
+    assert_eq!(coded(got), unknown);
+    assert_eq!(outcomes(&h).last(), Some(&Outcome::Unknown));
+}
+
+/// Another moderator acts after this action's checks.
+#[tokio::test]
+async fn a_change_just_before_the_write_stops_the_action() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    let mut theirs = h.authority.view.lock().unwrap().clone();
+    let mut a = another_moderators("SUP-7", 1_799_999_000);
+    a.removed_at = Some(1_799_999_100);
+    a.removal_reason = Some("SUP-8".into());
+    theirs.record = Some(a);
+    *h.authority.change_at_show.lock().unwrap() = Some((2, theirs));
+    let changed = refusal(StatusCode::CONFLICT, "changed");
+    assert_eq!(coded(submit_action(&h, &r).await), changed);
+    assert_eq!(changes(&h), 0);
+    assert_eq!(outcomes(&h), [Outcome::Refused]);
+    assert_eq!(coded(submit_action(&h, &r).await), changed);
+}
+
+/// The outcome is what the write did, not what the read before it suggests.
+#[tokio::test]
+async fn a_revocation_is_recorded_by_what_it_took_back() {
+    let h = harness(10);
+    // Approved by another moderator as this revocation arrives.
+    let r = action(&h, "revoke").await;
+    let mut theirs = h.authority.view.lock().unwrap().clone();
+    theirs.approved = true;
+    theirs.record = Some(another_moderators("SUP-7", 1_799_999_000));
+    *h.authority.change_at_write.lock().unwrap() = Some(theirs);
+    assert_eq!(submit_action(&h, &r).await.0, StatusCode::OK);
+    assert_eq!(outcomes(&h), [Outcome::Revoked]);
+
+    // Taken back by another moderator as this revocation arrives.
+    let h = harness(10);
+    act(&h, "approve").await;
+    let r = action(&h, "revoke").await;
+    let mut theirs = h.authority.view.lock().unwrap().clone();
+    theirs.approved = false;
+    let a = theirs.record.as_mut().unwrap();
+    a.removed_at = Some(1_800_000_050);
+    a.removal_reason = Some("SUP-8".into());
+    *h.authority.change_at_write.lock().unwrap() = Some(theirs);
+    assert_eq!(submit_action(&h, &r).await.0, StatusCode::OK);
+    assert_eq!(outcomes(&h), [Outcome::Approved, Outcome::NotApproved]);
+}
+
+#[tokio::test]
+async fn a_repeat_is_checked_like_the_first() {
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    submit_action(&h, &r).await;
+    let mut other = signed_by(MODERATOR, &r);
+    let elsewhere = signed_by(MODERATOR, &action(&h, "revoke").await);
+    other["signature"] = elsewhere["signature"].clone();
+    assert_eq!(
+        coded(send(&h, ACTIONS, MODERATOR, other).await),
+        refusal(StatusCode::UNPROCESSABLE_ENTITY, "signature_invalid")
+    );
+    h.passkey_status.set(Ok(PasskeyStatus::Gone));
+    assert_eq!(
+        coded(send(&h, ACTIONS, MODERATOR, signed_by(MODERATOR, &r)).await),
+        refusal(StatusCode::FORBIDDEN, "passkey_refused")
+    );
+}
+
+/// "Nothing changed" is never said of an action that was applied.
+#[tokio::test]
+async fn a_repeat_while_something_is_down_does_not_say_nothing_changed() {
+    let unknown = refusal(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown");
+    let h = harness(10);
+    let r = action(&h, "approve").await;
+    submit_action(&h, &r).await;
+    for down in ["identity", "passkey status", "audit", "suspensions"] {
+        let set = |on: bool| match down {
+            "identity" => *h.authority.fail_show.lock().unwrap() = on,
+            "audit" => *h.audit.fail_get.lock().unwrap() = on,
+            "suspensions" => *h.suspensions.fail.lock().unwrap() = on,
+            _ => h.passkey_status.set(match on {
+                true => Err("down".into()),
+                false => Ok(PasskeyStatus::Held(MODERATOR.into())),
+            }),
+        };
+        set(true);
+        let got = send(&h, ACTIONS, MODERATOR, signed_by(MODERATOR, &r)).await;
+        assert_eq!(coded(got), unknown, "{down}");
+        set(false);
+        let got = send(&h, ACTIONS, MODERATOR, signed_by(MODERATOR, &r)).await;
+        assert_eq!(got.0, StatusCode::OK, "{down}");
+    }
+    assert_eq!(changes(&h), 1);
+}
+
+#[tokio::test]
+async fn every_send_counts_but_only_a_recorded_approval_uses_the_quota() {
+    let h = harness(10);
+    // Refused before it is recorded, over and over.
+    let r = action(&h, "approve").await;
+    h.authority.view.lock().unwrap().suspended = true;
+    for _ in 0..30 {
+        let got = submit_action(&h, &r).await;
+        assert_eq!(coded(got), refusal(StatusCode::CONFLICT, "suspended"));
+    }
+    h.authority.view.lock().unwrap().suspended = false;
+    assert_eq!(submit_action(&h, &r).await.0, StatusCode::CREATED);
+    let mut sent = 31;
+    while submit_action(&h, &r).await.0 == StatusCode::OK {
+        sent += 1;
+        assert!(sent <= 300);
+    }
+    assert_eq!(sent, 300);
+    let revoke = action(&h, "revoke").await;
+    let too_many = refusal(StatusCode::TOO_MANY_REQUESTS, "too_many_requests");
+    assert_eq!(coded(submit_action(&h, &revoke).await), too_many);
+}
+
+#[tokio::test]
+async fn the_list_checks_the_session_first_and_then_its_query() {
+    let h = harness(10);
+    for _ in 0..3 {
+        act(&h, "revoke").await;
+    }
+    let get = |query: &str, bearer: Option<String>| {
+        let (app, uri) = (h.app.clone(), format!("{LIST}?{query}"));
+        async move {
+            let (s, _, v) = call(&app, "GET", &uri, bearer.as_deref(), None).await;
+            (s, v)
+        }
+    };
+    for bad in ["limit=abc", "limit=-1", "limit=1&limit=2", "cursor=zz"] {
+        assert_eq!(
+            coded(get(bad, None).await),
+            refusal(StatusCode::UNAUTHORIZED, "sign_in_required"),
+            "{bad}"
+        );
+        assert_eq!(
+            coded(get(bad, Some(token(MODERATOR))).await),
+            refusal(StatusCode::BAD_REQUEST, "invalid_request"),
+            "{bad}"
+        );
+    }
+    for (query, n) in [("limit=0", 1), ("limit=2", 2), ("limit=100000", 3), ("", 3)] {
+        let (s, v) = get(query, Some(token(MODERATOR))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["entries"].as_array().unwrap().len(), n, "{query}");
+    }
 }

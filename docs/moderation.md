@@ -657,8 +657,9 @@ account. Identity holds the approval and derives the publish entitlement from it
 at every token mint (authnz-rs `docs/creator-publishing-entitlement.md`,
 "Publishing approval"). Identity sees only arks's `arkavo-moderation` client, so
 arks checks the moderator and keeps the record of who acted. On with
-`MODERATION_PUBLISHING_APPROVALS=on` (default off: every route is
-`503 approvals_off`). Added in arks 0.40.0.
+`MODERATION_PUBLISHING_APPROVALS=on` (default off: a moderator gets
+`503 approvals_off` on every route, anyone else the usual `401` or `403`). With
+`MODERATION_INTAKE` off the routes don't exist. Added in arks 0.40.0.
 
 All three routes need a moderator's session CWT. An approval or a revocation
 also needs that moderator's passkey signature over the exact action; the role
@@ -731,15 +732,26 @@ approval, otherwise `200`. A revocation takes back only Arkavo's approval; an
 account with another granting source goes on publishing, and `sources` and
 `canPublish` say so.
 
-An action is applied at most once, so an old approval can't undo a later
-revocation. Sent again, the same record changes nothing. It answers `200` with
-the state as it is now if it took effect, `409 changed` if identity refused it,
-and `503 outcome_unknown` if it is still running, was cut short or got no
-answer. After either of those, look the account up and sign a new action.
+An action is applied at most once: sent again, the same record is checked like
+the first time and changes nothing, so a repeated approval can't undo a later
+revocation. It answers `200` with the state as it is now if it took effect,
+`409 changed` if it was refused, and `503 outcome_unknown` if it is still
+running, was cut short, got no answer, or its result can't be read now. After
+either of those, look the account up and sign a new action. An action that has
+reached identity runs to its end, and its result is recorded, even when the
+client disconnects.
+
+Two moderators acting on one account within the same moments aren't ordered.
+arks compares `stateVersion` twice, the second time right before it asks
+identity, but identity's routes take no expected state: a change that lands
+between that read and identity's write isn't noticed, and an approval can then
+follow a revocation its moderator never saw. The recorded outcome and the
+returned state come from identity's state after the write, so the answer shows
+what holds.
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 400 | `invalid_request` | A malformed body, record, handle, ticket or cursor, or no 18+ confirmation |
+| 400 | `invalid_request` | A malformed body, record, handle, ticket, limit or cursor, or no 18+ confirmation |
 | 401 | `sign_in_required` | No valid person's session |
 | 403 | `not_moderator` | |
 | 403 | `own_account` | A moderator can't act on their own account |
@@ -751,8 +763,8 @@ answer. After either of those, look the account up and sign a new action.
 | 409 | `expired` | The action is over 5 minutes old, or in the future: sign it again |
 | 409 | `action_used` | The `id` was used for a different action |
 | 422 | `signature_invalid` | |
-| 429 | `too_many_requests` | With `Retry-After`. 20 approvals and 120 lookups per moderator per hour; revocations aren't limited |
-| 503 | `identity_unavailable`, `store_unavailable` | Nothing changed; try again |
+| 429 | `too_many_requests` | With `Retry-After`. Per moderator per hour: 20 approvals recorded, 120 lookups, and 300 actions sent, counting revocations, repeats and refused ones |
+| 503 | `identity_unavailable`, `store_unavailable` | This request changed nothing; try again. If the same action was sent before, look the account up: that one may have been applied |
 | 503 | `outcome_unknown` | It may or may not have been applied, or is still running: look the account up |
 | 503 | `approvals_off` | Off here, or identity doesn't list this client |
 
@@ -765,13 +777,17 @@ handle, the ticket, the confirmation, the time, the outcome, and the signed text
 with its signature. It is written as `pending` before identity is asked, and
 nothing is asked if that write fails. `outcome` then becomes `approved`,
 `alreadyApproved`, `revoked`, `notApproved`, `refused` or `unknown`. A record
-that stays `pending` was cut short: look the account up. Requests refused before
+that stays `pending` was cut short: look the account up. That includes a record
+whose write succeeded but whose reply was lost: the action answers
+`503 outcome_unknown`, though identity was never asked. Requests refused before
 that point aren't recorded.
 
 `GET /moderation/v1/publishing-approvals?limit=&cursor=` lists them for
 moderators, newest first: `{"entries": [{id, action, moderator, subject, handle,
 ticket, adultConfirmed?, at, outcome}], "nextCursor"}`. The signature stays in
-the table.
+the table. `limit` is 50 unless given, and at most 100. A record that can't be
+read is left out and logged at ERROR with its key, so a page can be shorter than
+`limit`; only `nextCursor` says whether there is more.
 
 #### Retention
 
@@ -795,6 +811,9 @@ removal. A deleted account's records are therefore beyond recovery about 36 days
 after the deletion while arks runs, and later if arks is down or its runs fail. A
 record that reached its two years has the same 35 days after the TTL removes it.
 
+- A record that can't be read is never deleted here, as its account isn't known.
+  Each run logs its key at ERROR and goes on with the others; its two years still
+  apply.
 - A record stays when the **moderator's** account is deleted: it is about the
   account they acted on. It names the moderator by account ID only.
 - The removal goes on while `MODERATION_PUBLISHING_APPROVALS` is off, as long as
@@ -985,7 +1004,7 @@ MODERATION_RATE_LIMIT_DAILY=50                    # 0 disables
 MODERATION_NATS_PREFIX=moderation
 AWS_REGION=us-east-1                              # for DynamoDB, if not already set
 MODERATION_ALERTS=on                              # off (default) | on: pushes to moderators' phones; needs APNS_KEY_PATH, APNS_KEY_ID, APNS_TEAM_ID and OWNER_KAS_RELAY_CLIENT_SECRET (docs/owner-kas.md), not OWNER_KAS=on
-MODERATION_PUBLISHING_APPROVALS=on                # off (default) | on: moderators approve accounts to publish; needs ARKS_MODERATION_CLIENT_SECRET, MODERATION_ACCOUNTS_TABLE, and the client on identity's PUBLISHING_APPROVAL_CLIENT_IDS
+MODERATION_PUBLISHING_APPROVALS=on                # off (default) | on: moderators approve accounts to publish; needs ARKS_MODERATION_CLIENT_SECRET, MODERATION_ACCOUNTS_TABLE, and the client on identity's PUBLISHING_APPROVAL_CLIENT_IDS and MODERATION_CLIENT_IDS (without the second, a lookup of an account identity suspended logs ERROR and lacks that suspension's date)
 MODERATION_ACCOUNTS_TABLE=…                       # identity's credentials table; required with MODERATION_PUBLISHING_APPROVALS=on; while set, approval records about deleted accounts are removed daily
 ARKS_MODERATION_CLIENT_ID=arkavo-moderation       # default shown
 ARKS_MODERATION_CLIENT_SECRET=…                   # no default

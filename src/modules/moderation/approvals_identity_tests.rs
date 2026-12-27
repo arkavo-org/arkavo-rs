@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::modules::owner_kas::identity::test_server::{TOKEN_OK, client_config, server};
+use std::sync::Mutex;
 
 const ID: &str = "33333333-3333-3333-3333-333333333333";
 const VIEW: &str = r#"{"user_id":"33333333-3333-3333-3333-333333333333","handle":"fan.example",
@@ -11,10 +12,7 @@ const VIEW: &str = r#"{"user_id":"33333333-3333-3333-3333-333333333333","handle"
     "suspended":false,"publishing":true}"#;
 
 fn identity(base: &str) -> IdentityAuthority {
-    let mut a = IdentityAuthority::new(client_config(base), base);
-    // Loopback test server is plain HTTP.
-    a.client.http = reqwest::Client::new();
-    a
+    IdentityAuthority::new(client_config(base), base)
 }
 
 fn account() -> Uuid {
@@ -99,9 +97,8 @@ async fn refusals_are_told_apart_from_no_answer() {
     }
 }
 
-#[test]
-fn a_record_is_stored_for_two_years_outside_the_report_queues() {
-    let r = AuditRecord {
+fn stored_record() -> AuditRecord {
+    AuditRecord {
         id: "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into(),
         action: Act::Approve,
         moderator: "m".into(),
@@ -115,7 +112,12 @@ fn a_record_is_stored_for_two_years_outside_the_report_queues() {
             record: "{}".into(),
             signature: "sig".into(),
         },
-    };
+    }
+}
+
+#[test]
+fn a_record_is_stored_for_two_years_outside_the_report_queues() {
+    let r = stored_record();
     let i = item(&r).unwrap();
     let s = |k: &str| i[k].as_s().unwrap().clone();
     assert_eq!(
@@ -134,4 +136,132 @@ fn a_record_is_stored_for_two_years_outside_the_report_queues() {
         serde_json::from_str::<AuditRecord>(&s("record")).unwrap(),
         r
     );
+}
+
+/// The store's requests and answers in DynamoDB's wire form.
+#[tokio::test]
+async fn the_audit_store_speaks_dynamodb() {
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let r = stored_record();
+    let key = format!("publishing-approval#{}", r.id);
+    let text = serde_json::to_string(&r).unwrap();
+    let last = json!({
+        "report_id": {"S": "publishing-approval#bad"},
+        "status": {"S": "publishing-approval"},
+        "received_at": {"N": "1799999999"},
+    });
+    let good = json!({"report_id": {"S": key}, "record": {"S": text}});
+    let bad = json!({"report_id": {"S": "publishing-approval#bad"}, "record": {"S": "{}"}});
+    let taken = r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException"}"#;
+    let answers = Mutex::new(std::collections::VecDeque::from([
+        ResponseTemplate::new(200).set_body_string("{}"),
+        ResponseTemplate::new(400).set_body_string(taken),
+        ResponseTemplate::new(200).set_body_string("{}"),
+        ResponseTemplate::new(200).set_body_json(json!({ "Item": good })),
+        ResponseTemplate::new(200).set_body_string("{}"),
+        ResponseTemplate::new(200).set_body_json(json!({"Item": bad})),
+        // The page ends with an item that can't be read.
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"Items": [good, bad], "LastEvaluatedKey": last})),
+        ResponseTemplate::new(200).set_body_json(json!({"Items": []})),
+        ResponseTemplate::new(200).set_body_string("{}"),
+    ]));
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(move |_: &Request| answers.lock().unwrap().pop_front().unwrap())
+        .mount(&server)
+        .await;
+    let client = memory::client_at(&server);
+    let store = DynamoAuditStore::new(client, "reports".into(), "by-status".into());
+    assert!(store.create(&r).await.unwrap());
+    assert!(!store.create(&r).await.unwrap());
+    store.put(&r).await.unwrap();
+    assert_eq!(store.get(&r.id).await.unwrap(), Some(r.clone()));
+    assert_eq!(store.get(&r.id).await.unwrap(), None);
+    // One record that can't be read is not "no such record".
+    assert!(store.get("bad").await.is_err());
+    let (records, next) = store.list(2, None).await.unwrap();
+    assert_eq!(records, [r.clone()]);
+    let next = next.unwrap();
+    assert_eq!((next.id.as_str(), next.received_at), ("bad", 1_799_999_999));
+    let (records, end) = store.list(2, Some(next)).await.unwrap();
+    assert!(records.is_empty() && end.is_none());
+    store.delete(&r.id).await.unwrap();
+
+    let sent: Vec<(String, Value)> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|q| {
+            let op = q.headers["x-amz-target"].to_str().unwrap();
+            let op = op.rsplit('.').next().unwrap().to_string();
+            (op, serde_json::from_slice(&q.body).unwrap())
+        })
+        .collect();
+    let ops: Vec<&str> = sent.iter().map(|(op, _)| op.as_str()).collect();
+    assert_eq!(
+        ops,
+        [
+            "PutItem",
+            "PutItem",
+            "PutItem",
+            "GetItem",
+            "GetItem",
+            "GetItem",
+            "Query",
+            "Query",
+            "DeleteItem"
+        ]
+    );
+    assert!(sent.iter().all(|(_, b)| b["TableName"] == "reports"));
+    let create = &sent[0].1;
+    assert_eq!(
+        create["ConditionExpression"],
+        "attribute_not_exists(report_id)"
+    );
+    assert_eq!(create["Item"]["report_id"], json!({ "S": key }));
+    assert_eq!(create["Item"]["record"], json!({ "S": text }));
+    // The result replaces the record.
+    assert_eq!(sent[2].1.get("ConditionExpression"), None);
+    assert_eq!(sent[3].1["ConsistentRead"], true);
+    assert_eq!(sent[3].1["Key"], json!({"report_id": {"S": key}}));
+    let query = &sent[6].1;
+    assert_eq!(query["IndexName"], "by-status");
+    assert_eq!(
+        query["ExpressionAttributeValues"],
+        json!({":s": {"S": "publishing-approval"}})
+    );
+    assert_eq!(
+        (&query["Limit"], &query["ScanIndexForward"]),
+        (&json!(2), &json!(false))
+    );
+    assert_eq!(query.get("ExclusiveStartKey"), None);
+    assert_eq!(sent[7].1["ExclusiveStartKey"], last);
+    assert_eq!(sent[8].1["Key"], json!({"report_id": {"S": key}}));
+}
+
+#[tokio::test]
+async fn an_answer_about_another_account_or_too_long_is_no_answer() {
+    let other = VIEW.replacen("33333333", "44444444", 1);
+    let long = VIEW.replacen("SUP-1", &"9".repeat(MAX_ANSWER), 1);
+    let (other, long): (&str, &str) = (other.leak(), long.leak());
+    let (base, seen) = server(vec![
+        (200, TOKEN_OK),
+        (200, other),
+        (201, other),
+        (200, other),
+        (200, long),
+        (200, VIEW),
+    ])
+    .await;
+    let a = identity(&base);
+    let none = AuthorityError::Unavailable;
+    assert_eq!(a.show(account()).await, Err(none.clone()));
+    let approved = a.approve(account(), "fan.example", "SUP-1").await;
+    assert_eq!(approved, Err(none.clone()));
+    assert_eq!(a.revoke(account(), "SUP-1").await, Err(none.clone()));
+    assert_eq!(a.show(account()).await, Err(none));
+    assert!(a.show(account()).await.is_ok());
+    assert_eq!(seen.lock().unwrap().len(), 6);
 }

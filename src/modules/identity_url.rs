@@ -26,19 +26,27 @@ fn check_with(get: impl Fn(&str) -> Option<String>, loopback_http: bool) -> Resu
         let Some(value) = get(name).filter(|v| !v.trim().is_empty()) else {
             continue;
         };
-        let ok = url::Url::parse(&value).is_ok_and(|u| match u.scheme() {
-            "https" => true,
-            "http" => loopback_http && is_loopback(&u),
-            _ => false,
-        });
-        if !ok {
+        let https = url::Url::parse(&value).is_ok_and(|u| u.scheme() == "https");
+        if !https && !(loopback_http && is_loopback_http(&value)) {
             return Err(format!("{name} must be an https address"));
         }
     }
     Ok(())
 }
 
-fn is_loopback(url: &url::Url) -> bool {
+/// Whether a client for `url` must refuse plain http: always, but for a
+/// loopback http address in a debug build.
+pub fn https_only(url: &str) -> bool {
+    !(cfg!(debug_assertions) && is_loopback_http(url))
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
     match url.host() {
         Some(url::Host::Domain(d)) => d == "localhost",
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -112,6 +120,19 @@ mod tests {
             "ftp://127.0.0.1",
         ] {
             assert!(debug(with("OIDC_ISSUER", v)).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn only_a_debug_build_and_loopback_http_leave_https() {
+        assert!(!https_only("http://127.0.0.1:8080/oauth/token"));
+        for url in [
+            "https://identity.example",
+            "http://identity.example",
+            "",
+            "x",
+        ] {
+            assert!(https_only(url), "{url}");
         }
     }
 }

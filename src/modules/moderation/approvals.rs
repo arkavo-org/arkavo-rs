@@ -20,11 +20,13 @@ use super::document;
 use super::passkey::{PasskeyError, PasskeySignature};
 use super::store::{Cursor, StoreError, unavailable};
 use super::takedown::strict_uuid;
+use crate::modules::http_client;
 use crate::modules::owner_kas::identity::{RelayClient, RelayClientConfig};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::types::AttributeValue;
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -41,11 +43,13 @@ use uuid::Uuid;
 /// Audit records are kept two years from the action, or until the account is
 /// deleted ([`super::erasure`]).
 pub const AUDIT_RETENTION_SECS: i64 = 730 * 86_400;
-/// Approvals per moderator per hour. An approval is refused when the counter
-/// can't be read; a lookup or revocation is not.
+/// Approvals recorded per moderator per hour. One is refused when the counter
+/// can't be read; nothing else is.
 pub const APPROVALS_PER_HOUR: u64 = 20;
 /// Lookups per moderator per hour.
 pub const LOOKUPS_PER_HOUR: u64 = 120;
+/// Actions sent per moderator per hour, repeats and refused ones included.
+pub const SENDS_PER_HOUR: u64 = 300;
 pub const ACTION_SCHEMA: &str = "arkavo.publishing-approval/1";
 /// A signed action is accepted this long after its `timestamp`.
 const ACTION_LIFETIME_SECS: i64 = 300;
@@ -54,6 +58,8 @@ const MAX_TICKET_LEN: usize = 64;
 const MAX_HANDLE_LEN: usize = 253;
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 100;
+/// The most of an identity answer that is read.
+const MAX_ANSWER: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +78,7 @@ pub enum Outcome {
     AlreadyApproved,
     Revoked,
     NotApproved,
-    /// Identity refused; nothing changed.
+    /// Refused by identity, or by the last check before it; nothing changed.
     Refused,
     /// Identity gave no usable answer; it may have applied the change.
     Unknown,
@@ -138,7 +144,7 @@ pub trait AuditStore: Send + Sync {
     async fn put(&self, record: &AuditRecord) -> Result<(), StoreError>;
     async fn delete(&self, id: &str) -> Result<(), StoreError>;
     async fn get(&self, id: &str) -> Result<Option<AuditRecord>, StoreError>;
-    /// Newest first.
+    /// Newest first. A record that can't be read is logged and left out.
     async fn list(
         &self,
         limit: usize,
@@ -173,10 +179,38 @@ pub struct AccountView {
     pub handle: String,
     pub approved: bool,
     pub record: Option<Approval>,
+    /// Approvals before `record`, each revoked.
+    #[serde(default)]
+    pub history: Vec<Approval>,
     /// Whether each source grants now; `None` when it couldn't be checked.
     pub sources: BTreeMap<String, Option<bool>>,
     pub suspended: bool,
     pub publishing: Option<bool>,
+}
+
+impl AccountView {
+    fn approvals(&self) -> impl Iterator<Item = &Approval> {
+        self.history.iter().chain(&self.record)
+    }
+
+    /// Whether an approval with this ticket was made since `before`.
+    fn approved_since(&self, before: &Self, ticket: &str) -> bool {
+        self.approvals().any(|a| {
+            a.reason == ticket
+                && !before
+                    .approvals()
+                    .any(|b| (b.granted_at, &b.reason) == (a.granted_at, &a.reason))
+        })
+    }
+
+    /// Whether an approval was taken back with this ticket since `before`.
+    fn revoked_since(&self, before: &Self, ticket: &str) -> bool {
+        self.approvals().any(|a| {
+            a.removed_at.is_some()
+                && a.removal_reason.as_deref() == Some(ticket)
+                && !before.approvals().any(|b| b == a)
+        })
+    }
 }
 
 /// Identity's publishing-approval routes.
@@ -231,11 +265,15 @@ impl IdentityAuthority {
             .ok_or(AuthorityError::Unavailable)?;
         match res.status().as_u16() {
             code @ (200 | 201) => {
-                let body = res.json().await.map_err(|_| {
-                    warn!("{what}: answer unparseable");
-                    AuthorityError::Unavailable
-                })?;
-                Ok((code, body))
+                let body = http_client::body_up_to(res, MAX_ANSWER).await;
+                let body = body.and_then(|b| serde_json::from_slice(&b).ok());
+                match body {
+                    Some(body) => Ok((code, body)),
+                    None => {
+                        warn!("{what}: answer unusable");
+                        Err(AuthorityError::Unavailable)
+                    }
+                }
             }
             404 => Err(AuthorityError::NotFound),
             code @ (400 | 409) => Err(AuthorityError::Refused(code)),
@@ -248,6 +286,21 @@ impl IdentityAuthority {
                 Err(AuthorityError::Unavailable)
             }
         }
+    }
+
+    /// A call answered with the state of `account`, and of no other.
+    async fn account_call(
+        &self,
+        what: &str,
+        account: Uuid,
+        request: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    ) -> Result<(u16, AccountView), AuthorityError> {
+        let (code, view): (_, AccountView) = self.call(what, request).await?;
+        if view.user_id != account {
+            error!("{what}: identity answered for another account");
+            return Err(AuthorityError::Unavailable);
+        }
+        Ok((code, view))
     }
 }
 
@@ -268,7 +321,8 @@ impl Authority for IdentityAuthority {
     async fn show(&self, account: Uuid) -> Result<AccountView, AuthorityError> {
         let url = self.account_url(account);
         let what = "moderation: approval read";
-        Ok(self.call(what, |http| http.get(&url)).await?.1)
+        let read = self.account_call(what, account, |http| http.get(&url));
+        Ok(read.await?.1)
     }
 
     async fn approve(
@@ -280,7 +334,9 @@ impl Authority for IdentityAuthority {
         let url = self.account_url(account);
         let body = json!({"handle": handle, "reason": ticket, "adult_confirmed": true});
         let (code, view) = self
-            .call("moderation: approval", |http| http.put(&url).json(&body))
+            .account_call("moderation: approval", account, |http| {
+                http.put(&url).json(&body)
+            })
             .await?;
         Ok((code == 201, view))
     }
@@ -290,7 +346,7 @@ impl Authority for IdentityAuthority {
         let body = json!({ "reason": ticket });
         let what = "moderation: revocation";
         Ok(self
-            .call(what, |http| http.delete(&url).json(&body))
+            .account_call(what, account, |http| http.delete(&url).json(&body))
             .await?
             .1)
     }
@@ -410,7 +466,7 @@ fn identity_unavailable() -> Refusal {
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
         "identity_unavailable",
-        "identity can't be reached; nothing changed",
+        "identity can't be reached; this request changed nothing",
     )
 }
 
@@ -419,7 +475,7 @@ fn store_unavailable(e: StoreError) -> Refusal {
     refuse(
         StatusCode::SERVICE_UNAVAILABLE,
         "store_unavailable",
-        "the moderation store can't be reached; nothing changed",
+        "the moderation store can't be reached; this request changed nothing",
     )
 }
 
@@ -607,6 +663,7 @@ pub async fn lookup(
 struct Action {
     schema: String,
     id: String,
+    #[serde(deserialize_with = "kind")]
     kind: Act,
     moderator: String,
     subject: String,
@@ -616,6 +673,15 @@ struct Action {
     #[serde(default, deserialize_with = "document::present")]
     adult_confirmed: Option<bool>,
     timestamp: String,
+}
+
+/// A plain string: serde also reads an enum from `{"approve": null}`.
+fn kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Act, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "approve" => Ok(Act::Approve),
+        "revoke" => Ok(Act::Revoke),
+        _ => Err(serde::de::Error::custom("unknown kind")),
+    }
 }
 
 impl Action {
@@ -672,7 +738,7 @@ pub async fn act(
 }
 
 async fn apply(
-    state: &ModerationState,
+    state: &Arc<ModerationState>,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(StatusCode, AccountState), Refusal> {
@@ -699,33 +765,11 @@ async fn apply(
             "a moderator can't approve or revoke their own account",
         ));
     }
-    // A recorded action is never applied again, whatever became of it: an old
-    // approval can't undo a later revocation.
-    let stored = approvals
-        .audit
-        .get(&action.id)
-        .await
-        .map_err(store_unavailable)?;
-    match stored {
-        Some(r) if r.signed.record != signed.record => {
-            return Err(conflict("action_used", "this action id was already used"));
-        }
-        Some(r) if r.outcome.is_applied() => {
-            return Ok((StatusCode::OK, read_state(state, approvals, account).await?));
-        }
-        Some(r) if r.outcome == Outcome::Refused => return Err(changed()),
-        // Still running, cut short, or without an answer from identity.
-        Some(_) => return Err(outcome_unknown()),
-        None => {}
-    }
+    limit(state, "send", &moderator, SENDS_PER_HOUR, false).await?;
     let now = chrono::Utc::now().timestamp();
-    if at < now - ACTION_LIFETIME_SECS || at > now + ACTION_SKEW_SECS {
-        return Err(conflict(
-            "expired",
-            "the signed action is too old; sign it again",
-        ));
-    }
-    state
+    // A repeat is checked like the first. When identity can't be asked, all a
+    // repeat is told is that its outcome isn't known.
+    let checked = state
         .passkeys
         .verify(
             signed.record.as_bytes(),
@@ -734,24 +778,61 @@ async fn apply(
             &state.verifier.keys,
             now,
         )
-        .await
-        .map_err(|e| match e {
-            PasskeyError::Invalid(why) => {
-                info!("moderation approval action refused: {why}");
-                refuse(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "signature_invalid",
-                    "the passkey signature does not verify",
-                )
-            }
-            PasskeyError::Refused(why) => refuse(StatusCode::FORBIDDEN, "passkey_refused", why),
-            PasskeyError::Unavailable(why) => {
-                error!("moderation approval action not checked: {why}");
-                identity_unavailable()
-            }
-        })?;
-    if action.kind == Act::Approve {
-        limit(state, "approve", &moderator, APPROVALS_PER_HOUR, true).await?;
+        .await;
+    let unchecked = match checked {
+        Ok(()) => false,
+        Err(PasskeyError::Invalid(why)) => {
+            info!("moderation approval action refused: {why}");
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "signature_invalid",
+                "the passkey signature does not verify",
+            ));
+        }
+        Err(PasskeyError::Refused(why)) => {
+            return Err(refuse(StatusCode::FORBIDDEN, "passkey_refused", why));
+        }
+        Err(PasskeyError::Unavailable(why)) => {
+            error!("moderation approval action not checked: {why}");
+            true
+        }
+    };
+    // A recorded action is never applied again, whatever became of it: a
+    // repeated approval can't undo a later revocation.
+    let stored = approvals.audit.get(&action.id).await.map_err(|e| {
+        // An earlier copy may have been applied.
+        error!("moderation approvals: store: {e:?}");
+        outcome_unknown()
+    })?;
+    match stored {
+        Some(r) if r.signed.record != signed.record => {
+            return Err(match unchecked {
+                true => identity_unavailable(),
+                false => conflict("action_used", "this action id was already used"),
+            });
+        }
+        Some(_) if unchecked => return Err(outcome_unknown()),
+        Some(r) if r.outcome.is_applied() => {
+            let now = read_state(state, approvals, account).await;
+            return now.map(|s| (StatusCode::OK, s)).map_err(|e| {
+                // The 503s say that nothing changed, and this action did.
+                match e.status() {
+                    StatusCode::SERVICE_UNAVAILABLE => outcome_unknown(),
+                    _ => e,
+                }
+            });
+        }
+        Some(r) if r.outcome == Outcome::Refused => return Err(changed()),
+        // Still running, cut short, or without an answer from identity.
+        Some(_) => return Err(outcome_unknown()),
+        None if unchecked => return Err(identity_unavailable()),
+        None => {}
+    }
+    if at < now - ACTION_LIFETIME_SECS || at > now + ACTION_SKEW_SECS {
+        return Err(conflict(
+            "expired",
+            "the signed action is too old; sign it again",
+        ));
     }
     let owner = approvals
         .authority
@@ -761,31 +842,62 @@ async fn apply(
     if owner != account {
         return Err(handle_moved());
     }
-    let before = read_state(state, approvals, account).await?;
-    if before.view.handle != action.handle {
+    current(state, approvals, account, &action).await?;
+    if action.kind == Act::Approve {
+        limit(state, "approve", &moderator, APPROVALS_PER_HOUR, true).await?;
+    }
+    // On its own task: it ends with a recorded result when the client goes away.
+    let (state, approvals) = (state.clone(), approvals.clone());
+    let run = async move { carry_out(&state, &approvals, account, action, signed, now).await };
+    tokio::spawn(run).await.unwrap_or_else(|e| {
+        error!("moderation approval action cut short: {e}");
+        Err(outcome_unknown())
+    })
+}
+
+/// The account's state, if it is still the one the action was signed for.
+async fn current(
+    state: &ModerationState,
+    approvals: &Approvals,
+    account: Uuid,
+    action: &Action,
+) -> Result<AccountState, Refusal> {
+    let now = read_state(state, approvals, account).await?;
+    if now.view.handle != action.handle {
         return Err(handle_moved());
     }
-    if action.kind == Act::Approve && before.is_suspended() {
+    if action.kind == Act::Approve && now.is_suspended() {
         return Err(conflict(
             "suspended",
             "the account is suspended from publishing",
         ));
     }
-    if before.version() != action.state_version {
+    if now.version() != action.state_version {
         return Err(changed());
     }
+    Ok(now)
+}
 
+/// Record a checked action, ask identity, and record what came of it.
+async fn carry_out(
+    state: &ModerationState,
+    approvals: &Approvals,
+    account: Uuid,
+    action: Action,
+    signed: Signed,
+    at: i64,
+) -> Result<(StatusCode, AccountState), Refusal> {
     // The record first: identity never holds an approval arks has none of. Of
     // two copies of an action only the one that creates the record goes on.
     let mut record = AuditRecord {
-        id: action.id,
+        id: action.id.clone(),
         action: action.kind,
-        moderator,
+        moderator: action.moderator.clone(),
         account_id: account.to_string(),
-        handle: action.handle,
-        ticket: action.ticket,
+        handle: action.handle.clone(),
+        ticket: action.ticket.clone(),
         adult_confirmed: action.adult_confirmed,
-        at: now,
+        at,
         outcome: Outcome::Pending,
         signed,
     };
@@ -797,28 +909,21 @@ async fn apply(
     {
         return Err(outcome_unknown());
     }
-    let authority = &approvals.authority;
-    let answer =
-        match action.kind {
-            Act::Approve => authority
-                .approve(account, &record.handle, &record.ticket)
+    // Once more, right before the change: identity's routes take no expected
+    // state, so another moderator's change can still land after this read.
+    let answer = match current(state, approvals, account, &action).await {
+        Ok(before) => {
+            change(approvals, account, &action, &before.view)
                 .await
-                .map(|(new, view)| match new {
-                    true => (Outcome::Approved, view),
-                    false => (Outcome::AlreadyApproved, view),
-                }),
-            Act::Revoke => authority
-                .revoke(account, &record.ticket)
-                .await
-                .map(|view| match before.view.approved {
-                    true => (Outcome::Revoked, view),
-                    false => (Outcome::NotApproved, view),
-                }),
-        };
+                .map(|(outcome, view)| {
+                    let suspended = before.suspended;
+                    (outcome, AccountState { view, suspended })
+                })
+        }
+        Err(refusal) => Err((Outcome::Refused, refusal)),
+    };
     record.outcome = match &answer {
-        Ok((outcome, _)) => *outcome,
-        Err(AuthorityError::Unavailable) => Outcome::Unknown,
-        Err(_) => Outcome::Refused,
+        Ok((outcome, _)) | Err((outcome, _)) => *outcome,
     };
     if let Err(e) = approvals.audit.put(&record).await {
         error!(
@@ -830,29 +935,65 @@ async fn apply(
         "moderation approval action {}: {:?} {:?}",
         record.id, record.action, record.outcome
     );
-    let (outcome, view) = answer.map_err(|e| match e {
-        AuthorityError::NotFound => unknown_handle(),
-        AuthorityError::Refused(400) => handle_moved(),
-        AuthorityError::Refused(_) => changed(),
-        AuthorityError::NotAllowed => approvals_off(),
-        AuthorityError::Unavailable => outcome_unknown(),
-    })?;
+    let (outcome, now) = answer.map_err(|(_, refusal)| refusal)?;
     let status = match outcome {
         Outcome::Approved => StatusCode::CREATED,
         _ => StatusCode::OK,
     };
-    let suspended = before.suspended;
-    Ok((status, AccountState { view, suspended }))
+    Ok((status, now))
+}
+
+/// Ask identity for the change. The outcome comes from the account's state
+/// after it, which identity answers with, compared with the one `before`.
+async fn change(
+    approvals: &Approvals,
+    account: Uuid,
+    action: &Action,
+    before: &AccountView,
+) -> Result<(Outcome, AccountView), (Outcome, Refusal)> {
+    let (authority, ticket) = (&approvals.authority, action.ticket.as_str());
+    let answer = match action.kind {
+        Act::Approve => authority.approve(account, &action.handle, ticket).await,
+        Act::Revoke => authority.revoke(account, ticket).await.map(|v| (false, v)),
+    };
+    let made = |after: &AccountView| match action.kind {
+        Act::Approve => after.approved_since(before, ticket),
+        Act::Revoke => after.revoked_since(before, ticket),
+    };
+    let (refused, unknown) = (Outcome::Refused, Outcome::Unknown);
+    let (made, view) = match answer {
+        Ok((new, view)) => (new || made(&view), view),
+        // Also what identity answers when its own store lost the reply to a
+        // change that it made: look.
+        Err(AuthorityError::Refused(409)) => match authority.show(account).await {
+            Ok(view) if made(&view) => (true, view),
+            Ok(_) => return Err((refused, changed())),
+            Err(_) => return Err((unknown, outcome_unknown())),
+        },
+        Err(AuthorityError::NotFound) => return Err((refused, unknown_handle())),
+        Err(AuthorityError::Refused(400)) => return Err((refused, handle_moved())),
+        Err(AuthorityError::Refused(_)) => return Err((refused, changed())),
+        Err(AuthorityError::NotAllowed) => return Err((refused, approvals_off())),
+        Err(AuthorityError::Unavailable) => return Err((unknown, outcome_unknown())),
+    };
+    let outcome = match (action.kind, made) {
+        (Act::Approve, true) => Outcome::Approved,
+        (Act::Approve, false) => Outcome::AlreadyApproved,
+        (Act::Revoke, true) => Outcome::Revoked,
+        (Act::Revoke, false) => Outcome::NotApproved,
+    };
+    Ok((outcome, view))
 }
 
 /// `GET …?limit&cursor`: moderators' actions, newest first.
 pub async fn list(
     State(state): State<Arc<ModerationState>>,
     headers: HeaderMap,
-    Query(params): Query<ListParams>,
+    params: Result<Query<ListParams>, QueryRejection>,
 ) -> Response {
     let run = async {
         let (_, approvals) = caller(&state, &headers).await?;
+        let Query(params) = params.map_err(|_| invalid("invalid limit or cursor"))?;
         let limit = params.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
         let after = match params.cursor.as_deref() {
             None => None,
@@ -1008,20 +1149,32 @@ impl AuditStore for DynamoAuditStore {
             .send()
             .await
             .map_err(|e| unavailable(aws_sdk_dynamodb::error::DisplayErrorContext(e)))?;
-        let records = out
-            .items()
-            .iter()
-            .map(from_item)
-            .collect::<Result<Vec<_>, _>>()?;
-        let next = out
-            .last_evaluated_key()
-            .and(records.last())
-            .map(|r| Cursor {
-                id: r.id.clone(),
-                received_at: r.at,
-            });
+        let mut records = Vec::new();
+        for i in out.items() {
+            match from_item(i) {
+                Ok(r) => records.push(r),
+                Err(_) => error!(
+                    "moderation approvals: item {:?} can't be read; left out and kept",
+                    i.get("report_id").and_then(|v| v.as_s().ok())
+                ),
+            }
+        }
+        let next = out.last_evaluated_key().map(cursor_of).transpose()?;
         Ok((records, next))
     }
+}
+
+/// Where the next page starts, from the store's own key.
+fn cursor_of(key: &HashMap<String, AttributeValue>) -> Result<Cursor, StoreError> {
+    let id = key.get("report_id").and_then(|v| v.as_s().ok());
+    let at = key.get("received_at").and_then(|v| v.as_n().ok());
+    id.and_then(|id| id.strip_prefix(AUDIT_STATUS)?.strip_prefix('#'))
+        .zip(at.and_then(|n| n.parse().ok()))
+        .map(|(id, received_at)| Cursor {
+            id: id.into(),
+            received_at,
+        })
+        .ok_or_else(|| StoreError::Unavailable("the next page's key is unreadable".into()))
 }
 
 fn from_item(item: &HashMap<String, AttributeValue>) -> Result<AuditRecord, StoreError> {
@@ -1037,6 +1190,19 @@ pub mod memory {
     use super::*;
     use std::sync::Mutex;
 
+    /// A DynamoDB client that talks to `server`.
+    pub fn client_at(server: &wiremock::MockServer) -> aws_sdk_dynamodb::Client {
+        let conf = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                "local", "local", None, None, "test",
+            ))
+            .endpoint_url(server.uri())
+            .build();
+        aws_sdk_dynamodb::Client::from_conf(conf)
+    }
+
     /// Keeps every write, so a test sees a record before and after.
     #[derive(Default)]
     pub struct MemoryAudit {
@@ -1047,6 +1213,8 @@ pub mod memory {
         pub taken: Mutex<bool>,
         /// Refuse every delete, as a missing grant does.
         pub no_delete: Mutex<bool>,
+        /// Fail every `get`.
+        pub fail_get: Mutex<bool>,
     }
 
     impl MemoryAudit {
@@ -1065,10 +1233,15 @@ pub mod memory {
     #[async_trait]
     impl AuditStore for MemoryAudit {
         async fn create(&self, record: &AuditRecord) -> Result<bool, StoreError> {
-            if *self.taken.lock().unwrap() || self.get(&record.id).await?.is_some() {
+            let mut w = self.writes.lock().unwrap();
+            if *self.taken.lock().unwrap() || w.iter().any(|r| r.id == record.id) {
                 return Ok(false);
             }
-            self.put(record).await.map(|()| true)
+            if self.fail_from.lock().unwrap().is_some_and(|n| w.len() >= n) {
+                return Err(StoreError::Unavailable("down".into()));
+            }
+            w.push(record.clone());
+            Ok(true)
         }
 
         async fn delete(&self, id: &str) -> Result<(), StoreError> {
@@ -1089,6 +1262,9 @@ pub mod memory {
         }
 
         async fn get(&self, id: &str) -> Result<Option<AuditRecord>, StoreError> {
+            if *self.fail_get.lock().unwrap() {
+                return Err(StoreError::Unavailable("down".into()));
+            }
             Ok(self.latest().into_iter().find(|r| r.id == id))
         }
 
@@ -1119,6 +1295,17 @@ pub mod memory {
         pub fail: Mutex<Option<AuthorityError>>,
         /// Fail every `show`.
         pub fail_show: Mutex<bool>,
+        /// Make the next change, but answer 409: identity's store lost the
+        /// first reply and its retry found the change made.
+        pub lost_reply: Mutex<bool>,
+        /// The account's view from the n-th next `show` on.
+        pub change_at_show: Mutex<Option<(usize, AccountView)>>,
+        /// The account's view when the next change arrives.
+        pub change_at_write: Mutex<Option<AccountView>>,
+        /// The next reads wait for each other here, each with what it read.
+        pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        /// A change waits here, once identity has it, for a permit.
+        pub hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         /// The handle's owner, when it is no longer `account`.
         pub moved_to: Mutex<Option<Uuid>>,
         pub calls: Mutex<Vec<String>>,
@@ -1134,6 +1321,7 @@ pub mod memory {
                     handle: "fan.example".into(),
                     approved: false,
                     record: None,
+                    history: Vec::new(),
                     sources: ["approval", "app_store", "market", "patreon"]
                         .map(|k| (k.to_string(), Some(false)))
                         .into(),
@@ -1142,8 +1330,33 @@ pub mod memory {
                 }),
                 fail: Mutex::default(),
                 fail_show: Mutex::default(),
+                lost_reply: Mutex::default(),
+                change_at_show: Mutex::default(),
+                change_at_write: Mutex::default(),
+                together: Mutex::default(),
+                hold: Mutex::default(),
                 moved_to: Mutex::default(),
                 calls: Mutex::default(),
+            }
+        }
+
+        /// Before a change: what the test arranged.
+        async fn arrive(&self, call: String) -> Result<(), AuthorityError> {
+            self.calls.lock().unwrap().push(call);
+            let hold = self.hold.lock().unwrap().clone();
+            if let Some(s) = hold {
+                s.acquire().await.unwrap().forget();
+            }
+            if let Some(v) = self.change_at_write.lock().unwrap().take() {
+                *self.view.lock().unwrap() = v;
+            }
+            self.fail.lock().unwrap().take().map_or(Ok(()), Err)
+        }
+
+        fn answer<T>(&self, v: T) -> Result<T, AuthorityError> {
+            match std::mem::take(&mut *self.lost_reply.lock().unwrap()) {
+                true => Err(AuthorityError::Refused(409)),
+                false => Ok(v),
             }
         }
     }
@@ -1163,7 +1376,20 @@ pub mod memory {
             if *self.fail_show.lock().unwrap() {
                 return Err(AuthorityError::Unavailable);
             }
-            Ok(self.view.lock().unwrap().clone())
+            let change = self.change_at_show.lock().unwrap().take();
+            if let Some((n, v)) = change {
+                match n {
+                    1 => *self.view.lock().unwrap() = v,
+                    _ => *self.change_at_show.lock().unwrap() = Some((n - 1, v)),
+                }
+            }
+            let view = self.view.lock().unwrap().clone();
+            let together = self.together.lock().unwrap().clone();
+            if let Some(b) = together {
+                b.wait().await;
+                *self.together.lock().unwrap() = None;
+            }
+            Ok(view)
         }
 
         async fn approve(
@@ -1172,17 +1398,16 @@ pub mod memory {
             handle: &str,
             ticket: &str,
         ) -> Result<(bool, AccountView), AuthorityError> {
-            let call = format!("approve {account} {handle} {ticket}");
-            self.calls.lock().unwrap().push(call);
-            if let Some(e) = self.fail.lock().unwrap().take() {
-                return Err(e);
-            }
+            self.arrive(format!("approve {account} {handle} {ticket}"))
+                .await?;
             let mut v = self.view.lock().unwrap();
             let new = !v.approved;
             if new {
                 v.approved = true;
                 v.publishing = Some(!v.suspended);
                 v.sources.insert("approval".into(), Some(true));
+                let old = v.record.take();
+                v.history.extend(old);
                 v.record = Some(Approval {
                     reason: ticket.into(),
                     granted_at: 1_800_000_000,
@@ -1190,15 +1415,11 @@ pub mod memory {
                     removal_reason: None,
                 });
             }
-            Ok((new, v.clone()))
+            self.answer((new, v.clone()))
         }
 
         async fn revoke(&self, account: Uuid, ticket: &str) -> Result<AccountView, AuthorityError> {
-            let call = format!("revoke {account} {ticket}");
-            self.calls.lock().unwrap().push(call);
-            if let Some(e) = self.fail.lock().unwrap().take() {
-                return Err(e);
-            }
+            self.arrive(format!("revoke {account} {ticket}")).await?;
             let mut v = self.view.lock().unwrap();
             if v.approved {
                 v.approved = false;
@@ -1208,7 +1429,7 @@ pub mod memory {
                 r.removed_at = Some(1_800_000_100);
                 r.removal_reason = Some(ticket.into());
             }
-            Ok(v.clone())
+            self.answer(v.clone())
         }
 
         async fn suspended_since(&self, _: Uuid) -> Option<i64> {

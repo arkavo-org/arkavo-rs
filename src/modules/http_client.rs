@@ -10,6 +10,18 @@ pub fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().min_tls_version(reqwest::tls::Version::TLS_1_3)
 }
 
+/// The body, or `None` when it is longer than `max` bytes or cut short.
+pub async fn body_up_to(mut res: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.ok()? {
+        if body.len() + chunk.len() > max {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::tls_profile;

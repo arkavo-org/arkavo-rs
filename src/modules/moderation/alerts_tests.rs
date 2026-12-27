@@ -234,10 +234,7 @@ async fn a_failed_or_missed_alert_goes_out_at_the_next_tick() {
 }
 
 fn identity(base: &str) -> IdentityPhones {
-    let mut p = IdentityPhones::new(client_config(base), format!("{base}/moderators/push"));
-    // Loopback test server is plain HTTP.
-    p.client.http = reqwest::Client::new();
-    p
+    IdentityPhones::new(client_config(base), format!("{base}/moderators/push"))
 }
 
 #[tokio::test]

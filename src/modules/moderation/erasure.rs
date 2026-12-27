@@ -141,7 +141,7 @@ pub async fn run(audit: Arc<dyn AuditStore>, accounts: Arc<dyn Accounts>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::approvals::memory::MemoryAudit;
+    use super::super::approvals::memory::{MemoryAudit, client_at};
     use super::super::approvals::{Act, Outcome, Signed};
     use super::*;
     use std::sync::Mutex;
@@ -244,18 +244,6 @@ mod tests {
         assert!(run_once(&empty, &accounts(&[(PROBE, None)])).await.is_err());
     }
 
-    fn client_at(server: &wiremock::MockServer) -> aws_sdk_dynamodb::Client {
-        let conf = aws_sdk_dynamodb::Config::builder()
-            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
-            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
-                "local", "local", None, None, "test",
-            ))
-            .endpoint_url(server.uri())
-            .build();
-        aws_sdk_dynamodb::Client::from_conf(conf)
-    }
-
     /// With nothing due, a missing delete grant still fails the run.
     #[tokio::test]
     async fn a_refused_delete_shows_before_a_record_is_due() {
@@ -341,5 +329,41 @@ mod tests {
                 .await;
             assert_eq!(got.ok(), want, "{answer}");
         }
+    }
+
+    /// A record that can't be read stops neither the run nor a deletion, and
+    /// is itself never deleted.
+    #[tokio::test]
+    async fn an_unreadable_record_is_kept_and_the_others_still_go() {
+        use super::super::approvals::DynamoAuditStore;
+        use wiremock::matchers::{body_partial_json, header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let gone = stored(&[("1", "gone", "mod")]).await.latest().remove(0);
+        let server = MockServer::start().await;
+        let target = |op: &str| header("x-amz-target", format!("DynamoDB_20120810.{op}"));
+        let items = serde_json::json!({"Items": [
+            {"report_id": {"S": "publishing-approval#bad"}, "record": {"S": "{"}},
+            {"report_id": {"S": "publishing-approval#1"},
+             "record": {"S": serde_json::to_string(&gone).unwrap()}},
+        ]});
+        Mock::given(method("POST"))
+            .and(target("Query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(items))
+            .mount(&server)
+            .await;
+        for key in ["grant-check", "1"] {
+            Mock::given(method("POST"))
+                .and(target("DeleteItem"))
+                .and(body_partial_json(serde_json::json!({
+                    "Key": {"report_id": {"S": format!("publishing-approval#{key}")}}
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let audit = DynamoAuditStore::new(client_at(&server), "reports".into(), "index".into());
+        let accounts = accounts(&[("gone", Some(Account::Deleted))]);
+        assert_eq!(run_once(&audit, &accounts).await.unwrap(), 1);
     }
 }
