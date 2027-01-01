@@ -1140,9 +1140,9 @@ dependencies = [
 
 [[package]]
 name = "c2pa"
-version = "0.92.5"
+version = "0.92.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7d56241bde9e0d7594135fb213934643122d05e01ed1e4279902c81df7350e5"
+checksum = "a648e3e4767d70e415cd843f9ff39d9fdd5f8dd59d5453ede824ee1434b16659"
 dependencies = [
  "asn1-rs",
  "async-generic",
@@ -5238,7 +5238,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
