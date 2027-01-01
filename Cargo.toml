@@ -50,7 +50,7 @@ crypto-profile-awslc4 = "0.10.2"
 aws-lc-rs = "1.19"
 env_logger = "0.11.5"
 log = "0.4.22"
-jsonwebtoken = { version = "11.1", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
 # Default features minus "nkeys" (arks does not use NKey auth; nkeys 0.4 pulls
 # curve25519-dalek 4).
 async-nats = { version = "0.51", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "ring", "jetstream", "crypto", "object-store", "kv", "websockets", "nuid"] }
